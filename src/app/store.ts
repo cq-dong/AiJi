@@ -175,7 +175,7 @@ export interface UiState {
   allowChatMic: () => void
   // AI 记忆（2026-07-22）：增/删/开关。落库后 set 内存态，settings MemorySheet 消费。
   // 风格照抄 reminder 相关 action：save upsert + 内存态替换、delete 落库 + 过滤、toggle 翻转 enabled。
-  saveMemory: (content: string) => Promise<void>
+  saveMemory: (content: string, source?: { sourceConversationId?: string; sourceConversationTitle?: string; sourceMessageId?: string }) => Promise<void>
   deleteMemory: (id: string) => Promise<void>
   toggleMemory: (id: string) => Promise<void>
   // P-C（2026-10-03）：恢复归档记忆（清 archivedAt + 刷 lastConfirmedAt，保持 enabled）。
@@ -1460,6 +1460,9 @@ export const useUiStore = create<UiState>((set, get) => ({
         // memories 数组新者在首（saveMemory prepend）；截 50 条防 prompt 膨胀。
         // P-C：归档记忆不进 prompt 注入，也不参与提取去重（视为不再已知，允许重新记住）。
         const known = get().memories.filter((m) => m.enabled && !m.archivedAt).map((m) => m.content).slice(0, 50)
+        const sourceConversationId = conv.id
+        const sourceConversationTitle = conv.messages.find((message) => message.role === 'user')?.content.slice(0, 48) || t('chat.title')
+        const sourceMessageId = userMsg.id
         let memoryContent: string | null
         try {
           memoryContent = await di.llm.extractMemory(trimmed, known)
@@ -1468,16 +1471,25 @@ export const useUiStore = create<UiState>((set, get) => ({
           return
         }
         if (!memoryContent) return
-        await get().saveMemory(memoryContent)
-        if (!explicit) return // 隐式提取静默落，不打扰聊天流
+        const beforeIds = new Set(get().memories.map((m) => m.id))
+        await get().saveMemory(memoryContent, {
+          sourceConversationId,
+          sourceConversationTitle,
+          sourceMessageId,
+        })
+        const savedMemory = get().memories.find((m) => m.sourceMessageId === sourceMessageId && !beforeIds.has(m.id))
+          ?? get().memories.find((m) => m.sourceMessageId === sourceMessageId && m.content === memoryContent)
+        if (!savedMemory) return
         const confirmMsg: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: t('chat.memoryConfirm', { content: memoryContent }),
+          content: t(explicit ? 'chat.memoryConfirm' : 'chat.memoryAutoConfirm', { content: memoryContent }),
           createdAt: new Date().toISOString(),
           kind: 'memoryConfirm',
+          memoryId: savedMemory.id,
         }
-        const cur = get().conversation ?? ensureConversation(null)
+        const cur = get().conversation
+        if (!cur || cur.id !== sourceConversationId) return
         const conv2 = appendMessage(cur, confirmMsg)
         set({ conversation: conv2 })
         void di.storage.saveConversation(conv2)
@@ -1578,7 +1590,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   // P-C 生命周期编排（2026-10-03 spec §2/§3）：embed 一次 batch 初筛（cosine≥0.85 top-3）→
   // adjudicateMemory 四选一 → applyMemoryVerdict 执行落库。降级矩阵（spec §5）：embed 缺席/
   // 抛错/返 null、无相似命中、裁决失败 → 全部走 ADD（与旧行为逐字节一致的新增路径）。
-  saveMemory: (content) => {
+  saveMemory: (content, source = {}) => {
     // 串行化（W0，见模块级 memoryQueue 注释）：整个函数体挂链尾执行。candidates 读取发生在
     // 链上任务真正运行时（非调用时），两次并行调用不再各持 T0 快照互踩。
     // 返回本次任务的 promise——调用方仍能 await/捕获本次错误（与串行 await 旧行为一致）；
@@ -1622,6 +1634,23 @@ export const useUiStore = create<UiState>((set, get) => ({
         similar,
         nowIso,
         newId: crypto.randomUUID(),
+      }).map((row) => {
+        const existing = get().memories.find((m) => m.id === row.id)
+        const isNew = !existing
+        const isUpdatedByVerdict = verdict.action === 'replace' && row.id !== verdict.oldId
+        return isNew || isUpdatedByVerdict
+          ? {
+              ...row,
+              sourceConversationId: source.sourceConversationId,
+              sourceConversationTitle: source.sourceConversationTitle,
+              sourceMessageId: source.sourceMessageId,
+            }
+          : {
+              ...row,
+              sourceConversationId: existing.sourceConversationId,
+              sourceConversationTitle: existing.sourceConversationTitle,
+              sourceMessageId: existing.sourceMessageId,
+            }
       })
       for (const row of upserts) await di.storage.saveMemory(row)
       // 内存态合并：新行 prepend（新者在首），已有行原位替换。
@@ -1690,8 +1719,33 @@ export const useUiStore = create<UiState>((set, get) => ({
     }
   },
   deleteMemory: async (id) => {
+    const sourceConversationId = get().memories.find((memory) => memory.id === id)?.sourceConversationId
     await di.storage.deleteMemory(id)
     set((s) => ({ memories: s.memories.filter((m) => m.id !== id) }))
+    const conv = get().conversation
+    if (conv && conv.id === sourceConversationId) {
+      let changed = false
+      const messages = conv.messages.map((message) => {
+        if (message.memoryId !== id || message.memoryUndone) return message
+        changed = true
+        return { ...message, memoryUndone: true }
+      })
+      if (changed) {
+        const next = { ...conv, messages }
+        set({ conversation: next })
+        await di.storage.saveConversation(next)
+        await get().refreshChatList()
+      }
+    } else if (sourceConversationId) {
+      const sourceConv = await di.storage.getConversation(sourceConversationId)
+      if (sourceConv) {
+        const messages = sourceConv.messages.map((message) =>
+          message.memoryId === id ? { ...message, memoryUndone: true } : message,
+        )
+        await di.storage.saveConversation({ ...sourceConv, messages })
+        await get().refreshChatList()
+      }
+    }
   },
   toggleMemory: async (id) => {
     const cur = get().memories.find((m) => m.id === id)

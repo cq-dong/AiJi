@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import type { ChatAnswer, ChatQuery } from '@/domain/types'
+import type { ChatAnswer, ChatQuery, Conversation } from '@/domain/types'
 
 // ── Mocks ───────────────────────────────────────────────────────────────────
 // di.llm.{parseChatIntent, answerChat, extractMemory} + di.storage.{saveConversation, saveMemory}
@@ -11,7 +11,9 @@ const mocks = vi.hoisted(() => ({
   extractMemory: vi.fn(),
   saveConversation: vi.fn(),
   saveMemory: vi.fn(),
+  deleteMemory: vi.fn(),
   listConversations: vi.fn(),
+  loadConversation: vi.fn(),
 }))
 
 vi.mock('@/app/di', () => ({
@@ -24,6 +26,8 @@ vi.mock('@/app/di', () => ({
     storage: {
       saveConversation: (c: unknown) => mocks.saveConversation(c),
       saveMemory: (m: unknown) => mocks.saveMemory(m),
+      deleteMemory: (id: string) => mocks.deleteMemory(id),
+      getConversation: (id: string) => mocks.loadConversation(id),
       // 多会话（2026-07-22）：sendMessage 落库后 refreshChatList 读列表；空数组即够，本文件不测历史。
       listConversations: () => mocks.listConversations(),
     },
@@ -55,7 +59,9 @@ beforeEach(() => {
   mocks.extractMemory.mockResolvedValue(null)
   mocks.saveConversation.mockResolvedValue(undefined)
   mocks.saveMemory.mockResolvedValue(undefined)
+  mocks.deleteMemory.mockResolvedValue(undefined)
   mocks.listConversations.mockResolvedValue([])
+  mocks.loadConversation.mockResolvedValue(null)
   // online=true（避免离线早返）；conversation=null（lazy-create）；entries=[]（cache key 稳定）。
   // settings 重置为 seed（autoMemory=undefined 视同开）——Zustand setState 浅合并，
   // 单测里改过 settings.autoMemory 会泄漏到后续用例。
@@ -99,22 +105,32 @@ describe('store.sendMessage — 自动记忆提取', () => {
     expect(mocks.saveMemory).not.toHaveBeenCalled()
     const conv = useUiStore.getState().conversation!
     const last = conv.messages[conv.messages.length - 1]
-    // 末条是 answer（「好的」），无「已记住」确认
+    // 未提取到记忆时不增加打扰性回执。
     expect(last.content).toBe('好的')
   })
 
-  it('隐式提取返回非 null → 静默 saveMemory，不追加确认消息（免打扰）', async () => {
+  it('隐式提取成功 → 追加简短回执并关联来源会话', async () => {
     mocks.extractMemory.mockResolvedValue('用户在准备考研')
     await useUiStore.getState().sendMessage('我最近在准备考研，压力大-用例2b')
 
+    const conversationId = useUiStore.getState().conversation!.id
     await vi.waitFor(() =>
       expect(mocks.saveMemory).toHaveBeenCalledWith(expect.objectContaining({ content: '用户在准备考研', enabled: true })),
     )
-    // 静默落：聊天流末条仍是 answer，无「已记住」
+    await vi.waitFor(() => expect(mocks.saveConversation).toHaveBeenCalled())
     const conv = useUiStore.getState().conversation!
-    const last = conv.messages[conv.messages.length - 1]
-    expect(last.content).toBe('好的')
-    expect(last.content).not.toContain('已记住')
+    const receipt = conv.messages[conv.messages.length - 1]
+    expect(receipt.content).toContain('我会记住：用户在准备考研')
+    expect(receipt.memoryId).toBeTruthy()
+    const saved = useUiStore.getState().memories.find((memory) => memory.id === receipt.memoryId)
+    expect(saved?.sourceConversationId).toBe(conversationId)
+    expect(saved?.sourceMessageId).toBeTruthy()
+
+    mocks.loadConversation.mockResolvedValue(conv)
+    await useUiStore.getState().deleteMemory(saved!.id)
+    expect(useUiStore.getState().conversation?.messages.at(-1)?.memoryUndone).toBe(true)
+    const savedConversation = mocks.saveConversation.mock.calls.at(-1)?.[0] as Conversation
+    expect(savedConversation.messages.at(-1)?.memoryUndone).toBe(true)
   })
 
   it('autoMemory=false + 非记住意图 → extractMemory 不被调', async () => {

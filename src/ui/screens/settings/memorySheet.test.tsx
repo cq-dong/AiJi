@@ -119,6 +119,20 @@ describe('MemorySheet 归档组', () => {
     expect(restoreMemoryMock).toHaveBeenCalledWith('r1')
   })
 
+  it('显示记忆来源和保存日期', async () => {
+    const onOpenConversation = vi.fn()
+    render([mkMemory('s1', '喜欢美式咖啡', {
+      sourceConversationId: 'c1',
+      sourceConversationTitle: '饮食偏好',
+      sourceMessageId: 'm1',
+    })])
+    await act(async () => root.render(<MemorySheet onClose={() => {}} onOpenConversation={onOpenConversation} />))
+    expect(container.textContent).toContain('查看来源：饮食偏好')
+    expect(container.textContent).toContain('记于')
+    await click(Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('查看来源'))!)
+    expect(onOpenConversation).toHaveBeenCalledWith('c1')
+  })
+
   it('无归档记忆时不渲染归档组', async () => {
     render([ACTIVE])
     await mount()

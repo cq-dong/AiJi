@@ -223,14 +223,9 @@ async function applyChange(ch: SyncChange): Promise<void> {
       const ref = part.ref
       const existing = await dexieStorage.getMedia(ref)
       if (existing) continue
-      try {
-        const blob = await downloadMedia(ref)
-        await dexieStorage.saveMedia(ref, blob)
-        await db.syncMedia.put({ ref, uploadedAt: new Date().toISOString() })
-      } catch (e) {
-        console.warn('[syncEngine] downloadMedia failed for', ref, e)
-        // 不阻塞——entry 已落，媒体下次 pull 不会再下（local 有则跳过逻辑会兜底若已存在）
-      }
+      const blob = await downloadMedia(ref)
+      await dexieStorage.saveMedia(ref, blob)
+      await db.syncMedia.put({ ref, uploadedAt: new Date().toISOString() })
     }
     return
   }
@@ -278,18 +273,14 @@ async function applyChange(ch: SyncChange): Promise<void> {
     }
     const existing = await dexieStorage.getMedia(id)
     if (existing) return
-    try {
-      const blob = await downloadMedia(id)
-      await dexieStorage.saveMedia(id, blob)
-      await db.syncMedia.put({ ref: id, uploadedAt: new Date().toISOString() })
-    } catch (e) {
-      console.warn('[syncEngine] downloadMedia(media) failed for', id, e)
-    }
+    const blob = await downloadMedia(id)
+    await dexieStorage.saveMedia(id, blob)
+    await db.syncMedia.put({ ref: id, uploadedAt: new Date().toISOString() })
     return
   }
 }
 
-// ── pull：游标循环 → apply → 更新 lastPullSeq ──
+// ── pull：仅在变更成功应用后推进并持久化游标 ──
 export async function pull(): Promise<void> {
   const owner = getCurrentOwner()
   const stateKey = `lastPullSeq:${owner}`
@@ -302,14 +293,21 @@ export async function pull(): Promise<void> {
       try {
         await applyChange(ch)
       } catch (e) {
-        // 单条 apply 失败不阻塞整轮 pull（媒体下载失败等已 inner-catch，
-        // 这里兜底其他意外）。记录但不抛。
+        // 保留失败 change 及本页后续 change，下一轮从最后成功的 seq 重试。
         console.warn('[syncEngine] applyChange failed for', ch.kind, ch.id, e)
+        await db.syncState.put({ key: stateKey, value: cursor })
+        if (hadChanges) accountSlots.storeRehydrate?.()
+        return
       }
       hadChanges = true
+      if (ch.seq !== undefined) cursor = ch.seq
+      await db.syncState.put({ key: stateKey, value: cursor })
     }
-    cursor = newCursor
-    await db.syncState.put({ key: stateKey, value: cursor })
+    // 空页仍可按服务端 cursor 前进（通常等于请求 cursor）；有变更时以最后成功 seq 为准。
+    if (changes.length === 0) {
+      cursor = newCursor
+      await db.syncState.put({ key: stateKey, value: cursor })
+    }
     if (!hasMore) break
   }
   if (hadChanges) {

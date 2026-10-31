@@ -13,7 +13,7 @@ import { Toggle } from './Toggle'
 const inputCls =
   'w-full rounded-btn border border-brd bg-card px-3 py-2 text-[13px] text-ink outline-none focus:border-pri'
 
-export function MemorySheet({ onClose }: { onClose: () => void }) {
+export function MemorySheet({ onClose, onOpenConversation }: { onClose: () => void; onOpenConversation?: (id: string) => void }) {
   const memories = useUiStore((s) => s.memories)
   const autoMemory = useUiStore((s) => s.settings.autoMemory)
   const setSettings = useUiStore((s) => s.setSettings)
@@ -75,6 +75,14 @@ export function MemorySheet({ onClose }: { onClose: () => void }) {
             <div key={m.id} className="flex items-start gap-2 rounded-card border border-brd/80 bg-card p-3">
               <div className="min-w-0 flex-1">
                 <p className={cn('break-words text-[13px] leading-relaxed', m.enabled ? 'text-ink' : 'text-t3 line-through')}>{m.content}</p>
+                <p className="mt-1 text-[10px] leading-snug text-t3">
+                  {m.sourceConversationId && onOpenConversation ? (
+                    <button type="button" onClick={() => onOpenConversation(m.sourceConversationId!)} className="text-left text-pri underline underline-offset-2">
+                      {t('settings.memoryOpenSource', { title: m.sourceConversationTitle || t('settings.memorySource') })}
+                    </button>
+                  ) : (m.sourceConversationId ? t('settings.memorySource') : t('settings.memoryNotSet'))}
+                  {' · '}{t('settings.memoryCreatedAt', { date: new Date(m.createdAt).toLocaleDateString() })}
+                </p>
               </div>
               <div className="flex shrink-0 flex-col items-center gap-1.5">
                 <Toggle checked={m.enabled} onChange={() => void toggleMemory(m.id)} />
@@ -109,6 +117,14 @@ export function MemorySheet({ onClose }: { onClose: () => void }) {
                     <div key={m.id} className="flex items-start gap-2 rounded-card border border-brd/60 bg-page p-3">
                       <div className="min-w-0 flex-1">
                         <p className="break-words text-[13px] leading-relaxed text-t3">{m.content}</p>
+                        <p className="mt-1 text-[10px] leading-snug text-t3">
+                          {m.sourceConversationId && onOpenConversation ? (
+                            <button type="button" onClick={() => onOpenConversation(m.sourceConversationId!)} className="text-left text-pri underline underline-offset-2">
+                              {t('settings.memoryOpenSource', { title: m.sourceConversationTitle || t('settings.memorySource') })}
+                            </button>
+                          ) : (m.sourceConversationId ? t('settings.memorySource') : t('settings.memoryNotSet'))}
+                          {' · '}{t('settings.memoryCreatedAt', { date: new Date(m.createdAt).toLocaleDateString() })}
+                        </p>
                       </div>
                       <button
                         type="button"

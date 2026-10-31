@@ -103,6 +103,36 @@ describe('syncEngine', () => {
     expect(storeRehydrateMock).toHaveBeenCalled()
   })
 
+  it('does not advance pull cursor past a change that failed to apply', async () => {
+    const first: SyncChange = {
+      kind: 'entry', id: 'e1', seq: 1, updatedAt: '2026-08-08T01:00:00.000Z',
+      payload: { entry: makeEntry('e1'), ai: null },
+    }
+    const failed: SyncChange = {
+      kind: 'entry', id: 'e2', seq: 2, updatedAt: '2026-08-08T02:00:00.000Z',
+      payload: null,
+    }
+    const later: SyncChange = {
+      kind: 'entry', id: 'e3', seq: 3, updatedAt: '2026-08-08T03:00:00.000Z',
+      payload: { entry: makeEntry('e3'), ai: null },
+    }
+    pullChangesMock.mockResolvedValueOnce({ changes: [first, failed, later], cursor: 3, hasMore: false })
+
+    await pull()
+
+    expect((await db.syncState.get('lastPullSeq:u1'))?.value).toBe(1)
+    expect(await db.entries.get('e1')).toBeTruthy()
+    expect(await db.entries.get('e2')).toBeUndefined()
+    expect(await db.entries.get('e3')).toBeUndefined()
+
+    pullChangesMock.mockResolvedValueOnce({ changes: [failed], cursor: 2, hasMore: false })
+    await pull()
+
+    // 失败 change 在修复前仍可被重新拉取，不会因游标越过而丢失。
+    expect(pullChangesMock.mock.calls[1][0]).toBe(1)
+    expect((await db.syncState.get('lastPullSeq:u1'))?.value).toBe(1)
+  })
+
   it('apply entry tombstone clears entries/entryAi, keeps reminders', async () => {
     // 预置：entry + entryAi + reminder（reminder 不应被 entry tombstone 触动）
     await db.entries.put(makeEntry('e1', [{ type: 'audio', ref: 'ref1', durationSec: 3 }]))

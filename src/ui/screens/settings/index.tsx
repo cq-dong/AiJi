@@ -1211,6 +1211,7 @@ export default function Settings() {
   const settings = useUiStore((s) => s.settings)
   const setSettings = useUiStore((s) => s.setSettings)
   const navigate = useNavigate()
+  const loadConversation = useUiStore((s) => s.loadConversation)
   const t = useT()
   const theme = settings.theme
   const recordLocation = settings.recordLocation
@@ -1704,7 +1705,17 @@ export default function Settings() {
       {editingAbout && <AboutSheet onClose={() => setEditingAbout(false)} />}
       {editingGeo && <GeocodingSheet onClose={() => setEditingGeo(false)} />}
       {editingSearch && <SearchSheet onClose={() => setEditingSearch(false)} />}
-      {editingMemory && <MemorySheet onClose={() => setEditingMemory(false)} />}
+      {editingMemory && (
+        <MemorySheet
+          onClose={() => setEditingMemory(false)}
+          onOpenConversation={(id) => {
+            void loadConversation(id).then(() => {
+              setEditingMemory(false)
+              navigate('/chat')
+            })
+          }}
+        />
+      )}
       {editingLanguage && <LanguageSheet onClose={() => setEditingLanguage(false)} />}
       {zipConfirm && zipStats && (
         <ExportConfirmSheet

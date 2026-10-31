@@ -347,17 +347,26 @@ function LoadingBubble({ phase }: { phase: ChatLoadingPhase }) {
 // 记忆确认回执（2026-09-10 陪伴化）：kind='memoryConfirm' 的系统消息渲染为居中安静胶囊——
 // 视觉语义是「系统回执」（Sparkles + 主色浅底），不是伙伴在说一段话，与对话气泡分化。
 function MemoryConfirmBubble({ msg, fresh }: { msg: ChatMessage; fresh: boolean }) {
+  const t = useT()
+  const deleteMemory = useUiStore((s) => s.deleteMemory)
+  const [undone, setUndone] = useState(false)
   return (
     <motion.div
-      className="flex justify-center"
+      className="flex flex-col items-center gap-1"
       initial={fresh ? { opacity: 0, y: 8 } : false}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.2, ease: 'easeOut' }}
     >
-      <div className="flex max-w-[90%] items-center gap-1.5 rounded-chip bg-priS px-3 py-1.5 text-[12px] leading-relaxed text-pri">
-        <Sparkles size={13} strokeWidth={2.2} className="shrink-0" />
+      <div className="flex max-w-[90%] items-start gap-1.5 rounded-chip bg-priS px-3 py-1.5 text-[12px] leading-relaxed text-pri">
+        <Sparkles size={13} strokeWidth={2.2} className="mt-0.5 shrink-0" />
         <span>{msg.content}</span>
       </div>
+      {msg.memoryId && !msg.memoryUndone && !undone && (
+        <button type="button" onClick={() => { void deleteMemory(msg.memoryId!).then(() => setUndone(true)) }} className="text-[11px] text-t3 underline underline-offset-2">
+          {t('chat.memoryUndo')}
+        </button>
+      )}
+      {(msg.memoryUndone || undone) && <span className="text-[11px] text-t3">{t('chat.memoryUndone')}</span>}
     </motion.div>
   )
 }

@@ -317,6 +317,8 @@ export interface ChatMessage {
   // 渲染成安静的胶囊卡片而非助手对话气泡——系统回执 ≠ 伙伴在说话。
   // 'actionConfirm'（2026-09-29 能力大补）= 改条目分类确认卡：AI 提议、用户点确认才执行。
   kind?: 'memoryConfirm' | 'actionConfirm'
+  memoryId?: string // memoryConfirm 对应的可撤销记忆
+  memoryUndone?: boolean // 撤销状态持久化，避免重开会话后再次显示撤销按钮
   // actionConfirm 消息负载（2026-09-29）：条目/类别解析结果 + 状态机。
   // pending=单一候选待确认；ambiguous=多候选待选；done/cancelled=终态（静态回执）；
   // notFound=没匹配到条目（或确认时条目已删）。内存+落库双写，杀进程恢复后卡仍可操作。
@@ -393,10 +395,14 @@ export interface Memory {
   updatedAt: string // ISO
   // P-C 记忆生命周期（2026-10-03，可选非索引字段，db 不升版）：
   // lastConfirmedAt 提取/裁决保留/手动恢复时刷新；缺省老数据按 createdAt 算。
+  // sourceConversationId/sourceMessageId 指向首次提取该事实的聊天来源（可选，兼容旧记录）。
   // archivedAt 非空 = 过期自动归档（90 天未确认），区别于 enabled=false 手动停用；
   // prompt 注入过滤 archivedAt，UI 归档组可恢复（恢复清此字段）。
   lastConfirmedAt?: string // ISO
   archivedAt?: string // ISO
+  sourceConversationId?: string
+  sourceConversationTitle?: string
+  sourceMessageId?: string
 }
 
 // P-C：记忆冲突裁决结果（向量初筛命中后 LLM 四选一，spec §3）。
