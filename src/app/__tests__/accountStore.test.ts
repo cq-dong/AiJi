@@ -7,7 +7,10 @@ const mocks = vi.hoisted(() => ({
   authRegister: vi.fn(),
   authRefresh: vi.fn(),
   authLogout: vi.fn(),
+  authChangePassword: vi.fn(),
+  authDeleteAccount: vi.fn(),
   planUpgrade: vi.fn(),
+  planRedeem: vi.fn(),
   getSettings: vi.fn(),
   saveSettings: vi.fn(),
   adoptLocal: vi.fn(),
@@ -23,8 +26,13 @@ vi.mock('@/app/di', () => ({
       register: (...a: unknown[]) => mocks.authRegister(...a),
       refresh: () => mocks.authRefresh(),
       logout: () => mocks.authLogout(),
+      changePassword: (...a: unknown[]) => mocks.authChangePassword(...a),
+      deleteAccount: (...a: unknown[]) => mocks.authDeleteAccount(...a),
     },
-    plan: { upgrade: (...a: unknown[]) => mocks.planUpgrade(...a) },
+    plan: {
+      upgrade: (...a: unknown[]) => mocks.planUpgrade(...a),
+      redeem: (...a: unknown[]) => mocks.planRedeem(...a),
+    },
     storage: {
       getSettings: () => mocks.getSettings(),
       saveSettings: (...a: unknown[]) => mocks.saveSettings(...a),
@@ -34,6 +42,7 @@ vi.mock('@/app/di', () => ({
 }))
 
 import { useAccountStore, registerStoreRehydrate, registerQuotaReset } from '@/app/accountStore'
+import { SessionExpiredError } from '@/ports'
 import { localAccount } from '@/adapters/localAccount'
 import { localSession } from '@/app/session'
 
@@ -70,7 +79,10 @@ beforeEach(() => {
   mocks.authRegister.mockReset()
   mocks.authRefresh.mockReset()
   mocks.authLogout.mockReset()
+  mocks.authChangePassword.mockReset()
+  mocks.authDeleteAccount.mockReset()
   mocks.planUpgrade.mockReset()
+  mocks.planRedeem.mockReset()
   mocks.getSettings.mockReset()
   mocks.saveSettings.mockReset()
   mocks.adoptLocal.mockReset()
@@ -80,7 +92,7 @@ beforeEach(() => {
   mocks.storeHydrated = false
   mocks.quotaReset.mockReset()
   mocks.quotaReset.mockResolvedValue(undefined)
-  useAccountStore.setState({ account: null, session: null, sessionStale: false, hydrated: false })
+  useAccountStore.setState({ account: null, session: null, sessionStale: false, sessionExpired: false, hydrated: false })
 })
 
 describe('accountStore — register', () => {
@@ -116,6 +128,19 @@ describe('accountStore — login', () => {
     await vi.waitFor(() => expect(mocks.storeRehydrate).toHaveBeenCalledOnce())
     // quota reset 被触发（清旧账号配额快照，拉新账号配额）
     await vi.waitFor(() => expect(mocks.quotaReset).toHaveBeenCalledOnce())
+  })
+})
+
+describe('accountStore — registerGuest', () => {
+  it('从「登录已过期」引导切游客 → 复位 sessionExpired/sessionStale', () => {
+    useAccountStore.setState({ sessionExpired: true, sessionStale: true })
+
+    useAccountStore.getState().registerGuest('Nick')
+
+    const s = useAccountStore.getState()
+    expect(s.account?.type).toBe('guest')
+    expect(s.sessionExpired).toBe(false)
+    expect(s.sessionStale).toBe(false)
   })
 })
 
@@ -231,5 +256,75 @@ describe('accountStore — hydrate', () => {
     await vi.waitFor(() => expect(mocks.adoptLocal).toHaveBeenCalledWith(networkAccount.id))
     // store 已 hydrated → post-adopt rehydrate 被调（兜底重读 adopt 后数据）
     await vi.waitFor(() => expect(mocks.storeRehydrate).toHaveBeenCalledOnce())
+  })
+})
+
+describe('accountStore — redeem 会话失效', () => {
+  it('redeemCode SessionExpiredError → 清 session + sessionExpired=true + rethrow', async () => {
+    localSession.set(sess)
+    useAccountStore.setState({ account: networkAccount, session: sess, sessionExpired: false })
+    mocks.planRedeem.mockRejectedValueOnce(new SessionExpiredError('AUTH_401:登录已过期'))
+
+    await expect(useAccountStore.getState().redeemCode('AIJI-AAAA-BBBB-CCCC'))
+      .rejects.toBeInstanceOf(SessionExpiredError)
+
+    const s = useAccountStore.getState()
+    expect(s.session).toBeNull()
+    expect(s.sessionExpired).toBe(true)
+    expect(localSession.get()).toBeNull()
+  })
+
+  it('redeemCode 普通业务错误 → 不改会话状态', async () => {
+    localSession.set(sess)
+    useAccountStore.setState({ account: networkAccount, session: sess, sessionExpired: false })
+    mocks.planRedeem.mockRejectedValueOnce(new Error('兑换码无效或已过期'))
+
+    await expect(useAccountStore.getState().redeemCode('AIJI-BAD')).rejects.toThrow('兑换码无效或已过期')
+
+    const s = useAccountStore.getState()
+    expect(s.session).not.toBeNull()
+    expect(s.sessionExpired).toBe(false)
+    expect(localSession.get()).not.toBeNull()
+  })
+})
+
+describe('accountStore — 改密/注销会话失效', () => {
+  it('changePassword SessionExpiredError → 清 session + sessionExpired=true + rethrow', async () => {
+    localSession.set(sess)
+    useAccountStore.setState({ account: networkAccount, session: sess, sessionExpired: false })
+    mocks.authChangePassword.mockRejectedValueOnce(new SessionExpiredError())
+
+    await expect(useAccountStore.getState().changePassword('oldpassword1', 'newpassword1'))
+      .rejects.toBeInstanceOf(SessionExpiredError)
+
+    const s = useAccountStore.getState()
+    expect(s.session).toBeNull()
+    expect(s.sessionExpired).toBe(true)
+    expect(localSession.get()).toBeNull()
+  })
+
+  it('changePassword 业务错误（旧密码错误）→ 不改会话状态', async () => {
+    localSession.set(sess)
+    useAccountStore.setState({ account: networkAccount, session: sess, sessionExpired: false })
+    mocks.authChangePassword.mockRejectedValueOnce(new Error('旧密码错误'))
+
+    await expect(useAccountStore.getState().changePassword('wrong', 'newpassword1'))
+      .rejects.toThrow('旧密码错误')
+
+    const s = useAccountStore.getState()
+    expect(s.session).not.toBeNull()
+    expect(s.sessionExpired).toBe(false)
+  })
+
+  it('deleteAccount SessionExpiredError → 清 session + sessionExpired=true + rethrow', async () => {
+    localSession.set(sess)
+    useAccountStore.setState({ account: networkAccount, session: sess, sessionExpired: false })
+    mocks.authDeleteAccount.mockRejectedValueOnce(new SessionExpiredError())
+
+    await expect(useAccountStore.getState().deleteAccount('pw')).rejects.toBeInstanceOf(SessionExpiredError)
+
+    const s = useAccountStore.getState()
+    expect(s.session).toBeNull()
+    expect(s.sessionExpired).toBe(true)
   })
 })

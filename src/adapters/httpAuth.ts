@@ -28,6 +28,65 @@ async function parseBody(res: Response): Promise<unknown> {
 // 单飞锁：refresh 期间并发调用共享同一 promise。
 let inflightRefresh: Promise<AuthSession> | null = null
 
+// 后端有两类 401 都叫 AUTH_401，只能靠 message 区分：
+//  - authMiddleware：未登录 / 登录已过期（token 失效 → 应 refresh 重试）
+//  - 业务校验：旧密码错误 / 密码错误 / 账号不存在（应原样透传给用户，不能登出）
+// 若见 401 就 refresh+重试，改密/注销输错密码会被误判成会话失效并清 session（回归）。
+// 解析失败时按非 token 失效处理：宁可少一次刷新，也不能错误登出用户。
+const TOKEN_401_MESSAGES = new Set(['未登录', '登录已过期'])
+
+async function isTokenExpiry401(res: Response): Promise<boolean> {
+  if (res.status !== 401) return false
+  try {
+    const body = (await res.clone().json()) as { message?: unknown } | null
+    return typeof body?.message === 'string' && TOKEN_401_MESSAGES.has(body.message)
+  } catch {
+    return false
+  }
+}
+
+// 本模块内部的鉴权 fetch（change-password / delete-account 用）：token 失效 401 → refresh
+// 重试一次。不能复用 adapters/authedHttp——它反向依赖本模块的 refresh，互成环；故本地维护同型逻辑。
+async function authedSelfFetch(path: string, init: RequestInit): Promise<Response> {
+  const session = localSession.get()
+  if (!session) throw new SessionExpiredError()
+  const doFetch = async (jwt: string): Promise<Response> => {
+    try {
+      const headers = new Headers(init.headers)
+      headers.set('Authorization', `Bearer ${jwt}`)
+      return await fetch(`${BASE}${path}`, { ...init, headers })
+    } catch (e) {
+      if ((e as { name?: string } | null)?.name === 'AbortError') throw e
+      throw new NotNetworkError('网络不可用')
+    }
+  }
+  let res = await doFetch(session.jwt)
+  if (res.status !== 401) return res
+  // 业务 401（旧密码错误等）原样返回，交给调用方透传 message——绝不 refresh/清 session。
+  if (!(await isTokenExpiry401(res))) return res
+  let next
+  try {
+    next = await httpAuth.refresh()
+    localSession.set(next)
+  } catch (e) {
+    // 确定性失效 → 清 session + 统一默认文案（'AUTH_401:' 前缀会被 localizeError
+    // 映射成登录语境的「邮箱或密码错误」）；网络/服务端抖动保留会话原样抛。
+    if (e instanceof SessionExpiredError) {
+      localSession.clear()
+      throw new SessionExpiredError()
+    }
+    throw e
+  }
+  res = await doFetch(next.jwt)
+  // 重试后仍 token 失效 → 会话确实不可用；若这次是业务 401（如刷新后发现的密码错误），
+  // 同样原样返回，保留会话。
+  if (await isTokenExpiry401(res)) {
+    localSession.clear()
+    throw new SessionExpiredError()
+  }
+  return res
+}
+
 export const httpAuth: AuthPort = {
   async register(email, password) {
     let res: Response
@@ -96,17 +155,11 @@ export const httpAuth: AuthPort = {
   },
 
   async changePassword(oldPassword, newPassword) {
-    const session = localSession.get()
-    let res: Response
-    try {
-      res = await fetch(`${BASE}/api/auth/change-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.jwt ?? ''}` },
-        body: JSON.stringify({ oldPassword, newPassword }),
-      })
-    } catch {
-      throw new NotNetworkError('网络不可用')
-    }
+    const res = await authedSelfFetch('/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ oldPassword, newPassword }),
+    })
     const body = await parseBody(res)
     if (!res.ok) {
       // 后端 message 已是面向用户的中文（'旧密码错误'/'密码错误'）；走 AUTH_ code 映射会被
@@ -116,17 +169,11 @@ export const httpAuth: AuthPort = {
   },
 
   async deleteAccount(password) {
-    const session = localSession.get()
-    let res: Response
-    try {
-      res = await fetch(`${BASE}/api/account/delete`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.jwt ?? ''}` },
-        body: JSON.stringify({ password }),
-      })
-    } catch {
-      throw new NotNetworkError('网络不可用')
-    }
+    const res = await authedSelfFetch('/api/account/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    })
     const body = await parseBody(res)
     if (!res.ok) {
       // 后端 message 已是面向用户的中文（'旧密码错误'/'密码错误'）；走 AUTH_ code 映射会被

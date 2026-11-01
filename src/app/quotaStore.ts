@@ -1,7 +1,8 @@
 import { create } from 'zustand'
 import type { Quota } from '@/domain/quota'
 import { di } from './di'
-import { registerQuotaReset } from './accountStore'
+import { localSession } from './session'
+import { markSessionExpired, registerQuotaReset } from './accountStore'
 
 type ConsumeType = 'llm' | 'stt' | 'agg'
 
@@ -35,6 +36,10 @@ export const useQuotaStore = create<QuotaState>((set, get) => ({
     set({ hydrated: true })
   },
   refresh: async () => {
+    // 请求发起时是否存在会话：无 session 的 getQuota 必然抛 SessionExpiredError，但那是
+    // logout 后的预期静默失败（quota 保持 null → skeleton），不能反手把 sessionExpired 置 true
+    // ——否则登出后切游客会误弹「登录已过期」。真实过期时请求前本地有 session，仍会同步失效态。
+    const hadSession = localSession.get() !== null
     try {
       const q = await di.quota.getQuota()
       const resetPassed = new Date(q.resetAt).getTime() < Date.now()
@@ -42,8 +47,10 @@ export const useQuotaStore = create<QuotaState>((set, get) => ({
         ? { ...q, llmUsed: 0, sttUsedSec: 0, aggUsed: 0 }
         : q
       set({ quota: fixed, exhausted: isExhausted(fixed) })
-    } catch {
-      // 静默：UI 显 skeleton（quota=null）
+    } catch (e) {
+      // 会话确定性失效要同步 accountStore，否则 UI 无限「加载中」且无重登 CTA。
+      // 其余错误（网络抖动等）保持静默：UI 显 skeleton（quota=null）。
+      if (hadSession) markSessionExpired(e)
     }
   },
   consume: (type, amount) => {

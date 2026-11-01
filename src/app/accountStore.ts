@@ -97,6 +97,14 @@ async function postNetworkLogin(): Promise<void> {
   void maybeStartSync()
 }
 
+// 适配器 refresh 确定性失效（SessionExpiredError）时已清 localStorage session；这里同步
+// 内存态，让设置页额度行切到「登录已过期，点击重新登录」而非停在旧值/静默失败。
+export function markSessionExpired(e: unknown): void {
+  if (!(e instanceof SessionExpiredError)) return
+  localSession.clear()
+  useAccountStore.setState({ session: null, sessionStale: false, sessionExpired: true })
+}
+
 interface AccountState {
   account: Account | null
   session: AuthSession | null
@@ -172,7 +180,9 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     localAccount.set(account)
     // guest 走 'local' 分区（非 network account.id）。
     setCurrentOwner('local')
-    set({ account })
+    // 复位失效标记：从「登录已过期」引导页切游客时，不能把旧会话的过期态留给游客
+    // （capture 等屏会据此误弹「登录已过期，请重新登录」）。
+    set({ account, sessionStale: false, sessionExpired: false })
     // 切回 'local' 视图：清旧 owner 快照重载。guest 通常从 logout 或首装来，旧快照可能残留。
     void triggerStoreRehydrate()
     return account
@@ -220,32 +230,53 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     void postNetworkLogin()
   },
   upgradePlan: async (planId) => {
-    const r = await di.plan.upgrade(planId)
-    const cur = get().account
-    if (!cur) return
-    // 后端现真落库并返 account（§2.4）：优先用，保证本地=后端；旧 stub 响应无 account → 手拼。
-    const next: Account = r.account ?? { ...cur, plan: 'paid', paidPlanId: r.paidPlanId, paidExpiresAt: r.paidExpiresAt }
-    localAccount.set(next)
-    set({ account: next })
-    // quota refresh 由 UI 层 PlansSheet 调 useQuotaStore.getState().refresh()（单向依赖）
+    try {
+      const r = await di.plan.upgrade(planId)
+      const cur = get().account
+      if (!cur) return
+      // 后端现真落库并返 account（§2.4）：优先用，保证本地=后端；旧 stub 响应无 account → 手拼。
+      const next: Account = r.account ?? { ...cur, plan: 'paid', paidPlanId: r.paidPlanId, paidExpiresAt: r.paidExpiresAt }
+      localAccount.set(next)
+      set({ account: next })
+      // quota refresh 由 UI 层 PlansSheet 调 useQuotaStore.getState().refresh()（单向依赖）
+    } catch (e) {
+      markSessionExpired(e)
+      throw e
+    }
   },
   changePassword: async (oldPassword, newPassword) => {
-    await di.auth.changePassword(oldPassword, newPassword)
+    try {
+      await di.auth.changePassword(oldPassword, newPassword)
+    } catch (e) {
+      // 会话确定性失效时同步 UI（与 redeemCode/upgradePlan 同型）；业务错误（旧密码错误）原样抛。
+      markSessionExpired(e)
+      throw e
+    }
     // 后端已作废全部 refresh token（含本机）→ 清 session，UI 跳登录页。
     get().clearSession()
   },
   deleteAccount: async (password) => {
-    await di.auth.deleteAccount(password)
+    try {
+      await di.auth.deleteAccount(password)
+    } catch (e) {
+      markSessionExpired(e)
+      throw e
+    }
     // 后端已硬删账号+数据。本地全清：localStorage + 整个 IndexedDB（db.delete 删全库）+ logout。
     localStorage.clear()
     await db.delete().catch((e) => console.error('[accountStore] db.delete failed', e))
     get().logout()
   },
   redeemCode: async (code) => {
-    const r = await di.plan.redeem(code)
-    localAccount.set(r.account)
-    set({ account: r.account })
-    // quota refresh 由 UI 层调 useQuotaStore.getState().refresh()
+    try {
+      const r = await di.plan.redeem(code)
+      localAccount.set(r.account)
+      set({ account: r.account })
+      // quota refresh 由 UI 层调 useQuotaStore.getState().refresh()
+    } catch (e) {
+      markSessionExpired(e)
+      throw e
+    }
   },
   clearSession: () => {
     localSession.clear()

@@ -15,6 +15,9 @@ vi.mock('@/app/di', () => ({
 }))
 
 import { useQuotaStore } from '@/app/quotaStore'
+import { useAccountStore } from '@/app/accountStore'
+import { localSession } from '@/app/session'
+import { SessionExpiredError } from '@/ports'
 
 const futureIso = new Date(Date.now() + 86_400_000).toISOString()
 
@@ -29,9 +32,11 @@ const normalQuota: Quota = {
 }
 
 beforeEach(() => {
+  localStorage.clear()
   mocks.getQuota.mockReset()
   // 重置 store 状态（zustand 没有 reset API，直接 set 初始值）
   useQuotaStore.setState({ quota: null, hydrated: false, exhausted: false })
+  useAccountStore.setState({ session: null, sessionStale: false, sessionExpired: false })
 })
 
 describe('quotaStore', () => {
@@ -104,5 +109,30 @@ describe('quotaStore', () => {
     await useQuotaStore.getState().hydrate()
     await useQuotaStore.getState().hydrate()
     expect(mocks.getQuota).toHaveBeenCalledTimes(1)
+  })
+
+  it('refresh() 会话确定性失效 → 同步 accountStore.sessionExpired（不再无限加载中）', async () => {
+    const sess = { jwt: 'j', refreshToken: 'r', expiresAt: '2099' }
+    localSession.set(sess)
+    useAccountStore.setState({ session: sess, sessionExpired: false })
+    mocks.getQuota.mockRejectedValueOnce(new SessionExpiredError())
+
+    await useQuotaStore.getState().refresh()
+
+    expect(useAccountStore.getState().session).toBeNull()
+    expect(useAccountStore.getState().sessionExpired).toBe(true)
+  })
+
+  it('refresh() 无 session（logout 后的预期失败）→ 不把 sessionExpired 置 true', async () => {
+    // logout 会先清 localSession 再触发 quota refresh；此时 SessionExpiredError 是预期静默失败，
+    // 若误标 sessionExpired=true，登出后切游客会弹假的「登录已过期」。
+    useAccountStore.setState({ session: null, sessionExpired: false })
+    mocks.getQuota.mockRejectedValueOnce(new SessionExpiredError())
+
+    await useQuotaStore.getState().refresh()
+
+    const s = useAccountStore.getState()
+    expect(s.session).toBeNull()
+    expect(s.sessionExpired).toBe(false)
   })
 })
