@@ -134,6 +134,21 @@ jobs:
           fi
           ls -la release/
 
+      - name: Verify in-app update permission
+        # 回归护栏：Android 8+ 缺 REQUEST_INSTALL_PACKAGES 时，应用内更新的
+        # ACTION_VIEW 会被 PackageInstaller 静默丢弃——下载到 100% 却不弹安装器
+        # （v2.5.2-rc15 实锤）。华为商店合规曾把它注释掉，此处确保侧载包不会再漏。
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          AAPT2=$(find "$SDK_ROOT/build-tools" -type f -name aapt2 2>/dev/null | sort -V | tail -1)
+          if [ -z "$AAPT2" ]; then
+            echo "::warning::aapt2 not found under $SDK_ROOT/build-tools; skipping permission check"
+            exit 0
+          fi
+          "$AAPT2" dump permissions release/aiji.apk | tee /tmp/apk-permissions.txt
+          grep -q 'android.permission.REQUEST_INSTALL_PACKAGES' /tmp/apk-permissions.txt \
+            || { echo "::error::APK 缺少 REQUEST_INSTALL_PACKAGES，应用内更新下载后不会弹安装器"; exit 1; }
+
       - name: Upload APK artifact
         # 非发版触发（pull_request / workflow_dispatch）都上传 artifact 供私有自测下载。
         # tag 发版时跳过（Release 已附 APK 资产，artifact 冗余）。
