@@ -242,6 +242,7 @@ export const settings = {
   'settings.monthUnit': '月',
   'settings.yearUnit': '年',
   'settings.upgradeTo': '升级到{name}',
+  'settings.comingSoon': '敬请期待',
   'settings.featFreeLlm': '每日 20 次 LLM',
   'settings.featFreeStt': '每日 120 秒 STT',
   'settings.featFreeKey': '内置 Key',

@@ -242,6 +242,7 @@ export const settings = {
   'settings.monthUnit': 'month',
   'settings.yearUnit': 'year',
   'settings.upgradeTo': 'Upgrade to {name}',
+  'settings.comingSoon': 'Coming soon',
   'settings.featFreeLlm': '20 LLM calls/day',
   'settings.featFreeStt': '120s STT/day',
   'settings.featFreeKey': 'Built-in key',

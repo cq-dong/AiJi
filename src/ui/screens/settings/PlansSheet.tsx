@@ -89,9 +89,7 @@ export function PlansSheet({
                 <div className="flex items-center justify-between">
                   <span className="text-[15px] font-medium text-ink">{planName(p.id)}</span>
                   <span className="text-[13px] text-t2">
-                    {p.price === 0
-                      ? t('settings.free')
-                      : `¥${(p.price / 100).toFixed(0)}/${p.period === 'monthly' ? t('settings.monthUnit') : t('settings.yearUnit')}`}
+                    {p.price === 0 ? t('settings.free') : t('settings.comingSoon')}
                   </span>
                 </div>
                 <ul className="mt-2 space-y-1 text-[12px] text-t3">
@@ -107,7 +105,7 @@ export function PlansSheet({
                     disabled={busy}
                     onClick={() => void onUpgrade(p.id)}
                   >
-                    {t('settings.upgradeTo', { name: planName(p.id) })}
+                    {t('settings.comingSoon')}
                   </Button>
                 )}
               </div>
