@@ -42,9 +42,12 @@ public class MainActivity extends BridgeActivity {
         // Capacitor 8 默认注册 SystemBars 插件（insetsHandling=css），它会在 DecorView 上
         // 按 IME 高度设置底部 padding：键盘弹起时 WebView 本身已经缩到键盘上方。
         // 若此时仍把 IME 高度注入给前端做 padding，会把键盘高度扣两次（v2.5.2-rc18：
-        // 正文区塌陷、保存栏只剩顶部、下方大片空白）。v2.5.2-rc19 起先检查原生是否
-        // 已经为 IME 留出空间：已处理则把 --safe-ime 和 --safe-bottom 都置 0；
-        // 未处理（如插件被禁用）才回退到旧方案，由前端 max(--safe-bottom,--safe-ime) 顶起。
+        // 正文区塌陷、保存栏只剩顶部、下方大片空白）。
+        // v2.5.2-rc20：必须在 insets 分发后的下一帧再读 DecorView 的实际 padding。
+        // rc19 在 listener 当帧读取，WebView 134 上此时 padding 仍是旧值（0/导航栏），
+        // 误判为“原生未处理”，又注入了 --safe-ime=335px，真机仍然塌陷。
+        // 布局完成后：若 DecorView 已让出 systemBars/IME，对应 CSS 变量必须为 0；
+        // 若原生让出全部三边（Capacitor 8 + WebView < 140 的默认路径），三个都置 0。
         // D26: WindowInsetsCompat 返回的是设备像素（device px），而 CSS `px` 是密度无关像素
         // （1 CSS px = density 个 device px）。直接把 device px 当 CSS px 注入会让高密度屏
         // （density=3）的 100dp 状态栏变成 100 CSS px = 300 device px 的留白，上下各被撑出
@@ -52,28 +55,38 @@ public class MainActivity extends BridgeActivity {
         final float density = getResources().getDisplayMetrics().density;
         View root = findViewById(android.R.id.content);
         final View decor = getWindow().getDecorView();
+        // 快速连续变化（键盘动画）时只允许最后一帧的 post 注入，避免旧值覆盖新值。
+        final int[] pendingInsetSeq = {0};
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
-            int top = insets.getInsets(WindowInsetsCompat.Type.systemBars()).top;
-            int bottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom;
-            // A1 ①（兼容回退）：若原生没有替 IME 收缩 WebView，才把 IME 高度注入
-            // --safe-ime，由前端 max(var(--safe-bottom), var(--safe-ime)) 把输入面顶起。
-            // Capacitor 8 已处理时上面把两个变量置 0，这里只是保留旧 WebView/插件禁用
-            // 场景下的兜底。键盘收起时系统报 0，变量天然回落 0px，无需额外监听。
-            int ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
-            boolean imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime()) && ime > 0;
-            // Capacitor SystemBars 的 listener 挂在 DecorView 上，先于本 listener 执行并同步
-            // setPadding，因此这里读到的 paddingBottom 已是本次 insets 对应的值。
-            boolean imeHandledByViewport = imeVisible && decor.getPaddingBottom() >= ime;
-            int topCss = Math.round(top / density);
-            // 原生已按 IME 收缩 WebView 时，键盘上方的可视区不再需要底部安全区留白。
-            int bottomCss = imeHandledByViewport ? 0 : Math.round(bottom / density);
-            int imeCss = imeHandledByViewport ? 0 : Math.round(ime / density);
-            String js = "document.documentElement.style.setProperty('--safe-top','" + topCss + "px');"
-                      + "document.documentElement.style.setProperty('--safe-bottom','" + bottomCss + "px');"
-                      + "document.documentElement.style.setProperty('--safe-ime','" + imeCss + "px');";
-            if (this.bridge != null && this.bridge.getWebView() != null) {
-                this.bridge.getWebView().evaluateJavascript(js, null);
-            }
+            final int top = insets.getInsets(WindowInsetsCompat.Type.systemBars()).top;
+            final int bottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom;
+            final int ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+            final boolean imeVisible = ime > 0;
+            final int seq = ++pendingInsetSeq[0];
+            v.post(() -> {
+                if (seq != pendingInsetSeq[0]) return;
+                // 此时本次 insets 的 layout 已完成：Capacitor SystemBars 若替 WebView
+                // 让出了空间，DecorView 的 padding 会等于对应 inset（设备像素）。
+                int decorTop = decor.getPaddingTop();
+                int decorBottom = decor.getPaddingBottom();
+                boolean topHandled = top > 0 && decorTop >= top;
+                int bottomInset = imeVisible ? ime : bottom;
+                boolean bottomHandled = bottomInset > 0 && decorBottom >= bottomInset;
+                int topCss = topHandled ? 0 : Math.round(top / density);
+                int bottomCss = bottomHandled ? 0 : Math.round(bottom / density);
+                int imeCss = imeVisible && !bottomHandled ? Math.round(ime / density) : 0;
+                android.util.Log.d("AiJiInsets", "top=" + top + " decorTop=" + decorTop
+                        + " bottom=" + bottom + " decorBottom=" + decorBottom
+                        + " ime=" + ime + " imeVisible=" + imeVisible
+                        + " topHandled=" + topHandled + " bottomHandled=" + bottomHandled
+                        + " css=" + topCss + "/" + bottomCss + "/" + imeCss);
+                String js = "document.documentElement.style.setProperty('--safe-top','" + topCss + "px');"
+                          + "document.documentElement.style.setProperty('--safe-bottom','" + bottomCss + "px');"
+                          + "document.documentElement.style.setProperty('--safe-ime','" + imeCss + "px');";
+                if (this.bridge != null && this.bridge.getWebView() != null) {
+                    this.bridge.getWebView().evaluateJavascript(js, null);
+                }
+            });
             return insets;
         });
     }

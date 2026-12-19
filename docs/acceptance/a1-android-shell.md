@@ -6,12 +6,14 @@
 > 铁律：子代理只写分配文件、不 commit/push、TDD 先红后绿、`npx tsc -p tsconfig.app.json`
 > + `npx vitest run` 双绿才报完成。a1-native 无 vitest，门禁 = gradle 编译 + 静态 review。
 
-> **v2.5.2-rc19 更新（2026-12-19）**：Capacitor 8 默认注册的 SystemBars 插件已在
-> DecorView 上按 IME 高度加底部 padding，键盘弹起时 WebView 自身已缩到键盘上方。
-> MainActivity 会先用 `decor.getPaddingBottom() >= ime` 判断原生是否已经处理：
-> 已处理时把 `--safe-ime` / `--safe-bottom` 都注入为 0，避免 BareLayout 与 Sheet
-> 再把键盘高度扣一次（rc18 真机正文区塌陷的根因）；只有原生未处理的兜底场景才注入
-> 非零 `--safe-ime`。前端 `max(...)` 消费公式保持不变作为兜底。
+> **v2.5.2-rc20 更新（2026-12-19）**：Capacitor 8 默认注册的 SystemBars 插件已在
+> DecorView 上按 systemBars / IME 高度加 padding，键盘弹起时 WebView 自身已缩到键盘
+> 上方。MainActivity 在 insets 分发后的下一帧（`v.post`）读取 DecorView 实际的顶部/
+> 底部 padding：已处理的边把对应 `--safe-top` / `--safe-bottom` / `--safe-ime`
+> 注入为 0，避免 BareLayout 与 Sheet 再把键盘高度扣一次（rc18/rc19 真机正文区塌陷
+> 的根因）；只有原生未处理的兜底场景才注入非零值。前端 `max(...)` 保持不变。
+> rc19 在 insets listener 当帧读取 padding，在 WebView 134 真机上拿到旧值，已由 rc20
+> 修正为布局完成后读取。
 
 ## 现状（2026-10-05 lead 链路盘点，逐行核实）
 
