@@ -1,7 +1,7 @@
 // Port interfaces (PRD §7.3). PWA-agnostic; adapters implement these.
 // UI 层阶段：mock 适配器返回原型样例数据，真实采集/STT/LLM 后续接入。
 
-import type { Aggregate, AggregateScopeType, Category, ChatAnswer, ChatCite, ChatQuery, Conversation, Draft, Entry, EntryAi, FeedbackItem, GeoPoint, Memory, MemoryVerdict, Reminder, Settings, Tag } from '@/domain/types'
+import type { Aggregate, AggregateScopeType, Category, ChatAnswer, ChatCite, ChatQuery, Conversation, Draft, Entry, EntryAi, EntryPart, FeedbackItem, GeoPoint, Memory, MemoryVerdict, Reminder, Settings, Tag } from '@/domain/types'
 import type { Account, AuthSession } from '@/domain/account'
 import type { Quota } from '@/domain/quota'
 import type { PlanTier } from '@/domain/plan'
@@ -72,7 +72,12 @@ export interface StoragePort {
 export interface CapturePort {
   // onInterim: partial transcript (overwrites prior interim). onFinal: a finalized
   // segment (appends). WebSpeech live preview; Whisper final-quality STT is SttPort (deferred).
-  startAudio(opts: { onInterim?: (text: string) => void; onFinal?: (text: string) => void }): Promise<void>
+  // checkpoint enables durable per-chunk OPFS persistence for capture recordings; chat voice omits it.
+  startAudio(opts: {
+    onInterim?: (text: string) => void
+    onFinal?: (text: string) => void
+    checkpoint?: AudioRecordingCheckpointOptions
+  }): Promise<void>
   // Returns the recorded blob so the store can persist it (StoragePort.saveMedia).
   // blob undefined when MediaRecorder unsupported (degrades to transcript-only).
   stopAudio(): Promise<{ ref: string; durationSec: number; blob?: Blob; mime: string }>
@@ -101,6 +106,17 @@ export interface CapturePort {
    *  压缩成功且体积更小；否则原始 file 直通（压缩永不丢媒体）。
    *  posterBlob（视频分支）：0.1s 抽帧 JPEG；失败缺省。 */
   pickMedia(): Promise<{ ref: string; blob: Blob; kind: 'image' | 'video'; durationSec: number; mime: string; posterBlob?: Blob } | null>
+}
+
+export interface AudioRecordingCheckpointOptions {
+  sessionId: string
+  draftId: string
+  ownerId: string
+  baseParts: EntryPart[]
+  title?: string
+  location?: GeoPoint
+  finalized?: string
+  interim?: string
 }
 
 export interface SttPort {

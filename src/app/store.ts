@@ -34,8 +34,14 @@ import {
   maybeRollSummary,
 } from './chatHelpers'
 import { useAccountStore, registerStoreRehydrate } from './accountStore'
+import { getCurrentOwner } from './currentOwner'
 import { setCurrentLang, detectLang } from '@/app/currentLang'
 import { t } from '@/app/i18n'
+import { recoverInterruptedRecordings } from '@/app/recordingRecovery'
+import {
+  deleteRecordingCheckpointsForDraft,
+  updateRecordingCheckpoint,
+} from '@/adapters/recordingCheckpoint'
 
 // 视图状态 / 采集草稿（PRD §7.3 应用层）。entries 走 DexieStorage：D9 后首屏空状态（不再
 // seed 兜底），hydrate() 异步从 Dexie 载入真实条目替换；finishSave 同时落库 + 入队分类。
@@ -51,6 +57,10 @@ interface CaptureDraft {
   // Wave 4: if this capture resumed a persisted draft, the draft's id — so finishSave /
   // clearDraft can delete that draft row (multi-draft: each draft is its own row).
   resumedDraftId?: string
+  // Stable draft id shared by every recording checkpoint in this capture; removed only
+  // after a draft/entry commit succeeds so a kill after stopAudio() is also recoverable.
+  checkpointDraftId?: string
+  recordingSessionId?: string
 }
 
 // E2（2026-10-05）：加 export 供 reminderScheduler/chatHelpers 的 import type 引用
@@ -193,6 +203,28 @@ export interface UiState {
 }
 
 const emptyDraft: CaptureDraft = { parts: [], recording: false, saving: false, micDenied: false, finalized: '', interim: '', location: undefined, title: undefined }
+type PendingMediaWrite = { ref: string; blob: Blob; inFlight?: Promise<void> }
+const pendingCaptureMedia = new Map<string, PendingMediaWrite>()
+
+function persistPendingMedia(part: EntryPart): Promise<void> | undefined {
+  if (part.type === 'text') return undefined
+  const pending = pendingCaptureMedia.get(part.ref)
+  if (!pending) return undefined
+  pending.inFlight ??= di.storage.saveMedia(pending.ref, pending.blob).then(() => {
+    pendingCaptureMedia.delete(pending.ref)
+  }).finally(() => {
+    pending.inFlight = undefined
+  })
+  return pending.inFlight
+}
+
+async function persistPendingCaptureParts(parts: EntryPart[]): Promise<void> {
+  await Promise.all(parts.map((part) => persistPendingMedia(part)))
+}
+
+function discardPendingCaptureParts(parts: EntryPart[]): void {
+  for (const part of parts) if (part.type !== 'text') pendingCaptureMedia.delete(part.ref)
+}
 
 // range key (dateKey) for a scope+ref comes from @/domain/dateRange (A3: same ISO-week
 // algorithm the summary navigator uses, so filed entries match the period card).
@@ -251,6 +283,13 @@ export const useUiStore = create<UiState>((set, get) => ({
     try {
       // Wave 4: 先 purge >30d 软删条目（硬删 + cascade AI/提醒），再读列表（listTrashed 不返过期）。
       try { await di.storage.purgeExpired() } catch (e) { console.error('[store] purgeExpired failed', e) }
+      // Force-killed recordings live outside Dexie until they can be committed as a
+      // normal draft. Rebuild them before listDrafts so boot auto-restore can see them.
+      try {
+        await recoverInterruptedRecordings(di.storage, getCurrentOwner())
+      } catch (e) {
+        console.error('[store] recording recovery failed', e)
+      }
       const [entries, settings, categories, tags, aggregates, reminders, drafts, trashed, memories] = await Promise.all([
         di.storage.listEntries(),
         di.storage.getSettings(),
@@ -311,22 +350,53 @@ export const useUiStore = create<UiState>((set, get) => ({
     await get().hydrate()
   },
   startRecording: async () => {
+    const ownerId = getCurrentOwner()
+    const initial = get().capture
+    const draftId = initial.checkpointDraftId ?? initial.resumedDraftId ?? `draft-${crypto.randomUUID()}`
+    const sessionId = crypto.randomUUID()
     set((s) => ({ capture: { ...s.capture, finalized: '', interim: '' } }))
     get().primeLocation()
     try {
       await di.capture.startAudio({
-        onInterim: (t) => set((s) => ({ capture: { ...s.capture, interim: t } })),
-        onFinal: (t) => set((s) => ({ capture: { ...s.capture, finalized: s.capture.finalized + t, interim: '' } })),
+        checkpoint: {
+          sessionId,
+          draftId,
+          ownerId,
+          baseParts: initial.parts,
+          title: initial.title,
+          location: initial.location,
+        },
+        onInterim: (t) => {
+          if (getCurrentOwner() !== ownerId) return
+          set((s) => ({ capture: { ...s.capture, interim: t } }))
+          updateRecordingCheckpoint(sessionId, { interim: t })
+        },
+        onFinal: (t) => {
+          if (getCurrentOwner() !== ownerId) return
+          set((s) => ({ capture: { ...s.capture, finalized: s.capture.finalized + t, interim: '' } }))
+          updateRecordingCheckpoint(sessionId, { finalized: get().capture.finalized, interim: '' })
+        },
       })
-      set((s) => ({ capture: { ...s.capture, recording: true } }))
+      if (getCurrentOwner() !== ownerId) {
+        await di.capture.stopAudio()
+        return
+      }
+      set((s) => ({ capture: {
+        ...s.capture, recording: true, checkpointDraftId: draftId, recordingSessionId: sessionId,
+      } }))
+      const active = get().capture
+      updateRecordingCheckpoint(sessionId, { title: active.title, location: active.location })
     } catch (e) {
       console.error('[store] startAudio failed', e)
-      set((s) => ({ capture: { ...s.capture, recording: false, micDenied: true } }))
+      if (getCurrentOwner() === ownerId) {
+        set((s) => ({ capture: { ...s.capture, recording: false, micDenied: true } }))
+      }
     }
   },
   stopRecording: async () => {
     const s = get()
     if (!s.capture.recording) return
+    const recordingSessionId = s.capture.recordingSessionId
     let result: { ref: string; durationSec: number; blob?: Blob; mime?: string }
     try {
       result = await di.capture.stopAudio()
@@ -336,11 +406,26 @@ export const useUiStore = create<UiState>((set, get) => ({
     }
     const cur = get().capture
     const transcript = (cur.finalized + cur.interim).trim()
+    if (recordingSessionId) {
+      updateRecordingCheckpoint(recordingSessionId, {
+        durationSec: result.durationSec,
+        finalized: cur.finalized,
+        interim: cur.interim,
+        title: cur.title,
+        location: cur.location,
+      })
+    }
     // D4 尾巴3: 显式标 mediaType='audio'——PartView 已有 fallback 推断但显式更准（LLM prompt 分块 / 导出 extension 均依赖）
     const part: EntryPart = { type: 'audio', ref: result.ref, durationSec: Math.max(1, Math.round(result.durationSec)), transcript, mime: result.mime, mediaType: 'audio' }
-    if (result.blob) void di.storage.saveMedia(result.ref, result.blob).catch((e) => console.error('[store] saveMedia failed', e))
+    if (result.blob?.size) {
+      pendingCaptureMedia.set(result.ref, { ref: result.ref, blob: result.blob })
+      void persistPendingMedia(part)?.catch((e) => console.error('[store] saveMedia failed', e))
+    }
     set((s2) => ({
-      capture: { ...s2.capture, recording: false, finalized: '', interim: '', parts: [...s2.capture.parts, part] },
+      capture: {
+        ...s2.capture, recording: false, finalized: '', interim: '', recordingSessionId: undefined,
+        parts: [...s2.capture.parts, part],
+      },
     }))
   },
   beginSave: () => set((s) => ({ capture: { ...s.capture, recording: false, saving: true } })),
@@ -348,6 +433,17 @@ export const useUiStore = create<UiState>((set, get) => ({
     const s = get()
     const parts = s.capture.parts
     if (parts.length === 0) { set({ capture: emptyDraft, justSaved: false }); return }
+    const ownerId = getCurrentOwner()
+    const checkpointDraftId = s.capture.checkpointDraftId
+    // Do not discard the recording checkpoint until its full media blob is durable.
+    // A storage failure leaves the capture/checkpoint intact for retry.
+    try {
+      await persistPendingCaptureParts(parts)
+    } catch (e) {
+      console.error('[store] persistCaptureMedia failed', e)
+      if (getCurrentOwner() === ownerId) set((st) => ({ capture: { ...st.capture, saving: false } }))
+      return
+    }
     const now = new Date().toISOString()
     const entry: Entry = {
       id: crypto.randomUUID(),
@@ -358,13 +454,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       location: s.capture.location,
     }
     set({ capture: emptyDraft, entries: [entry, ...s.entries], justSaved: true })
-    // Wave 4: 保存成功 → 若本条目续自某草稿，删该草稿行（多草稿，每条独立），避免草稿视图残留已转正条目。
     const draftId = s.capture.resumedDraftId
-    if (draftId) {
-      void di.storage.deleteDraft(draftId)
-        .then(() => set((st) => ({ drafts: st.drafts.filter((d) => d.id !== draftId) })))
-        .catch((e) => console.error('[store] deleteDraft(resumed) failed', e))
-    }
     // D7: 先 await saveEntry 再 processEntry —— 否则慢 IndexedDB 上 saveEntry 未提交时 processEntry 的
     // getEntry 返 undefined → ready 更新静默跳过、无 catch 触发 → 条目卡 processing 永转圈。落库失败 →
     // 标 failed（UI 显重试，不是永转 processing）。
@@ -376,6 +466,16 @@ export const useUiStore = create<UiState>((set, get) => ({
       set((st) => ({ entries: st.entries.map((x) => (x.id === entry.id ? failed : x)) }))
       return
     }
+    // Wave 4: 条目成功落库后再删来源草稿，避免 saveEntry 失败时草稿先消失。
+    if (draftId) {
+      await di.storage.deleteDraft(draftId)
+        .then(() => set((st) => ({ drafts: st.drafts.filter((d) => d.id !== draftId) })))
+        .catch((e) => console.error('[store] deleteDraft(resumed) failed', e))
+    }
+    if (checkpointDraftId) {
+      await deleteRecordingCheckpointsForDraft(checkpointDraftId, ownerId)
+        .catch((e) => console.error('[store] clear recording checkpoint failed', e))
+    }
     // 分类入队（火忘）：AI 失败只伤 AI 层（条目标 failed，UI 可重试），采集存储已落库不受影响
     // isFresh=true → processEntry 完成若检出 reminderSuggestion 置 pendingReminder，AppShell 弹窗即时确认。
     void get().processEntry(entry.id, true)
@@ -385,8 +485,16 @@ export const useUiStore = create<UiState>((set, get) => ({
   addPart: (p) => set((s) => ({ capture: { ...s.capture, parts: [...s.capture.parts, p] } })),
   clearDraft: () => {
     // 内存草稿清空 + 若续自某草稿则删该 Dexie 行（避免清空后下次又恢复）。
-    const draftId = get().capture.resumedDraftId
+    const capture = get().capture
+    const draftId = capture.resumedDraftId
+    const checkpointDraftId = capture.checkpointDraftId
+    const ownerId = getCurrentOwner()
+    if (!capture.recording) discardPendingCaptureParts(capture.parts)
     set({ capture: emptyDraft })
+    if (checkpointDraftId && !capture.recording) {
+      void deleteRecordingCheckpointsForDraft(checkpointDraftId, ownerId)
+        .catch((e) => console.error('[store] clear recording checkpoint failed', e))
+    }
     if (draftId) {
       void di.storage.deleteDraft(draftId)
         .then(() => set((st) => ({ drafts: st.drafts.filter((d) => d.id !== draftId) })))
@@ -397,9 +505,11 @@ export const useUiStore = create<UiState>((set, get) => ({
     // Wave 4: 持久化当前 parts/title/location 为一条草稿。续自已有草稿则更新该行；否则新建（id=draft-<uuid>）。
     // 设 resumedDraftId 以便后续 save/clear/finishSave 命中同一条。recording/saving/micDenied 不存（运行期态）。
     const c = get().capture
-    if (c.parts.length === 0) return
+    if (c.recording || c.saving || c.parts.length === 0) return
+    const ownerId = getCurrentOwner()
+    const checkpointDraftId = c.checkpointDraftId
     const now = new Date().toISOString()
-    const id = c.resumedDraftId ?? `draft-${crypto.randomUUID()}`
+    const id = c.resumedDraftId ?? checkpointDraftId ?? `draft-${crypto.randomUUID()}`
     const existing = get().drafts.find((d) => d.id === id)
     const draft: Draft = {
       id,
@@ -410,14 +520,28 @@ export const useUiStore = create<UiState>((set, get) => ({
       updatedAt: now,
     }
     set((s) => ({ capture: { ...s.capture, resumedDraftId: id } }))
-    void di.storage.saveDraft(draft)
-      .then(() => {
+    void (async () => {
+      try {
+        await persistPendingCaptureParts(c.parts)
+        await di.storage.saveDraft(draft)
+        if (checkpointDraftId) {
+          await deleteRecordingCheckpointsForDraft(checkpointDraftId, ownerId)
+            .catch((e) => console.error('[store] clear recording checkpoint failed', e))
+        }
         set((s) => {
           const rest = s.drafts.filter((d) => d.id !== id)
-          return { drafts: [draft, ...rest].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()) }
+          const capture = s.capture.resumedDraftId === id
+            ? { ...s.capture, checkpointDraftId: undefined }
+            : s.capture
+          return {
+            capture,
+            drafts: [draft, ...rest].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+          }
         })
-      })
-      .catch((e) => console.error('[store] saveDraft failed', e))
+      } catch (e) {
+        console.error('[store] saveDraft failed', e)
+      }
+    })()
   },
   loadDraft: async (id) => {
     // id 给定：从草稿视图点某条 → 载入该条（覆盖当前 capture，用户显式选择续这条）。
@@ -436,7 +560,12 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   deleteDraft: async (id) => {
     // 丢弃一条草稿。若该草稿正被 capture 续着（resumedDraftId===id），同步清 capture。
+    const ownerId = getCurrentOwner()
+    const activeCapture = get().capture
+    if (activeCapture.resumedDraftId === id) discardPendingCaptureParts(activeCapture.parts)
     await di.storage.deleteDraft(id)
+    await deleteRecordingCheckpointsForDraft(id, ownerId)
+      .catch((e) => console.error('[store] clear recording checkpoint failed', e))
     set((s) => {
       const cap = s.capture.resumedDraftId === id ? emptyDraft : s.capture
       return { drafts: s.drafts.filter((d) => d.id !== id), capture: cap }
@@ -800,7 +929,10 @@ export const useUiStore = create<UiState>((set, get) => ({
     if (!get().settings.recordLocation) return
     if (get().capture.location) return
     void di.capture.getLocation().then((loc) => {
-      if (loc) set((s) => ({ capture: { ...s.capture, location: loc } }))
+      if (!loc) return
+      const sessionId = get().capture.recordingSessionId
+      set((s) => ({ capture: { ...s.capture, location: loc } }))
+      if (sessionId) updateRecordingCheckpoint(sessionId, { location: loc })
     })
   },
   deleteCategory: async (slug) => {

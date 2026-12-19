@@ -1,6 +1,12 @@
 import type { CapturePort } from '@/ports'
 import type { GeoPoint } from '@/domain/types'
 import { compressImageBlob, extractFrame } from '@/adapters/visionMedia'
+import {
+  beginRecordingCheckpoint,
+  deleteRecordingCheckpoint,
+  updateRecordingCheckpoint,
+  writeRecordingChunk,
+} from '@/adapters/recordingCheckpoint'
 
 // PWA capture adapter (PRD §7.3 "WebSpeech+getUserMedia"): mic via getUserMedia,
 // live STT preview via WebSpeech, recording via MediaRecorder. Whisper final-quality
@@ -32,6 +38,15 @@ let micAnalyser: AnalyserNode | null = null
 let recognition: SpeechRecognitionLike | null = null
 let chunks: Blob[] = []
 let startedAt = 0
+// Per-chunk durability writer. The MP4/WebM clusters stay in memory for the normal
+// stop path; the same bytes are written sequentially to OPFS for force-kill recovery.
+let checkpointWriter: {
+  sessionId: string
+  nextSeq: number
+  written: number
+  failed: boolean
+  chain: Promise<void>
+} | null = null
 
 // Camera + gallery state (Wave 2 capture redesign). The adapter owns the MediaStream
 // so the port stays the only entry point for capture; the screen passes a <video>
@@ -107,7 +122,7 @@ export const webCapture: CapturePort = {
     })
   },
 
-  async startAudio({ onInterim, onFinal }) {
+  async startAudio({ onInterim, onFinal, checkpoint }) {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('mic-unavailable')
     // t2s 字典预加载与 getUserMedia 并行——权限弹窗期间加载，不增启动延迟。
     const chineseReady = ensureChinese()
@@ -115,10 +130,44 @@ export const webCapture: CapturePort = {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true })
 
     chunks = []
+    checkpointWriter = null
+    startedAt = Date.now()
     if (typeof MediaRecorder !== 'undefined') {
       try {
         recorder = new MediaRecorder(stream)
-        recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data) }
+        const mime = recorder.mimeType || 'audio/webm'
+        if (checkpoint) {
+          const writer = { sessionId: checkpoint.sessionId, nextSeq: 0, written: 0, failed: false, chain: Promise.resolve() }
+          if (beginRecordingCheckpoint({ ...checkpoint, mime })) checkpointWriter = writer
+          recorder.ondataavailable = (e) => {
+            if (e.data.size <= 0) return
+            chunks.push(e.data)
+            if (checkpointWriter !== writer || writer.failed) return
+            const seq = writer.nextSeq++
+            const chunk = e.data
+            writer.chain = writer.chain.then(async () => {
+              let lastError: unknown
+              for (let attempt = 0; attempt < 2 && !writer.failed; attempt++) {
+                try {
+                  await writeRecordingChunk(writer.sessionId, seq, chunk)
+                  writer.written = seq + 1
+                  updateRecordingCheckpoint(writer.sessionId, {
+                    chunkCount: writer.written,
+                    durationSec: Math.max(0.1, (Date.now() - startedAt) / 1000),
+                    updatedAt: Date.now(),
+                  })
+                  return
+                } catch (error) {
+                  lastError = error
+                }
+              }
+              writer.failed = true
+              console.error('[webCapture] recording checkpoint write failed', lastError)
+            })
+          }
+        } else {
+          recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data) }
+        }
         // timeslice=1000ms：强制 dataavailable 周期性触发，产出合法多 Cluster webm。
         // 不传 timeslice 时 MediaRecorder 只在 stop 时吐单个 Cluster，Segment/Cluster 尺寸
         // 字段写成无效 EBML —— 短录音尚能解析，但 >~60s 的录音产出的 webm 容器结构性损坏，
@@ -131,12 +180,18 @@ export const webCapture: CapturePort = {
         // （否则 throw 传播到 store catch 只设 recording:false，stopAudio 早返不发 track.stop → mic 灯长亮）。
         // 降级：WebSpeech live 预览仍可用（独立于 stream），stopAudio 返 blob=undefined（transcript-only）。
         console.error('[webCapture] MediaRecorder construction failed', e)
+        if (checkpointWriter) {
+          void deleteRecordingCheckpoint(checkpointWriter.sessionId)
+          checkpointWriter = null
+        }
         stream?.getTracks().forEach((t) => t.stop())
         stream = null
         recorder = null
       }
+    } else if (checkpoint) {
+      const writer = { sessionId: checkpoint.sessionId, nextSeq: 0, written: 0, failed: false, chain: Promise.resolve() }
+      if (beginRecordingCheckpoint({ ...checkpoint, mime: 'audio/webm' })) checkpointWriter = writer
     }
-    startedAt = Date.now()
 
     // 波形抽头：建立 analyser 供 getMicAnalyser() 读取。失败静默——波形降级为 CSS 假条。
     // （stream 可能因上方 MediaRecorder 降级路径被置 null，此时跳过抽头。）
@@ -181,6 +236,7 @@ export const webCapture: CapturePort = {
 
   async stopAudio() {
     const durationSec = Math.max(0.1, (Date.now() - startedAt) / 1000)
+    const stoppingWriter = checkpointWriter
     try { recognition?.stop() } catch { /* noop */ }
     recognition = null
     let blob: Blob | undefined
@@ -196,11 +252,22 @@ export const webCapture: CapturePort = {
         recorder!.stop()
       })
     }
+    // The final dataavailable event precedes onstop in MediaRecorder. Drain the
+    // sequential chunk queue before returning so the closing cluster is durable too.
+    if (stoppingWriter) {
+      await stoppingWriter.chain
+      updateRecordingCheckpoint(stoppingWriter.sessionId, {
+        durationSec,
+        chunkCount: stoppingWriter.written,
+        updatedAt: Date.now(),
+      })
+    }
     stream?.getTracks().forEach((t) => t.stop())
-    const ref = `audio-${crypto.randomUUID()}`
+    const ref = stoppingWriter ? `audio-${stoppingWriter.sessionId}` : `audio-${crypto.randomUUID()}`
     recorder = null
     stream = null
     chunks = []
+    checkpointWriter = null
     micAnalyser = null
     void audioCtx?.close().catch(() => { /* noop */ })
     audioCtx = null
