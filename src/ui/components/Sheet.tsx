@@ -65,10 +65,10 @@ export function Sheet({
         transition={{ duration: reduce ? 0 : 0.18 }}
       />
       <motion.div
-        // A1 ①：面板底部 padding = max(16px, --safe-bottom, --safe-ime)。Capacitor 8
-        // 已按 IME 收缩 WebView 时 MainActivity 会把这两个变量置 0（避免重复扣键盘高度），
-        // sheet 的 fixed 视口本身就在键盘上方；只有原生未处理 IME 的兜底路径才会得到
-        // 非零 --safe-ime。web 端缺省 0 → 零行为变化。
+        // A1 ①：面板底部 padding = max(16px, --safe-bottom, --safe-ime)。系统 / Capacitor
+        // 原生壳已把 WebView 缩到键盘上方时，MainActivity 会按 WebView 实际屏幕几何把
+        // 已处理的变量置 0（避免重复扣键盘高度），sheet 的 fixed 视口本身就在键盘上方；
+        // 只有原生未处理 IME 的兜底路径才会得到非零 --safe-ime。web 端缺省 0 → 零行为变化。
         className="relative flex max-h-[88vh] flex-col rounded-t-[32px] border-t border-white/10 bg-card pt-2 shadow-sheet"
         style={{ y, paddingBottom: 'max(16px, var(--safe-bottom, 0px), var(--safe-ime, 0px))' }}
         initial={{ y: '100%' }}

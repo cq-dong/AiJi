@@ -1,8 +1,11 @@
 package com.cqdong.aiji;
 
+import android.os.Build;
 import android.os.Bundle;
+import android.util.DisplayMetrics;
 import android.view.View;
 import android.webkit.WebSettings;
+import android.webkit.WebView;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -43,18 +46,18 @@ public class MainActivity extends BridgeActivity {
         // 按 IME 高度设置底部 padding：键盘弹起时 WebView 本身已经缩到键盘上方。
         // 若此时仍把 IME 高度注入给前端做 padding，会把键盘高度扣两次（v2.5.2-rc18：
         // 正文区塌陷、保存栏只剩顶部、下方大片空白）。
-        // v2.5.2-rc20：必须在 insets 分发后的下一帧再读 DecorView 的实际 padding。
-        // rc19 在 listener 当帧读取，WebView 134 上此时 padding 仍是旧值（0/导航栏），
-        // 误判为“原生未处理”，又注入了 --safe-ime=335px，真机仍然塌陷。
-        // 布局完成后：若 DecorView 已让出 systemBars/IME，对应 CSS 变量必须为 0；
-        // 若原生让出全部三边（Capacitor 8 + WebView < 140 的默认路径），三个都置 0。
+        // v2.5.2-rc21：真机实测发现系统直接把 WebView 布局在“状态栏下方 → 键盘/导航栏
+        // 上方”的可见区（adjust=resize，WebView bounds [0,118][1080,1408]，高 1290），DecorView
+        // padding 始终是 0。因此不能用 padding 判断，必须看 WebView 自己在屏幕上的位置
+        // 与高度：若上下留出的 gap 已经覆盖 systemBars / IME，CSS 变量必须置 0；否则
+        // 前端 max(--safe-bottom,--safe-ime) 会再扣一次，把正文区压成 0 高。
+        // 读取同样必须等 insets 分发后的下一帧布局完成（v.post）。
         // D26: WindowInsetsCompat 返回的是设备像素（device px），而 CSS `px` 是密度无关像素
         // （1 CSS px = density 个 device px）。直接把 device px 当 CSS px 注入会让高密度屏
         // （density=3）的 100dp 状态栏变成 100 CSS px = 300 device px 的留白，上下各被撑出
         // 3 倍空白。必须除以 displayMetrics.density 换算成 CSS px 再注入。
         final float density = getResources().getDisplayMetrics().density;
         View root = findViewById(android.R.id.content);
-        final View decor = getWindow().getDecorView();
         // 快速连续变化（键盘动画）时只允许最后一帧的 post 注入，避免旧值覆盖新值。
         final int[] pendingInsetSeq = {0};
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
@@ -65,18 +68,30 @@ public class MainActivity extends BridgeActivity {
             final int seq = ++pendingInsetSeq[0];
             v.post(() -> {
                 if (seq != pendingInsetSeq[0]) return;
-                // 此时本次 insets 的 layout 已完成：Capacitor SystemBars 若替 WebView
-                // 让出了空间，DecorView 的 padding 会等于对应 inset（设备像素）。
-                int decorTop = decor.getPaddingTop();
-                int decorBottom = decor.getPaddingBottom();
-                boolean topHandled = top > 0 && decorTop >= top;
+                if (this.bridge == null || this.bridge.getWebView() == null) return;
+                WebView webView = this.bridge.getWebView();
+                int screenHeight;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    screenHeight = getWindowManager().getCurrentWindowMetrics().getBounds().height();
+                } else {
+                    DisplayMetrics realMetrics = new DisplayMetrics();
+                    getWindowManager().getDefaultDisplay().getRealMetrics(realMetrics);
+                    screenHeight = realMetrics.heightPixels;
+                }
+                int[] loc = new int[2];
+                webView.getLocationOnScreen(loc);
+                int webTopGap = Math.max(0, loc[1]);
+                int webBottomGap = Math.max(0, screenHeight - (loc[1] + webView.getHeight()));
+                int tolerance = Math.max(2, Math.round(density));
+                boolean topHandled = top > 0 && webTopGap >= top - tolerance;
                 int bottomInset = imeVisible ? ime : bottom;
-                boolean bottomHandled = bottomInset > 0 && decorBottom >= bottomInset;
+                boolean bottomHandled = bottomInset > 0 && webBottomGap >= bottomInset - tolerance;
                 int topCss = topHandled ? 0 : Math.round(top / density);
                 int bottomCss = bottomHandled ? 0 : Math.round(bottom / density);
                 int imeCss = imeVisible && !bottomHandled ? Math.round(ime / density) : 0;
-                android.util.Log.d("AiJiInsets", "top=" + top + " decorTop=" + decorTop
-                        + " bottom=" + bottom + " decorBottom=" + decorBottom
+                android.util.Log.d("AiJiInsets", "screenH=" + screenHeight + " webY=" + loc[1]
+                        + " webH=" + webView.getHeight() + " gapTop=" + webTopGap + " gapBottom=" + webBottomGap
+                        + " top=" + top + " bottom=" + bottom
                         + " ime=" + ime + " imeVisible=" + imeVisible
                         + " topHandled=" + topHandled + " bottomHandled=" + bottomHandled
                         + " css=" + topCss + "/" + bottomCss + "/" + imeCss);
