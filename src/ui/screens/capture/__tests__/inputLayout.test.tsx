@@ -172,4 +172,86 @@ describe('Capture keyboard layout', () => {
     })
     expect(findButton('语音')).toBeTruthy()
   })
+
+  it('scrolls the focused textarea into view when the keyboard shrinks the scroller', async () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      cb(performance.now())
+      return 1
+    })
+    const originalResizeObserver = (globalThis as Record<string, unknown>).ResizeObserver
+    let observerCallback: ResizeObserverCallback | null = null
+    const observed: Element[] = []
+    class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observerCallback = cb
+      }
+      observe(el: Element) {
+        observed.push(el)
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    ;(globalThis as Record<string, unknown>).ResizeObserver = FakeResizeObserver
+
+    try {
+      container = document.createElement('div')
+      document.body.appendChild(container)
+      root = createRoot(container)
+      await act(async () => {
+        root!.render(
+          <MemoryRouter initialEntries={['/capture']}>
+            <Capture />
+          </MemoryRouter>,
+        )
+      })
+
+      const main = container.querySelector('main')!
+      const textarea = container.querySelector('textarea')!
+      const scrollBy = vi.fn()
+      Object.defineProperty(main, 'scrollBy', { value: scrollBy, configurable: true })
+
+      // 模拟安卓 WebView 在键盘展开前的可视区与输入框位置。
+      let mainBottom = 700
+      const textareaRect = () => ({
+        top: 554,
+        bottom: 650,
+        left: 0,
+        right: 360,
+        width: 360,
+        height: 96,
+        x: 0,
+        y: 554,
+        toJSON: () => ({}),
+      }) as DOMRect
+      main.getBoundingClientRect = () => ({
+        top: 80,
+        bottom: mainBottom,
+        left: 0,
+        right: 360,
+        width: 360,
+        height: mainBottom - 80,
+        x: 0,
+        y: 80,
+        toJSON: () => ({}),
+      }) as DOMRect
+      textarea.getBoundingClientRect = textareaRect
+
+      await act(async () => { textarea.focus() })
+      expect(observerCallback, '写字时应开始观察滚动容器尺寸').toBeTruthy()
+      expect(observed).toContain(main)
+      scrollBy.mockClear()
+
+      // 键盘弹起后 WebView 被原生缩到键盘上方：滚动容器底部从 700 降到 380，
+      // 输入框此时完全落到可视区下方。
+      mainBottom = 380
+      await act(async () => {
+        observerCallback!([] as unknown as ResizeObserverEntry[], null as unknown as ResizeObserver)
+      })
+      expect(scrollBy).toHaveBeenCalled()
+      expect(scrollBy.mock.calls.at(-1)?.[0]).toMatchObject({ top: 290, behavior: 'auto' })
+    } finally {
+      ;(globalThis as Record<string, unknown>).ResizeObserver = originalResizeObserver
+      rafSpy.mockRestore()
+    }
+  })
 })

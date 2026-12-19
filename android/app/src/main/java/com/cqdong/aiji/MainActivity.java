@@ -39,23 +39,35 @@ public class MainActivity extends BridgeActivity {
         WindowInsetsControllerCompat ic = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
         ic.setAppearanceLightStatusBars(true);
         ic.setAppearanceLightNavigationBars(true);
+        // Capacitor 8 默认注册 SystemBars 插件（insetsHandling=css），它会在 DecorView 上
+        // 按 IME 高度设置底部 padding：键盘弹起时 WebView 本身已经缩到键盘上方。
+        // 若此时仍把 IME 高度注入给前端做 padding，会把键盘高度扣两次（v2.5.2-rc18：
+        // 正文区塌陷、保存栏只剩顶部、下方大片空白）。v2.5.2-rc19 起先检查原生是否
+        // 已经为 IME 留出空间：已处理则把 --safe-ime 和 --safe-bottom 都置 0；
+        // 未处理（如插件被禁用）才回退到旧方案，由前端 max(--safe-bottom,--safe-ime) 顶起。
         // D26: WindowInsetsCompat 返回的是设备像素（device px），而 CSS `px` 是密度无关像素
         // （1 CSS px = density 个 device px）。直接把 device px 当 CSS px 注入会让高密度屏
         // （density=3）的 100dp 状态栏变成 100 CSS px = 300 device px 的留白，上下各被撑出
         // 3 倍空白。必须除以 displayMetrics.density 换算成 CSS px 再注入。
         final float density = getResources().getDisplayMetrics().density;
         View root = findViewById(android.R.id.content);
+        final View decor = getWindow().getDecorView();
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
             int top = insets.getInsets(WindowInsetsCompat.Type.systemBars()).top;
             int bottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom;
-            // A1 ①: decorFits=false 下 WebView 不随软键盘 resize，键盘会遮住底部输入面。
-            // 须手动取 IME inset 注入第三个 CSS 变量 --safe-ime，前端用
-            // max(var(--safe-bottom), var(--safe-ime)) 把输入面顶起。
-            // 键盘收起时系统报 0，变量天然回落 0px，无需额外监听。
+            // A1 ①（兼容回退）：若原生没有替 IME 收缩 WebView，才把 IME 高度注入
+            // --safe-ime，由前端 max(var(--safe-bottom), var(--safe-ime)) 把输入面顶起。
+            // Capacitor 8 已处理时上面把两个变量置 0，这里只是保留旧 WebView/插件禁用
+            // 场景下的兜底。键盘收起时系统报 0，变量天然回落 0px，无需额外监听。
             int ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+            boolean imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime()) && ime > 0;
+            // Capacitor SystemBars 的 listener 挂在 DecorView 上，先于本 listener 执行并同步
+            // setPadding，因此这里读到的 paddingBottom 已是本次 insets 对应的值。
+            boolean imeHandledByViewport = imeVisible && decor.getPaddingBottom() >= ime;
             int topCss = Math.round(top / density);
-            int bottomCss = Math.round(bottom / density);
-            int imeCss = Math.round(ime / density);
+            // 原生已按 IME 收缩 WebView 时，键盘上方的可视区不再需要底部安全区留白。
+            int bottomCss = imeHandledByViewport ? 0 : Math.round(bottom / density);
+            int imeCss = imeHandledByViewport ? 0 : Math.round(ime / density);
             String js = "document.documentElement.style.setProperty('--safe-top','" + topCss + "px');"
                       + "document.documentElement.style.setProperty('--safe-bottom','" + bottomCss + "px');"
                       + "document.documentElement.style.setProperty('--safe-ime','" + imeCss + "px');";

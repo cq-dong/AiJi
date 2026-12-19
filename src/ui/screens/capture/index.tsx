@@ -187,16 +187,25 @@ export default function Capture() {
     const scheduleReveal = () => {
       window.requestAnimationFrame(() => revealWritingSurface())
     }
+    const scroller = captureMainRef.current
     const visualViewport = window.visualViewport
     visualViewport?.addEventListener('resize', scheduleReveal)
     visualViewport?.addEventListener('scroll', scheduleReveal)
     window.addEventListener('resize', scheduleReveal)
-    // 等键盘动画和 --safe-ime 注入都稳定后再校正一次。
+    // Android Capacitor 的键盘 resize 最终体现在 <main> 高度收缩上。直接观察
+    // 滚动容器尺寸，比只依赖 window.resize 的触发时机更可靠；工具栏收起 / 键盘
+    // 完全展开 / 旋转都会重新把正在写的输入框滚进可视区。
+    const resizeObserver = typeof ResizeObserver !== 'undefined' && scroller
+      ? new ResizeObserver(scheduleReveal)
+      : null
+    if (resizeObserver && scroller) resizeObserver.observe(scroller)
+    // 等键盘动画和原生 inset 变化都稳定后再兜底校正一次。
     const settleTimer = window.setTimeout(scheduleReveal, 320)
     return () => {
       visualViewport?.removeEventListener('resize', scheduleReveal)
       visualViewport?.removeEventListener('scroll', scheduleReveal)
       window.removeEventListener('resize', scheduleReveal)
+      resizeObserver?.disconnect()
       window.clearTimeout(settleTimer)
     }
   }, [writing, revealWritingSurface])

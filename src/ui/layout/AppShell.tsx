@@ -128,9 +128,11 @@ export function BareLayout() {
     >
       <Statusbar />
       {/* D1: 裸层内容区底部留安全区空间，避免采集页底部操作 / 详情页底部按钮被系统导航栏遮挡。
-          A1 ①：paddingBottom 升级为 max(--safe-bottom, --safe-ime)——软键盘顶起时 in-flow
-          底部输入面（chat composer / capture 文本区+浮动操作条 / detail 底部按钮）随 main
-          内缩顶起不被遮。--safe-ime 由 MainActivity 注入（键盘收起报 0 天然回落），
+          A1 ①：paddingBottom = max(--safe-bottom, --safe-ime)。
+          ⚠️ Capacitor 8 的 SystemBars 插件已在 DecorView 上按 IME 高度收缩 WebView，
+          MainActivity 检测到这一点时会把 --safe-bottom / --safe-ime 都注入为 0，
+          所以这里不会再重复扣一次键盘高度（rc18 正文区塌陷的根因）。
+          只有原生未处理 IME 的兜底路径才会得到非零 --safe-ime，由这里把输入面顶起；
           web 端缺省 0 → 零行为变化。 */}
       <main
         className="flex-1 overflow-y-auto overscroll-behavior-y-contain"
