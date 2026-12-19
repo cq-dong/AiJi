@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Capacitor } from '@capacitor/core'
 import { useUiStore } from '@/app/store'
@@ -60,6 +60,11 @@ function ActionToast({
 
 type View = 'compose' | 'camera'
 
+function isWritingElement(target: EventTarget | null): target is HTMLInputElement | HTMLTextAreaElement {
+  return target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement && target.name === 'captureTitle')
+}
+
 export default function Capture() {
   const navigate = useNavigate()
   const parts = useUiStore((s) => s.capture.parts)
@@ -89,6 +94,10 @@ export default function Capture() {
   const [textDraft, setTextDraft] = useState('')
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({})
   const composerRef = useRef<HTMLTextAreaElement>(null)
+  const captureMainRef = useRef<HTMLElement>(null)
+  const activeWritingRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
+  const blurTimerRef = useRef<number | null>(null)
+  const [writing, setWriting] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
   // Task 16: 富 toast（带可选 action 链接）—— 采集失败引导 / session 过期。
   const [actionToast, setActionToast] = useState<{
@@ -124,6 +133,77 @@ export default function Capture() {
   // after hydrated transitions to true to catch the loadDraft async race.
   const [showDraftHint, setShowDraftHint] = useState(() => parts.length > 0)
   const draftChecked = useRef(parts.length > 0)
+
+  // 键盘会同时压缩可视高度、上移底部 inset；两者生效的时序在不同 ROM/WebView
+  // 上并不一致。输入框聚焦、文本增长和 viewport 尺寸变化后都做一次最小滚动，
+  // 只调整采集页自己的滚动容器，避免把外层 BareLayout 一起滚动。
+  const revealWritingSurface = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const scroller = captureMainRef.current
+    const target = activeWritingRef.current
+    if (!scroller || !target || !scroller.contains(target)) return
+    const scrollerRect = scroller.getBoundingClientRect()
+    const targetRect = target.getBoundingClientRect()
+    const inset = 20
+    let delta = 0
+    if (targetRect.bottom > scrollerRect.bottom - inset) {
+      delta = targetRect.bottom - scrollerRect.bottom + inset
+    } else if (targetRect.top < scrollerRect.top + inset) {
+      delta = targetRect.top - scrollerRect.top - inset
+    }
+    if (delta !== 0) {
+      if (typeof scroller.scrollBy === 'function') {
+        scroller.scrollBy({ top: delta, behavior })
+      } else {
+        scroller.scrollTop += delta
+      }
+    }
+  }, [])
+
+  const beginWriting = useCallback((target: HTMLInputElement | HTMLTextAreaElement) => {
+    if (blurTimerRef.current !== null) {
+      window.clearTimeout(blurTimerRef.current)
+      blurTimerRef.current = null
+    }
+    activeWritingRef.current = target
+    setWriting(true)
+  }, [])
+
+  const focusComposer = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const composer = composerRef.current
+    if (!composer) return
+    beginWriting(composer)
+    composer.focus()
+    window.requestAnimationFrame(() => revealWritingSurface(behavior))
+  }, [beginWriting, revealWritingSurface])
+
+  useEffect(() => {
+    if (!writing) return
+    const frame = window.requestAnimationFrame(() => revealWritingSurface())
+    return () => window.cancelAnimationFrame(frame)
+  }, [writing, textDraft, revealWritingSurface])
+
+  useEffect(() => {
+    if (!writing) return
+    const scheduleReveal = () => {
+      window.requestAnimationFrame(() => revealWritingSurface())
+    }
+    const visualViewport = window.visualViewport
+    visualViewport?.addEventListener('resize', scheduleReveal)
+    visualViewport?.addEventListener('scroll', scheduleReveal)
+    window.addEventListener('resize', scheduleReveal)
+    // 等键盘动画和 --safe-ime 注入都稳定后再校正一次。
+    const settleTimer = window.setTimeout(scheduleReveal, 320)
+    return () => {
+      visualViewport?.removeEventListener('resize', scheduleReveal)
+      visualViewport?.removeEventListener('scroll', scheduleReveal)
+      window.removeEventListener('resize', scheduleReveal)
+      window.clearTimeout(settleTimer)
+    }
+  }, [writing, revealWritingSurface])
+
+  useEffect(() => () => {
+    if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current)
+  }, [])
 
   // Mirror into a ref so the unmount cleanup revokes the latest object URLs.
   const urlsRef = useRef<Record<string, string>>({})
@@ -175,8 +255,8 @@ export default function Capture() {
   useEffect(() => {
     if (micDenied || !wantFocusRef.current) return
     wantFocusRef.current = false
-    composerRef.current?.focus()
-  }, [micDenied])
+    focusComposer()
+  }, [micDenied, focusComposer])
 
   // recordLocation 修复：capture 屏挂载即取地点，覆盖文本/相机/相册条目（此前仅语音
   // startRecording 调 primeLocation → 其他条目类型 entry.location 恒丢）。幂等：recordLocation
@@ -346,8 +426,7 @@ export default function Capture() {
     else if (mode === 'camera') openCamera()
     else if (mode === 'gallery') void handleGallery()
     else if (mode === 'text') {
-      wantFocusRef.current = true
-      composerRef.current?.focus()
+      focusComposer()
     }
     // eslint 依赖数组写全会每渲染重跑——guard ref 已保证幂等，刻意只在挂载消费。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -416,7 +495,25 @@ export default function Capture() {
   const liveTranscript = (finalized + interim).trim()
 
   return (
-    <div className="relative flex h-full w-full flex-col bg-page">
+    <div
+      className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-page"
+      onFocusCapture={(e) => {
+        if (!isWritingElement(e.target)) return
+        beginWriting(e.target)
+        window.requestAnimationFrame(() => revealWritingSurface('smooth'))
+      }}
+      onBlurCapture={(e) => {
+        if (!isWritingElement(e.target)) return
+        if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current)
+        // 延迟一拍确认焦点没有落到另一个输入框；也避开保存按钮 click 的时序。
+        blurTimerRef.current = window.setTimeout(() => {
+          blurTimerRef.current = null
+          if (isWritingElement(document.activeElement)) return
+          activeWritingRef.current = null
+          setWriting(false)
+        }, 80)
+      }}
+    >
       <CaptureKeyframes />
 
       {showHeader && (
@@ -446,7 +543,7 @@ export default function Capture() {
         </div>
       )}
 
-      <main className="relative flex-1 overflow-y-auto">
+      <main ref={captureMainRef} className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {view === 'compose' && (
           micDenied && !recording ? (
             <NoMicPanel
@@ -491,7 +588,7 @@ export default function Capture() {
                 empty={parts.length === 0}
                 textareaRef={composerRef}
               />
-              {parts.length === 0 && !recording && (
+              {parts.length === 0 && !recording && !writing && (
                 <p className="text-[11px] leading-relaxed text-t3/80 animate-fade-in-up">
                   {t('capture.emptyHint')}
                 </p>
@@ -513,18 +610,26 @@ export default function Capture() {
           // Wave 3 #2: compact recording bar at footer — parts list stays visible
           <VoiceBar elapsed={elapsed} onStop={handleStopVoice} />
         ) : !micDenied && (
-          <footer className="flex shrink-0 flex-col gap-3 border-t border-brd/70 bg-card/90 px-4 pb-5 pt-3 backdrop-blur-lg">
-            <CaptureToolbar
-              onText={() => {
-                wantFocusRef.current = true
-                composerRef.current?.focus()
-                composerRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-              }}
-              onVoice={handleVoice}
-              onCamera={openCamera}
-              onGallery={handleGallery}
-              disabled={saving || quotaBlocked}
-            />
+          <footer
+            className={
+              'flex shrink-0 flex-col border-t border-brd/70 bg-card/90 px-4 backdrop-blur-lg transition-[padding,gap] duration-150 ease-out ' +
+              (writing ? 'gap-2 pb-3 pt-2' : 'gap-3 pb-5 pt-3')
+            }
+          >
+            {/* 写字时收起四宫格工具行：键盘 + 整排工具 + 保存栏会把正文区压到
+                不可见。工具行隐藏后 SaveBar 仍贴底，可直接存草稿/保存；失焦
+                后工具行恢复。 */}
+            {!writing && (
+              <CaptureToolbar
+                onText={() => {
+                  focusComposer('smooth')
+                }}
+                onVoice={handleVoice}
+                onCamera={openCamera}
+                onGallery={handleGallery}
+                disabled={saving || quotaBlocked}
+              />
+            )}
             <SaveBar
               saving={saving}
               disabled={parts.length === 0 && !textDraft.trim()}

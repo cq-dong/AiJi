@@ -76,15 +76,15 @@ export function CaptureHeader({
   onClose: () => void
 }) {
   const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState('')
+  const draftRef = useRef(title ?? '')
   const t = useT()
 
   const startEdit = () => {
-    setDraft(title ?? '')
+    draftRef.current = title ?? ''
     setEditing(true)
   }
   const commit = () => {
-    const v = draft.trim()
+    const v = draftRef.current.trim()
     onTitleChange(v.length > 0 ? v : undefined)
     setEditing(false)
   }
@@ -104,8 +104,8 @@ export function CaptureHeader({
           name="captureTitle"
           aria-label={t('capture.aria.entryTitle')}
           autoFocus
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          defaultValue={title ?? ''}
+          onInput={(e) => { draftRef.current = e.currentTarget.value }}
           onBlur={commit}
           onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() } }
           placeholder={t('capture.newEntry')}
@@ -187,8 +187,13 @@ function RemoveButton({ onRemove }: { onRemove: () => void }) {
 
 // ── Auto-growing borderless textarea: the writing surface itself.
 // Height tracks content (1 row → max ~220px then inner scroll). No border,
-// no card — the page is the editor (flomo/Notes-style freedom). ──
-function AutoGrowTextarea({
+// no card — the page is the editor (flomo/Notes-style freedom).
+//
+// IME 安全约束：Android WebView 的中文/手写输入在 composition 期间若由 React
+// 受控回写 value，会打断系统 InputConnection，出现字符倒序、光标跳走或丢字。
+// 因此这里让 DOM 成为输入中的唯一事实源：uncontrolled + 外部重置时才同步
+// .value；composition 期间连 220px 高度重排也推迟到结束后。 ──
+export function AutoGrowTextarea({
   value,
   onChange,
   onKeyDown,
@@ -209,22 +214,78 @@ function AutoGrowTextarea({
 }) {
   const innerRef = useRef<HTMLTextAreaElement>(null)
   const ref = textareaRef ?? innerRef
+  const composingRef = useRef(false)
+  const pendingExternalValueRef = useRef<string | null>(null)
+  const lastReportedValueRef = useRef(value)
+
+  const resize = (el: HTMLTextAreaElement) => {
+    el.style.height = '0px'
+    el.style.height = Math.max(minHeight ?? 0, Math.min(el.scrollHeight, 220)) + 'px'
+  }
+
+  const emit = (el: HTMLTextAreaElement) => {
+    if (lastReportedValueRef.current === el.value) return
+    lastReportedValueRef.current = el.value
+    onChange(el.value)
+  }
+
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
-    el.style.height = '0px'
-    el.style.height = Math.max(minHeight ?? 0, Math.min(el.scrollHeight, 220)) + 'px'
+    const incoming = value
+    const external = incoming !== lastReportedValueRef.current
+
+    if (external) {
+      // 父级主动清空/替换（保存、清空、恢复草稿）。若用户此刻仍在 IME
+      // composition 中，先记下来，等 compositionend 后再一次落回 DOM，
+      // 不能在候选词提交前抢写。
+      if (composingRef.current) {
+        pendingExternalValueRef.current = incoming
+        return
+      }
+      if (el.value !== incoming) el.value = incoming
+      lastReportedValueRef.current = incoming
+      pendingExternalValueRef.current = null
+    }
+
+    if (!composingRef.current) resize(el)
   }, [value, minHeight, ref])
+
   useEffect(() => {
     if (autoFocus) ref.current?.focus()
   }, [autoFocus, ref])
+
   return (
     <textarea
       ref={ref}
       name="captureText"
       aria-label={ariaLabel}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
+      defaultValue={value}
+      onInput={(e) => {
+        const el = e.currentTarget
+        emit(el)
+        // composition 内部的预编辑文本只让系统绘制，不触发布局重排；
+        // 提交候选词后由 compositionEnd / 最后一次 input 统一校正高度。
+        const nativeComposing = (e.nativeEvent as InputEvent).isComposing === true
+        if (!composingRef.current && !nativeComposing) resize(el)
+      }}
+      onCompositionStart={() => {
+        composingRef.current = true
+      }}
+      onCompositionEnd={(e) => {
+        composingRef.current = false
+        const el = e.currentTarget
+        const pending = pendingExternalValueRef.current
+        if (pending !== null) {
+          pendingExternalValueRef.current = null
+          if (el.value !== pending) el.value = pending
+          lastReportedValueRef.current = pending
+          resize(el)
+          return
+        }
+        emit(el)
+        resize(el)
+      }}
       onKeyDown={onKeyDown}
       placeholder={placeholder}
       rows={1}
