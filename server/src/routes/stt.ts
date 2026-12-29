@@ -45,7 +45,16 @@ stt.post('/transcribe', async (c) => {
     reservation = reserveQuota(userId, { stt: durationSec })
     if (!reservation) return errorJson(c, 429, 'AUTH_429', '今日 STT 剩余额度不足')
     stage = 'provider'
-    const text = (await streamAsr(pcm, env.dashscopeKey, env.dashscopeModel || 'paraformer-realtime-v2', { signal: lifetime.signal })).trim()
+    const model = env.dashscopeModel || 'paraformer-realtime-v2'
+    let text: string
+    try {
+      text = (await streamAsr(pcm, env.dashscopeKey, model, { signal: lifetime.signal, timeoutMs: 45_000 })).trim()
+    } catch (firstError) {
+      const msg = firstError instanceof Error ? firstError.message : ''
+      // Retry once on upstream timeout/disconnect before refunding quota.
+      if (lifetime.signal.aborted || (msg !== 'STT_TIMEOUT' && msg !== 'STT_CONNECTION_CLOSED' && msg !== 'STT_CONNECTION_FAILED')) throw firstError
+      text = (await streamAsr(pcm, env.dashscopeKey, model, { signal: lifetime.signal, timeoutMs: 45_000 })).trim()
+    }
     lifetime.signal.throwIfAborted()
     return c.json({ text, durationSec })
   } catch (error) {

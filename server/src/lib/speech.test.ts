@@ -209,6 +209,19 @@ describe('speech lifecycle', () => {
     ws.event('task-finished')
     await expect(promise).rejects.toThrow('STT_PROTOCOL')
   })
+
+  it('settles with received transcript if task-finished is delayed after finish-task', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('WebSocket', Socket)
+    const promise = streamAsr(Buffer.from([0, 0]), 'fake', 'model')
+    const ws = Socket.last
+    ws.onopen?.()
+    ws.event('task-started')
+    ws.event('result-generated', { text: '完整识别文本', sentence_end: true, sentence_id: 1 })
+    expect(ws.sent.at(-1)).toContain('finish-task')
+    await vi.advanceTimersByTimeAsync(3100)
+    await expect(promise).resolves.toBe('完整识别文本')
+  })
 })
 
 function wav(seconds: number): Buffer {

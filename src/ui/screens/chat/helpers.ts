@@ -262,17 +262,42 @@ export function localRecall(
   if (!keywords) return []
   const terms = keywords.map(t => compileTerm(t, query.kind === 'action'))
   const labels = new Map(tags.map(t => [t.slug, t.label]))
-  const candidates = []
-  for (const entry of filterByScope(query, entries, aiByEntry)) {
-    const ai = aiByEntry[entry.id]
-    const { hits, score } = terms.length ? matchEntry(entry, ai, labels, terms) : { hits: 0, score: 0 }
-    // 普通问答允许部分实体命中。动作要求全部具体线索完整匹配，包含 entryHint。
-    if (terms.length && !hits) continue
-    if (query.kind === 'action' && hits !== terms.length) continue
-    const time = Date.parse(entry.createdAt)
-    candidates.push({ entry, ai, hits, score, time: Number.isFinite(time) ? time : -Infinity })
+  const collect = (activeTerms: Term[], requireHits = 1) => {
+    const out: { entry: Entry; ai: EntryAi | undefined; hits: number; score: number; time: number }[] = []
+    for (const entry of filterByScope(query, entries, aiByEntry)) {
+      const ai = aiByEntry[entry.id]
+      const { hits, score } = activeTerms.length ? matchEntry(entry, ai, labels, activeTerms) : { hits: 0, score: 0 }
+      if (activeTerms.length && hits < requireHits) continue
+      if (query.kind === 'action' && hits !== activeTerms.length) continue
+      const time = Date.parse(entry.createdAt)
+      out.push({ entry, ai, hits, score, time: Number.isFinite(time) ? time : -Infinity })
+    }
+    out.sort((a, b) => b.hits - a.hits || b.score - a.score || b.time - a.time)
+    return out
   }
-  candidates.sort((a, b) => b.hits - a.hits || b.score - a.score || b.time - a.time)
+  let candidates = collect(terms, query.kind === 'action' ? terms.length : 1)
+  // Conversational fallback for non-action lookups: exact multi-char phrases like
+  // "色块图" or "颜色" can miss notes phrased as "色块" or "配色". Retry with trimmed
+  // core nouns and attribute synonyms instead of returning an empty recall.
+  if (!candidates.length && query.kind !== 'action' && keywords.length) {
+    const fallback = new Set<string>()
+    for (const raw of keywords) {
+      const clean = raw.trim()
+      if (/^[\p{Script=Han}]{3,12}$/u.test(clean)) {
+        const core = clean.replace(/(?:的)?(?:图片|照片|截图|笔记|记录|条目|事情|东西|内容|场景|画面|图)$/u, '').trim()
+        if (core.length >= 2 && core !== clean) fallback.add(core)
+      }
+      if (/颜色|色彩/.test(clean)) fallback.add('颜色|配色|色彩')
+      else if (/配色/.test(clean)) fallback.add('颜色|配色|色彩')
+    }
+    if (fallback.size) {
+      const softTerms = [...fallback].map((t) => ({
+        text: t,
+        pattern: new RegExp(t.includes('|') ? t : t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu'),
+      }))
+      candidates = collect(softTerms, 1)
+    }
+  }
   return candidates.slice(0, RECALL_TOP_K).map(({ entry, ai }) => cite(entry, ai, terms, question))
 }
 

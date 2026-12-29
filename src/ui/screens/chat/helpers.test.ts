@@ -1,12 +1,30 @@
 import { describe, it, expect, afterEach } from 'vitest'
-import { dateKey, currentTimeLine, slugifyCategoryLabel, resolveActionCategory } from './helpers'
+import { dateKey, currentTimeLine, slugifyCategoryLabel, resolveActionCategory, localRecall } from './helpers'
 import { setCurrentLang } from '@/app/currentLang'
-import type { Category } from '@/domain/types'
+import type { Category, Entry, EntryAi } from '@/domain/types'
 
 // 能力大补（2026-09-29）纯函数助手：日键 / 当前时间行 / 类别 slug 化 / action 类别解析。
 
 afterEach(() => {
   setCurrentLang('zh')
+})
+
+describe('localRecall conversational fallback', () => {
+  it('recalls image notes when keywords include wrapper nouns or attribute synonyms', () => {
+    const entry: Entry = {
+      id: 'pic-1', createdAt: '2026-12-30T10:00:00Z', updatedAt: '2026-12-30T10:00:00Z', status: 'ready',
+      parts: [{ type: 'video', ref: 'photo-1', durationSec: 0, mediaType: 'image' }],
+    }
+    const ai: EntryAi = {
+      id: 'ai-1', entryId: 'pic-1', version: 1, category: '', tags: [], facets: {},
+      summary: '一张红蓝黄三色块与蓝绿条纹的配色参考图',
+      mediaDescription: { images: '白色背景上并排排列红、蓝、黄三个正方形色块。' },
+      modelUsed: 'test', createdAt: '2026-12-30T10:00:01Z',
+    }
+    const hits = localRecall({ kind: 'recall', mode: 'lookup', scope: null, keywords: ['色块图', '颜色'] }, [entry], { [entry.id]: ai }, [])
+    expect(hits.map((h) => h.id)).toEqual(['pic-1'])
+    expect(hits[0]?.mediaExcerpt?.text).toContain('红')
+  })
 })
 
 describe('dateKey', () => {

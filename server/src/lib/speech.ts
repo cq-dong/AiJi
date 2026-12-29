@@ -185,11 +185,30 @@ function streamAsrChunk(
     let finishedSending = false
     let offset = 0
     let poll: ReturnType<typeof setTimeout> | undefined
+    let graceTimer: ReturnType<typeof setTimeout> | undefined
+    let finishedAt = 0
+    let lastTextChangeAt = 0
+    const hasText = () => [...finals.values()].join('').trim().length > 0 || lastInterim.trim().length > 0
+    const armGraceTimer = () => {
+      clearTimeout(graceTimer)
+      graceTimer = setTimeout(() => {
+        if (settled || !finishedSending) return
+        // Once all audio is sent, if transcripts stopped changing for >=1.8s (or it has
+        // been >10s since finish-task), settle immediately with what we have instead of
+        // stalling on upstream's slow/missing task-finished.
+        const quietMs = Date.now() - lastTextChangeAt
+        const elapsed = Date.now() - finishedAt
+        if (hasText() && (quietMs >= 1800 || elapsed >= 6000)) { settle(); return }
+        if (!hasText() && elapsed >= 15_000) { settle(); return }
+        armGraceTimer()
+      }, 900)
+    }
     const settle = (error?: unknown, failed = error !== undefined) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       clearTimeout(poll)
+      clearTimeout(graceTimer)
       options.signal?.removeEventListener('abort', abort)
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null
       try { ws.close() } catch { /* Already closed or still connecting. */ }
@@ -212,7 +231,10 @@ function streamAsrChunk(
           offset += chunk.length
         }
         finishedSending = true
+        finishedAt = Date.now()
+        lastTextChangeAt = finishedAt
         ws.send(JSON.stringify({ header: { action: 'finish-task', task_id: taskId, streaming: 'duplex' }, payload: { input: {} } }))
+        armGraceTimer()
       } catch (error) { settle(error) }
     }
     ws.onopen = () => {
@@ -221,6 +243,7 @@ function streamAsrChunk(
           header: { action: 'run-task', task_id: taskId, streaming: 'duplex' },
           payload: { task_group: 'audio', task: 'asr', function: 'recognition', model,
             parameters: { format: options.format, sample_rate: RATE, heartbeat: true,
+                max_sentence_silence: 800,
               enable_punctuation_prediction: true, punctuation_prediction_enabled: true,
               disfluency_removal_enabled: false, language_hints: ['zh', 'en'] }, input: {} },
         }))
@@ -241,6 +264,10 @@ function streamAsrChunk(
         case 'result-generated': {
           const sentence = msg.payload?.output?.sentence
           if (!started || typeof sentence?.text !== 'string') return
+          if (sentence.text !== lastInterim) {
+            lastTextChangeAt = Date.now()
+            if (finishedSending) armGraceTimer()
+          }
           lastInterim = sentence.text
           if (sentence.sentence_end) {
             const key = sentence.sentence_id !== undefined ? String(sentence.sentence_id)
