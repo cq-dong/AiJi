@@ -23,19 +23,14 @@ interface ViewSwitcherProps {
 export function ViewSwitcher({ view, onChange }: ViewSwitcherProps) {
   const t = useT()
   return (
-    <div className="grid grid-cols-5 gap-1 rounded-[14px] border border-brd/60 bg-page p-1 shadow-inner">
+    <div className="folio-tabs justify-between" role="group" aria-label={t('categories.title')}>
       {VIEWS.map((v) => (
         <button
           key={v.key}
           type="button"
           onClick={() => onChange(v.key)}
           aria-pressed={view === v.key}
-          className={cn(
-            'rounded-[10px] py-1.5 text-[12px] transition-all duration-base ease-out focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-            view === v.key
-              ? 'bg-card font-semibold text-ink shadow-sm'
-              : 'font-medium text-t3 hover:text-t2 active:scale-95',
-          )}
+          className={cn('folio-tab px-1.5 text-[12.5px]', view === v.key && 'is-active')}
         >
           {t(v.labelKey)}
         </button>

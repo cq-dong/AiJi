@@ -6,6 +6,7 @@ import type { I18nKey } from '@/app/i18n'
 import { DigestCard } from './DigestCard'
 import { lastRanges, scopeRange } from './aggregate'
 import * as summaryCache from '@/adapters/summaryCache'
+import '@/ui/folio/screen.css'
 
 type Scope = AggregateScopeType
 
@@ -150,11 +151,16 @@ export default function Summary() {
   }
 
   return (
-    <div className="px-4 pb-6 pt-4">
-      <h1 className="font-print text-[26px] text-ink">{t('summary.title')}</h1>
+    <div className="folio-screen">
+      <div className="folio-screen-head">
+        <div>
+          <h1 className="folio-screen-title">{t('summary.title')}</h1>
+          <p className="folio-screen-sub">{t('categories.counts.llmHint')}</p>
+        </div>
+      </div>
 
-      {/* scope tabs: 日/周/月 —— 与 categories ViewSwitcher 同款分段控件，全局一致 */}
-      <div className="mt-3 grid grid-cols-3 gap-1 rounded-[14px] border border-brd/60 bg-page p-1 shadow-inner">
+      {/* scope tabs: 日/周/月 —— 与类别页一致的细线下划线 tab */}
+      <div className="folio-tabs" role="group" aria-label={t('summary.title')}>
         {SCOPES.map((s) => {
           const active = s.key === scope
           return (
@@ -162,12 +168,8 @@ export default function Summary() {
               key={s.key}
               type="button"
               onClick={() => onScopeChange(s.key)}
-              className={[
-                'h-10 cursor-pointer rounded-[10px] text-[13px] transition-all duration-base ease-out focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-                active
-                  ? 'bg-card font-semibold text-ink shadow-sm'
-                  : 'font-medium text-t3 hover:text-t2 active:scale-95',
-              ].join(' ')}
+              aria-pressed={active}
+              className={['folio-tab flex-1', active ? 'is-active' : ''].join(' ')}
             >
               {t(s.labelKey)}
             </button>
@@ -176,22 +178,18 @@ export default function Summary() {
       </div>
 
       {/* detail level selector: 极简/简洁/标准/详细/详尽 */}
-      <div className="mt-3">
-        <div className="mb-1.5 text-[11px] font-medium uppercase tracking-[0.06em] text-t3">{t('summary.detailLevel')}</div>
-        <div className="flex gap-1 rounded-[14px] border border-brd/60 bg-page p-1 shadow-inner">
+      <div className="mt-4">
+        <div className="mb-2 text-[11px] font-medium tracking-[0.04em] text-t3">{t('summary.detailLevel')}</div>
+        <div className="folio-pill-row">
           {DETAIL_LEVELS.map(({ level, labelKey }) => {
             const active = level === detailLevel
             return (
               <button
                 key={level}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onLevelChange(level)}
-                className={[
-                  'h-9 flex-1 cursor-pointer rounded-[9px] text-[11px] transition-all duration-base ease-out focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-                  active
-                    ? 'bg-card font-semibold text-ink shadow-sm'
-                    : 'font-medium text-t3 hover:text-t2 active:scale-95',
-                ].join(' ')}
+                className={['folio-pill cursor-pointer', active ? 'is-active' : ''].join(' ')}
               >
                 {t(labelKey)}
               </button>
@@ -201,7 +199,7 @@ export default function Summary() {
       </div>
 
       {/* reverse-chrono period list (newest-on-top)。stagger 入场 45ms/张封顶 8 张（与 home/search 同律）。 */}
-      <div className="mt-4 flex flex-col gap-3">
+      <div className="mt-5 flex flex-col gap-3.5">
         {periods.map((p, periodIdx) => {
           const key = `${scope}:${p.range}`
           const current = aggregates.find(

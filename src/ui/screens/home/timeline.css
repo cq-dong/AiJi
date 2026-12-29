@@ -36,14 +36,14 @@
   outline: none;
 }
 .home-date h1 {
-  font-size: 30px;
-  letter-spacing: -.018em;
-  line-height: 1.49;
+  font-size: 23px;
+  letter-spacing: -.01em;
+  line-height: 1.4;
 }
 .home-count {
   margin-left: auto;
   text-align: right;
-  font-size: 13px;
+  font-size: 12px;
   color: rgb(var(--c-t2));
 }
 .home-filter-toggle {
@@ -108,9 +108,11 @@
 }
 
 .home-day {
-  margin-block: 22px 8px;
-  font-size: 22px;
+  margin-block: 20px 4px;
+  font-size: 17px;
+  letter-spacing: .01em;
   line-height: 1.5;
+  color: rgb(var(--c-ink));
 }
 .home-entry {
   display: grid;
@@ -121,9 +123,9 @@
 }
 .home-rail {
   position: relative;
-  padding-top: 22px;
+  padding-top: 18px;
   color: rgb(var(--c-t2));
-  font-size: 12px;
+  font-size: 11.5px;
   line-height: 20px;
 }
 .home-rail::before, .home-rail::after {
@@ -137,10 +139,10 @@
   background: var(--home-rule);
 }
 .home-rail::after {
-  top: 29px;
+  top: 24px;
   right: -2px;
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: rgb(var(--c-pri) / .3);
   box-shadow: 0 0 0 4px var(--folio-paper);
@@ -150,7 +152,7 @@
 }
 .home-flow {
   min-width: 0;
-  padding-block: 22px;
+  padding-block: 18px;
   border-bottom: 1px solid var(--home-rule);
 }
 .home-swipe:last-child .home-flow {
@@ -187,8 +189,9 @@
 }
 .home-title {
   margin-top: 5px;
-  font-size: 20px;
-  line-height: 1.48;
+  font-size: 16.5px;
+  font-weight: 600;
+  line-height: 1.45;
 }
 .home-preview {
   margin-top: 6px;
@@ -222,7 +225,7 @@
     --home-gap: 12px;
   }
   .home-date h1 {
-    font-size: 26px;
+    font-size: 21px;
   }
   .home-count {
     font-size: 12px;

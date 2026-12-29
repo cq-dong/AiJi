@@ -436,8 +436,8 @@ function CaptureSession() {
     }
   }
 
-  // Batch 8（调研 #18）：FAB 长按菜单直达 ?mode=text|voice|camera|gallery——
-  // 挂载后一次性消费（ref 守卫防 StrictMode/重渲重复触发）。
+  // 直达参数：?mode=voice 仅进入记录页的语音准备态，不自动开录——
+  // 由用户进入后再点一次「语音」才开始录音，避免误触直接录音。
   const [searchParams] = useSearchParams()
   const modeHandledRef = useRef(false)
   useEffect(() => {
@@ -445,7 +445,8 @@ function CaptureSession() {
     const mode = searchParams.get('mode')
     if (!mode) return
     modeHandledRef.current = true
-    if (mode === 'voice') handleVoice()
+    // mode === 'voice'：只进入记录页展示录音按钮，不自动开录，第二次点击「语音」才录音。
+    if (mode === 'voice') return
     else if (mode === 'camera') openCamera()
     else if (mode === 'gallery') void handleGallery()
     else if (mode === 'text') {

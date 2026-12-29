@@ -13,6 +13,7 @@ import { ViewSwitcher, type CategoryView } from './ViewSwitcher'
 import { PinnedCards } from './PinnedCards'
 import { TimeLens } from './TimeLens'
 import { FacetLens } from './FacetLens'
+import '@/ui/folio/screen.css'
 
 // Snippet = the latest entry's AI summary within this category.
 function latestSummaryFor(
@@ -78,9 +79,19 @@ export default function Categories() {
     : 0
 
   return (
-    <div className="px-4 pt-4 pb-6">
+    <div className="folio-screen">
       {isEmpty ? (
         <>
+          <div className="folio-screen-head mb-4">
+            <div>
+              <h1 className="folio-screen-title">{t('categories.title')}</h1>
+              <p className="folio-screen-sub">{t('categories.counts.llmHint')}</p>
+            </div>
+            <button type="button" onClick={() => setCatalogOpen(true)} className="folio-head-action">
+              <Plus size={14} strokeWidth={2} />
+              {t('categories.catalog.open')}
+            </button>
+          </div>
           {(drafts.length > 0 || trashed.length > 0 || privateCount > 0) && (
             <div className="mb-4">
               <PinnedCards draftCount={drafts.length} trashCount={trashed.length} />
@@ -110,27 +121,21 @@ export default function Categories() {
         />
       ) : (
         <>
-          <div className="animate-fade-in-up flex items-start justify-between gap-2">
+          <div className="folio-screen-head animate-fade-in-up">
             <div>
-              <h1 className="font-print text-[26px] leading-tight text-ink">{t('categories.title')}</h1>
-              <p className="mt-1 flex items-center gap-1.5 text-[12px] text-t3">
+              <h1 className="folio-screen-title">{t('categories.title')}</h1>
+              <p className="folio-screen-sub flex items-center gap-1.5">
                 <span className="font-medium tabular-nums text-t2">{categories.length}</span> {t('categories.counts.emergedSuffix')}
                 <span aria-hidden="true" className="inline-block size-[3px] rounded-full bg-t3/50" />
                 <span className="font-medium tabular-nums text-t2">{totalCount}</span> {t('categories.counts.itemsSuffix')}
-                <span aria-hidden="true" className="inline-block size-[3px] rounded-full bg-t3/50" />
-                {t('categories.counts.llmHint')}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setCatalogOpen(true)}
-              className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full border border-brd/80 bg-card px-3 text-[12px] font-medium text-ink shadow-sm transition hover:border-pri/40 hover:text-pri active:scale-95"
-            >
-              <Plus size={14} strokeWidth={2.1} />
+            <button type="button" onClick={() => setCatalogOpen(true)} className="folio-head-action">
+              <Plus size={14} strokeWidth={2} />
               {t('categories.catalog.open')}
             </button>
           </div>
-          <div className="mt-3">
+          <div className="mt-1">
             <ViewSwitcher view={view} onChange={setView} />
           </div>
           {view === 'category' && (
@@ -138,7 +143,11 @@ export default function Categories() {
               <div className="mt-4">
                 <PinnedCards draftCount={drafts.length} trashCount={trashed.length} />
               </div>
-              <div className="mt-3 grid grid-cols-2 gap-3">
+              <h2 className="folio-section-label">
+                {t('categories.title')}
+                <span className="count">{totalCount}</span>
+              </h2>
+              <div className="grid grid-cols-2 gap-3">
                 {cards.map(({ category, snippet, liveCount }) => (
                   <CategoryCard
                     key={category.slug}

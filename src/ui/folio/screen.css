@@ -1,0 +1,197 @@
+/* Shared Folio paper screen styling for Categories, Summary, Reminders.
+   Aligns with Home Timeline (--folio-paper + hairlines) and Settings (pref-paper + serif). */
+.folio-screen {
+  --paper-type: "AiJi Print", "Songti SC", "Noto Serif CJK SC", serif;
+  min-height: 100%;
+  background: var(--folio-paper);
+  color: rgb(var(--c-ink));
+  padding: 12px 20px 28px;
+  overflow-wrap: anywhere;
+}
+.folio-screen :where(button, select, input):focus-visible {
+  outline: 2px solid rgb(var(--c-pri));
+  outline-offset: -2px;
+}
+
+.folio-screen-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgb(var(--c-brd));
+}
+.folio-screen-title {
+  font-family: var(--paper-type);
+  font-size: 23px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  line-height: 1.35;
+  color: rgb(var(--c-ink));
+}
+.folio-screen-sub {
+  margin-top: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgb(var(--c-t2));
+}
+.folio-head-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--c-brd));
+  background: rgb(var(--c-card));
+  color: rgb(var(--c-ink));
+  font-size: 12px;
+  font-weight: 500;
+  transition: border-color .18s ease, color .18s ease;
+}
+.folio-head-action:active {
+  transform: scale(.97);
+  border-color: rgb(var(--c-pri) / .4);
+  color: rgb(var(--c-pri));
+}
+
+/* Underline tabs — editorial hairline language matching the timeline rail */
+.folio-tabs {
+  display: flex;
+  gap: 4px;
+  margin-top: 10px;
+  border-bottom: 1px solid rgb(var(--c-brd));
+}
+.folio-tab {
+  position: relative;
+  min-height: 42px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: rgb(var(--c-t3));
+  transition: color .16s ease;
+}
+.folio-tab[aria-pressed="true"], .folio-tab[aria-selected="true"], .folio-tab.is-active {
+  color: rgb(var(--c-pri));
+  font-weight: 600;
+}
+.folio-tab[aria-pressed="true"]::after, .folio-tab[aria-selected="true"]::after, .folio-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: rgb(var(--c-pri));
+}
+
+/* Paper cards: same soft 19px card as Settings pref-paper */
+.folio-paper-card {
+  background: rgb(var(--c-card));
+  border-radius: 19px;
+  box-shadow: 0 1px 2px rgb(var(--aji-shadow, 20 35 60) / .025), 0 0 0 1px rgb(var(--c-brd) / .7);
+  transition: box-shadow .2s ease, border-color .2s ease;
+}
+.folio-paper-card:active {
+  box-shadow: 0 1px 2px rgb(var(--aji-shadow, 20 35 60) / .03), 0 0 0 1px rgb(var(--c-pri) / .28);
+}
+
+.folio-section-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 24px 0 10px 2px;
+  font-family: var(--paper-type);
+  font-size: 15px;
+  font-weight: 600;
+  color: rgb(var(--c-ink));
+}
+.folio-section-label .count {
+  font-family: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: rgb(var(--c-t3));
+}
+.folio-section-label::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: rgb(var(--c-brd) / .85);
+}
+
+.folio-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.folio-pill {
+  min-height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: rgb(var(--c-t2));
+  border: 1px solid transparent;
+  transition: color .16s ease, background .16s ease;
+}
+.folio-pill.is-active {
+  background: rgb(var(--c-priS));
+  color: rgb(var(--c-pri));
+  font-weight: 600;
+}
+
+.folio-empty-line {
+  border: 1px dashed rgb(var(--c-brd));
+  border-radius: 16px;
+  padding: 16px;
+  text-align: center;
+  font-size: 12.5px;
+  color: rgb(var(--c-t3));
+  background: transparent;
+}
+
+/* Pin shortcut cards (Drafts / Trash / Private) */
+.folio-pin-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.folio-pin-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  text-align: left;
+  border-radius: 17px;
+  background: rgb(var(--c-card));
+  box-shadow: 0 0 0 1px rgb(var(--c-brd) / .7);
+}
+.folio-pin-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: rgb(var(--c-priS));
+  color: rgb(var(--c-pri));
+}
+.folio-pin-title {
+  font-family: var(--paper-type);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: rgb(var(--c-ink));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+}
+.folio-pin-hint {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: rgb(var(--c-t3));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

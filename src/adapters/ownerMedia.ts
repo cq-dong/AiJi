@@ -105,7 +105,17 @@ export async function getMedia(ref: string): Promise<Blob | undefined> {
   try {
     const [ready, mapping] = await db.syncState.bulkGet([indexed, key])
     if (!ready) await indexLegacyMedia()
-    const name = ready ? mapping?.value : await fileName(key)
+    let name = ready ? mapping?.value : await fileName(key)
+    // Legacy fallback: pre-partition media files were saved under their raw `ref`
+    // name in OPFS root. If the mapping table was not populated or lost during an
+    // upgrade/adoption, allow reading the raw file only when it exists and the
+    // current owner actually owns a non-deleted entry referencing this `ref`.
+    if ((typeof name !== 'string' || !name) && !ref.includes('/') && !ref.startsWith(physicalPrefix)) {
+      const owner = getCurrentOwner()
+      const ownsRef = await db.entries.where('ownerId').equals(owner)
+        .filter((e) => !e.deletedAt && e.parts.some((p) => p.type !== 'text' && p.ref === ref)).count()
+      if (ownsRef > 0) name = ref
+    }
     if (typeof name !== 'string' || !name) return
     const root = await directory()
     const handle = await root.getFileHandle(name)

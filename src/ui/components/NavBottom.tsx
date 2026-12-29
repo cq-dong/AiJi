@@ -17,7 +17,7 @@ export function NavBottom() {
   const t = useT()
   return (
     <nav
-      className="absolute inset-x-0 bottom-0 z-20 border-t border-brd/65 bg-card/88 shadow-[0_-6px_20px_-8px_rgb(var(--aji-shadow)/0.07)] backdrop-blur-xl"
+      className="absolute inset-x-0 bottom-0 z-20 border-t border-brd/70 bg-[var(--folio-paper)]/95 backdrop-blur-xl"
       style={{
         // D1: 底部系统导航栏（gesture/三键）安全区适配。
         // Android WebView 不支持 env(safe-area-inset-*)，--safe-bottom 由 MainActivity 原生注入；
@@ -38,31 +38,29 @@ export function NavBottom() {
               <>
                 <span
                   className={cn(
-                    'relative flex h-7 w-12 items-center justify-center rounded-full transition-colors duration-slow ease-out',
-                    !isActive && 'group-active:bg-page',
+                    'relative flex h-7 w-10 items-center justify-center rounded-full transition-colors duration-slow ease-out',
+                    !isActive && 'group-active:bg-priS/50',
                   )}
                 >
-                  {/* 共享指示器：layoutId 跨 tab 滑动（M3 active-indicator）。reduced-motion
-                      由根部 MotionConfig reducedMotion="user" 自动降级为瞬切。 */}
                   {isActive && (
                     <motion.span
                       layoutId="nav-active-pill"
-                      className="absolute inset-0 rounded-full bg-priS shadow-sm"
+                      className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-pri"
                       transition={{ type: 'spring', stiffness: 500, damping: 40 }}
                     />
                   )}
                   <Icon
-                    size={19}
-                    strokeWidth={isActive ? 2.15 : 1.85}
+                    size={20}
+                    strokeWidth={isActive ? 2.1 : 1.7}
                     className={cn(
                       'relative transition-all duration-slow ease-out',
-                      isActive ? 'scale-105 text-pri' : 'text-t3 group-active:text-t2',
+                      isActive ? 'text-pri' : 'text-t3 group-active:text-t2',
                     )}
                   />
                 </span>
                 <span
                   className={cn(
-                    'text-[10px] leading-tight transition-colors duration-base ease-out',
+                    'text-[10.5px] leading-tight transition-colors duration-base ease-out',
                     isActive ? 'font-semibold text-pri' : 'font-medium text-t3',
                   )}
                 >

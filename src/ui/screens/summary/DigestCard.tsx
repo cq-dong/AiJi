@@ -54,13 +54,12 @@ export function DigestCard({
   const detailLevel = aggregate.detailLevel ?? 3
 
   return (
-    <Card className={cn('animate-fade-in-up shadow-card', recalculating && 'border-pri/20 bg-priS/50')}>
+    <Card padded={false} className={cn('folio-paper-card animate-fade-in-up border-0 p-4 shadow-none', recalculating && 'bg-priS/30')}>
       <div className="flex items-baseline justify-between">
         <div className="flex items-center gap-2">
-          <span className="inline-block size-2.5 rounded-full bg-gradient-to-br from-pri to-pri/50 ring-2 ring-pri/15" aria-hidden="true" />
-          <span className="text-[15px] font-bold text-pri">{cardLabel}</span>
+          <span className="font-print text-[17px] font-semibold text-ink">{cardLabel}</span>
           {!empty && (
-            <span className="rounded-chip border border-pri/10 bg-priS/80 px-2 py-0.5 text-[10px] font-semibold text-pri/80">
+            <span className="rounded-full bg-priS/70 px-2 py-0.5 text-[10px] font-medium text-pri">
               {t(DETAIL_LABEL_KEYS[detailLevel] ?? 'summary.detailLevel.3')}
             </span>
           )}
@@ -160,7 +159,7 @@ export function DigestCard({
             </div>
           )}
 
-          <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-brd/50 pt-2.5">
+          <div className="mt-3 flex items-center justify-between gap-2 border-t border-brd/60 pt-2.5">
             <span className="text-[11px] tabular-nums text-t3">
               {t('summary.generatedAt', {
                 time: formatCreated(aggregate.createdAt),

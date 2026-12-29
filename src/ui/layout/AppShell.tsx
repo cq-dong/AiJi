@@ -139,7 +139,7 @@ export function MainLayout() {
   }
 
   return (
-    <div className="aji-frame flex flex-col bg-page">
+    <div className="aji-frame flex flex-col bg-[var(--folio-paper)]">
       <Statusbar />
       <TopBar dockCapture={dockCapture} hidden={barHidden} />
       {/* D11: 内容区底部留 NavBottom + FAB 净空 + safe-bottom 的空间（见 MAIN_BOTTOM_CLEARANCE）。
@@ -167,7 +167,7 @@ export function MainLayout() {
 // 裸层（采集 / 详情 / Onboarding）：状态栏 + 内容，无导航无 FAB
 export function BareLayout() {
   return (
-    <div className="aji-frame flex flex-col bg-page">
+    <div className="aji-frame flex flex-col bg-[var(--folio-paper)]">
       <Statusbar />
       {/* D1: 裸层内容区底部留安全区空间，避免采集页底部操作 / 详情页底部按钮被系统导航栏遮挡。
           A1 ①：paddingBottom 升级为 max(--safe-bottom, --safe-ime)——软键盘顶起时 in-flow

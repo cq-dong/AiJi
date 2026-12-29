@@ -13,10 +13,10 @@ interface CategoryCardProps {
 }
 
 const DOT: Record<NonNullable<Category['accent']>, string> = {
-  catIdea: 'from-catIdea to-catIdea/60 ring-catIdea/25',
-  catProject: 'from-catProject to-catProject/60 ring-catProject/25',
-  catPending: 'from-catPending to-catPending/60 ring-catPending/25',
-  catFail: 'from-catFail to-catFail/60 ring-catFail/25',
+  catIdea: 'bg-catIdea',
+  catProject: 'bg-catProject',
+  catPending: 'bg-catPending',
+  catFail: 'bg-catFail',
 }
 
 const LONG_PRESS_MS = 500
@@ -78,18 +78,18 @@ export function CategoryCard({ category, snippet, liveCount, onClick, onLongPres
       role={onClick ? 'button' : undefined}
       tabIndex={onClick ? 0 : undefined}
       className={cn(
-        'h-[140px] p-4 flex flex-col gap-2.5 transition-all duration-base ease-out select-none hover:border-t3/30 hover:shadow-cardHover focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
+        'folio-paper-card h-[132px] p-4 flex flex-col gap-2 transition-all duration-base ease-out select-none border-0 shadow-none focus-visible:ring-2 focus-visible:ring-pri/40',
         onClick && 'cursor-pointer active:scale-[0.98]',
       )}
     >
-      <div className="flex items-center gap-2">
-        <span className={cn('size-3.5 rounded-full bg-gradient-to-br ring-2 ring-offset-1 ring-offset-card', dot)} />
-        <span className="text-[15px] font-bold text-ink">{category.label}</span>
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-print text-[16px] font-semibold text-ink truncate">{category.label}</span>
+        <span className={cn('size-2 rounded-full flex-none', dot)} />
       </div>
-      <p className="text-[12px] font-medium text-t3">
-        <span className="text-[13px] font-semibold tabular-nums text-t2">{liveCount}</span> {t('categories.counts.itemsSuffix')}
+      <p className="text-[11.5px] font-medium text-t3">
+        <span className="font-semibold tabular-nums text-pri">{liveCount}</span> {t('categories.counts.itemsSuffix')}
       </p>
-      <p className="text-[12px] leading-snug text-t2 line-clamp-2">{snippet || '——'}</p>
+      <p className="text-[12px] leading-relaxed text-t2 line-clamp-2 mt-auto">{snippet || '——'}</p>
     </Card>
   )
 }
