@@ -155,7 +155,7 @@ export default function Summary() {
       <div className="folio-screen-head">
         <div>
           <h1 className="folio-screen-title">{t('summary.title')}</h1>
-          <p className="folio-screen-sub">{t('categories.counts.llmHint')}</p>
+          <p className="folio-screen-sub">{t('summary.entryCount', { count: entries.length })}</p>
         </div>
       </div>
 

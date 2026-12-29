@@ -143,11 +143,7 @@ export default function Categories() {
               <div className="mt-4">
                 <PinnedCards draftCount={drafts.length} trashCount={trashed.length} />
               </div>
-              <h2 className="folio-section-label">
-                {t('categories.title')}
-                <span className="count">{totalCount}</span>
-              </h2>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="mt-4 grid grid-cols-2 gap-3">
                 {cards.map(({ category, snippet, liveCount }) => (
                   <CategoryCard
                     key={category.slug}

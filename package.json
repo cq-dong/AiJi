@@ -1,7 +1,7 @@
 {
   "name": "aiji",
   "private": true,
-  "version": "2.5.2-rc23",
+  "version": "2.5.2-rc24",
   "type": "module",
   "scripts": {
     "dev": "vite",
