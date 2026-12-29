@@ -1,69 +1,128 @@
-import { useState } from 'react'
-import { X } from 'lucide-react'
-import { Button, useBackDismiss } from '@/ui/components'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { Check, CircleAlert, KeyRound } from 'lucide-react'
+import { Button, Sheet } from '@/ui/components'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
+import './modelSheets.css'
 
-// 与 settings/index.tsx 的 inputCls 同款（抽出单文件便于独立测试，样式保持镜像）。
-const inputCls =
-  'w-full rounded-btn border border-brd bg-card px-3 py-2 text-[13px] text-ink outline-none focus:border-pri'
-
-// 网络搜索 sheet（2026-09-29 能力大补）：Tavily BYOK Key，问 AI 的搜索意图用。
-// 结构镜像 GeocodingSheet——单 Key 字段；保存空串 = 清除（D8 语义同 GeocodingSheet）。
-export function SearchSheet({ onClose }: { onClose: () => void }) {
-  const settings = useUiStore((s) => s.settings)
-  // 契约（Agent B 落地）：setSearchConfig(key)——空串清除 searchKeyRef。
-  const setSearchConfig = useUiStore((s) => s.setSearchConfig)
-  const t = useT()
-  // D1 收尾波：硬件返回 = 收起本 sheet（组件随 open 挂载/卸载，栈内无残留 handler）。
-  useBackDismiss(onClose)
-  const [key, setKey] = useState('')
-  const hasKey = settings.searchKeyRef === 'search:key'
+// 复用模型设置的面板尺寸和安全区计算。浏览器可能只缩小 visualViewport，
+// 由 CSS 对可视视口遮挡量与原生 --safe-ime 取最大值，避免重复抬高底栏。
+export function SettingsSheetFrame({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const frame = ref.current
+    const viewport = window.visualViewport
+    if (!frame || !viewport) return
+    const resize = () => {
+      const bottom = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)
+      frame.style.setProperty('--model-top', `${viewport.offsetTop}px`)
+      frame.style.setProperty('--model-bottom', `${bottom}px`)
+    }
+    resize()
+    viewport.addEventListener('resize', resize)
+    viewport.addEventListener('scroll', resize)
+    window.addEventListener('resize', resize)
+    return () => {
+      viewport.removeEventListener('resize', resize)
+      viewport.removeEventListener('scroll', resize)
+      window.removeEventListener('resize', resize)
+    }
+  }, [])
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 animate-fade-in" onClick={onClose}>
-      <div className="w-full max-w-[420px] rounded-screen bg-page p-4 shadow-sheet animate-slide-up" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between">
-          <p className="text-[17px] font-bold text-ink">{t('settings.searchTitle')}</p>
-          <button type="button" onClick={onClose} aria-label={t('common.close')} className="flex size-11 items-center justify-center text-t3 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card">
-            <X size={18} strokeWidth={2} />
-          </button>
-        </div>
-        <p className="mt-1 text-[11px] text-t3">{t('settings.searchHelp')}</p>
-
-        <div className="mt-3 space-y-3">
-          <div>
-            <label className="text-[11px] text-t2">
-              {t('settings.searchKeyLabel')}{hasKey ? t('settings.apiKeySetHint') : ''}
-            </label>
-            <input
-              className={inputCls}
-              type="password"
-              value={key}
-              onChange={(e) => setKey(e.target.value)}
-              placeholder={hasKey ? t('settings.apiKeyKeepPlaceholder') : t('settings.searchKeyPlaceholder')}
-            />
-            <p className="mt-1 text-[11px] text-t3">{t('settings.searchKeyHelp')}</p>
-          </div>
-        </div>
-
-        <div className="mt-4 flex gap-2">
-          <Button variant="secondary" size="sm" className="h-[38px] flex-1 rounded-btn" onClick={onClose}>
-            {t('common.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            className="h-[38px] flex-1 rounded-btn"
-            onClick={() => {
-              void setSearchConfig(key.trim())
-              onClose()
-            }}
-          >
-            {t('common.save')}
-          </Button>
-        </div>
-      </div>
+    <div ref={ref} className="model-sheet contents [&_h2]:[font-family:var(--paper-type,serif)] [&_h2]:font-[550] [&_h2]:text-pri">
+      {children}
     </div>
+  )
+}
+
+export function SearchSheet({ onClose }: { onClose: () => void }) {
+  const t = useT()
+  const id = useId()
+  const field = useRef<HTMLInputElement>(null)
+  const hasKey = useUiStore((s) => s.settings.searchKeyRef === 'search:key')
+  const setSearchConfig = useUiStore((s) => s.setSearchConfig)
+  const [key, setKey] = useState('')
+  // 与模型设置相同，空串保存会清除已存的 Key，取消才会保留原值。
+  const clearsKey = hasKey && !key.trim()
+
+  // 软键盘和底部清除提示都会改变滚动区高度。
+  useEffect(() => {
+    const input = field.current
+    const scroller = input?.closest('.overflow-y-auto')
+    if (!input || !scroller || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (document.activeElement !== input) return
+      const bounds = scroller.getBoundingClientRect()
+      const rect = input.getBoundingClientRect()
+      if (rect.bottom > bounds.bottom) scroller.scrollTop += rect.bottom - bounds.bottom + 8
+      else if (rect.top < bounds.top) scroller.scrollTop -= bounds.top - rect.top + 8
+    })
+    observer.observe(scroller)
+    return () => observer.disconnect()
+  }, [])
+
+  return (
+    <SettingsSheetFrame>
+      <Sheet
+        title={t('settings.searchTitle')}
+        onClose={onClose}
+        footer={
+          <div className="grid w-full grid-cols-[2fr_3fr] gap-x-3 gap-y-2 border-t border-brd pt-3">
+            {clearsKey && (
+              <p id={`${id}-clear`} role="alert" className="col-span-2 flex gap-1.5 text-[13px] leading-5 text-amber-800 dark:text-amber-300">
+                <CircleAlert aria-hidden size={15} className="mt-0.5 shrink-0" />
+                {t('settings.model.clearOnSave')}
+              </p>
+            )}
+            <Button type="button" variant="secondary" size="lg" className="px-2" onClick={onClose}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              size="lg"
+              className="px-2"
+              onClick={() => {
+                setSearchConfig(key.trim())
+                onClose()
+              }}
+            >
+              {t('common.save')}
+            </Button>
+          </div>
+        }
+      >
+        <p className="border-l-2 border-pri/40 pl-3 text-[14px] leading-relaxed text-t2">{t('settings.searchHelp')}</p>
+        <div className="min-w-0 space-y-2 py-1 text-[13px] leading-5 text-t2 [overflow-wrap:anywhere]">
+          <div className="flex flex-wrap items-center justify-between gap-x-2">
+            <label htmlFor={id} className="text-[14px] font-semibold text-ink">{t('settings.searchKeyLabel')}</label>
+            {hasKey && (
+              <span className="inline-flex items-center gap-1 text-pri">
+                <Check aria-hidden size={15} />{t('settings.keyConfigured')}
+              </span>
+            )}
+          </div>
+          <div className="relative">
+            <KeyRound aria-hidden size={17} className="model-field-icon left-3" />
+            <input
+              ref={field}
+              id={id}
+              type="password"
+              autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              aria-describedby={clearsKey ? `${id}-clear ${id}-help` : `${id}-help`}
+              className="model-control"
+              value={key}
+              onPointerDownCapture={(e) => e.stopPropagation()}
+              onChange={(e) => setKey(e.target.value)}
+              placeholder={hasKey ? '••••••' : t('settings.searchKeyPlaceholder')}
+            />
+          </div>
+          <p id={`${id}-help`}>{t('settings.searchKeyHelp')}</p>
+        </div>
+      </Sheet>
+    </SettingsSheetFrame>
   )
 }

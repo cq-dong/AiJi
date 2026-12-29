@@ -1,58 +1,48 @@
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Camera, Check, ChevronRight, User, X } from 'lucide-react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { Capacitor } from '@capacitor/core'
+import {
+  Camera, Check, ChevronRight, Cloud, Crown, Gauge, Image as ImageIcon, KeyRound,
+  LogOut, Mail, PenLine, ShieldCheck, Ticket, UserRoundMinus,
+} from 'lucide-react'
 import { AnimatePresence } from 'framer-motion'
-import { Button, Card, Sheet, cn } from '@/ui/components'
+import { Button, Sheet, Toast, cn } from '@/ui/components'
 import { useAccountStore } from '@/app/accountStore'
 import { useUiStore } from '@/app/store'
 import { useQuotaStore } from '@/app/quotaStore'
 import { useT } from '@/app/i18n/useT'
 import { localizeError } from '@/app/i18n/errorText'
+import type { Settings } from '@/domain/types'
+import { getOwnerRevision } from '@/app/currentOwner'
+import { RowDivider, SettingsRow } from './group'
 import { PlansSheet } from './PlansSheet'
 import { QuotaSheet } from './QuotaSheet'
 
-// 头像压缩：FileReader 读为 data URL → Image → canvas 缩放至 256×256（contain）
-// → toDataURL('image/jpeg', 0.85)。任一步失败回落原始 data URL（不阻断选图）。
-async function compressAvatar(file: File): Promise<string> {
-  const readAsDataUrl = (f: File) =>
-    new Promise<string>((resolve, reject) => {
-      const fr = new FileReader()
-      fr.onload = () => resolve(fr.result as string)
-      fr.onerror = () => reject(fr.error)
-      fr.readAsDataURL(f)
-    })
-
-  const original = await readAsDataUrl(file)
+// Crop the center square before storing a small avatar. Never keep a full camera original.
+async function compressAvatar(file: File) {
+  const source = URL.createObjectURL(file)
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const im = new Image()
-      im.onload = () => resolve(im)
-      im.onerror = reject
-      im.src = original
-    })
-    const size = 256
+    const image = new Image()
+    image.src = source
+    await image.decode()
+    const size = Math.min(image.naturalWidth, image.naturalHeight)
     const canvas = document.createElement('canvas')
-    canvas.width = size
-    canvas.height = size
+    canvas.width = canvas.height = 256
     const ctx = canvas.getContext('2d')
-    if (!ctx) return original
-    // contain：保留比例，短边留白（透明，JPEG 编码会变黑——先填白底）。
-    ctx.fillStyle = '#ffffff'
-    ctx.fillRect(0, 0, size, size)
-    const scale = Math.min(size / img.width, size / img.height)
-    const w = img.width * scale
-    const h = img.height * scale
-    ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h)
-    return canvas.toDataURL('image/jpeg', 0.85)
-  } catch {
-    return original
+    if (!ctx || !size) throw new Error('Invalid image')
+    ctx.fillStyle = '#fff'
+    ctx.fillRect(0, 0, 256, 256)
+    ctx.drawImage(image, (image.naturalWidth - size) / 2, (image.naturalHeight - size) / 2, size, size, 0, 0, 256, 256)
+    return canvas.toDataURL('image/jpeg', 0.89)
+  } finally {
+    URL.revokeObjectURL(source)
   }
 }
 
 // KeySource 切换 sheet：网络账号可选「内置 Key（免费额度）」或「自己的 Key」。
 // setKeySource 内部有 guest 守卫（guest 选 builtin 时 no-op），但本 sheet 仅在网络账号下能打开，
 // 故此处直调即可。AnimatePresence 常驻 + open 条件渲染 → Sheet 退出动画完成后才卸载。
-function KeySourceSheet({
+export function KeySourceSheet({
   open,
   onClose,
   current,
@@ -106,67 +96,25 @@ function KeySourceSheet({
   )
 }
 
-function NicknameSheet({
-  initial,
-  onClose,
-}: {
-  initial: string
-  onClose: () => void
-}) {
+function NicknameSheet({ initial, onClose }: { initial: string; onClose: () => void }) {
   const t = useT()
   const [value, setValue] = useState(initial)
+  function save() {
+    if (!value.trim()) return
+    useAccountStore.getState().setNickname(value)
+    onClose()
+  }
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 backdrop-blur-sm animate-fade-in"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-[420px] rounded-screen bg-page p-4 shadow-sheet animate-slide-up"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between">
-          <p className="text-[17px] font-bold text-ink">{t('settings.editNickname')}</p>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t('common.close')}
-            className="flex size-11 items-center justify-center text-t3 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-          >
-            <X size={18} strokeWidth={2} />
-          </button>
-        </div>
-        <div className="mt-3 h-px bg-brd" />
-        <input
-          autoFocus
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          placeholder={t('settings.nicknamePlaceholder')}
-          aria-label={t('settings.nicknamePlaceholder')}
-          className="mt-3 h-11 w-full rounded-btn border border-brd bg-card px-3 text-[13px] text-ink placeholder:text-t3 transition duration-base ease-out focus:border-pri/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-pri/15 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-        />
+    <Sheet title={t('settings.editNickname')} onClose={onClose}>
+      <form className="profile-form" onSubmit={event => { event.preventDefault(); save() }}>
+        <input autoFocus value={value} onChange={event => setValue(event.target.value)} autoComplete="nickname"
+          aria-label={t('settings.nicknamePlaceholder')} placeholder={t('settings.nicknamePlaceholder')} />
         <div className="mt-4 flex gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            className="h-[38px] flex-1 rounded-btn"
-            onClick={onClose}
-          >
-            {t('common.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            className="h-[38px] flex-1 rounded-btn"
-            onClick={() => {
-              useAccountStore.getState().setNickname(value)
-              onClose()
-            }}
-          >
-            {t('common.save')}
-          </Button>
+          <Button type="button" variant="secondary" size="lg" className="flex-1" onClick={onClose}>{t('common.cancel')}</Button>
+          <Button type="submit" size="lg" disabled={!value.trim()} className="flex-1">{t('common.save')}</Button>
         </div>
-      </div>
-    </div>
+      </form>
+    </Sheet>
   )
 }
 
@@ -197,12 +145,12 @@ function ChangePasswordSheet({ open, onClose, onSuccess }: { open: boolean; onCl
   }
   return (
     <AnimatePresence>{open && (
-      <Sheet title={t('settings.changePassword')} onClose={onClose}>
-        <div className="space-y-2 py-1">
-          <input type="password" value={oldPw} onChange={(e) => setOldPw(e.target.value)} placeholder={t('settings.oldPasswordLabel')} aria-label={t('settings.oldPasswordLabel')} className={inputCls} />
-          <input type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} placeholder={t('settings.newPasswordLabel')} aria-label={t('settings.newPasswordLabel')} className={inputCls} />
+      <Sheet title={t('settings.changePassword')} onClose={onClose} dismissible={!busy}>
+        <div className="profile-form space-y-3 py-1">
+          <input type="password" autoComplete="current-password" value={oldPw} onChange={(e) => setOldPw(e.target.value)} placeholder={t('settings.oldPasswordLabel')} aria-label={t('settings.oldPasswordLabel')} className={inputCls} />
+          <input type="password" autoComplete="new-password" value={newPw} onChange={(e) => setNewPw(e.target.value)} placeholder={t('settings.newPasswordLabel')} aria-label={t('settings.newPasswordLabel')} className={inputCls} />
           <input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={t('settings.confirmPasswordLabel')} aria-label={t('settings.confirmPasswordLabel')} className={inputCls} />
-          {error && <p className="text-[12px] text-catFail">{error}</p>}
+          {error && <p role="alert" className="text-[13px] text-catFail">{error}</p>}
           <Button variant="primary" size="lg" className="w-full" disabled={busy} onClick={() => void onSubmit()}>{t('common.save')}</Button>
         </div>
       </Sheet>
@@ -226,12 +174,12 @@ function DeleteAccountSheet({ open, onClose }: { open: boolean; onClose: () => v
   }
   return (
     <AnimatePresence>{open && (
-      <Sheet title={t('settings.deleteAccount')} onClose={onClose}>
-        <div className="space-y-2 py-1">
+      <Sheet title={t('settings.deleteAccount')} onClose={onClose} dismissible={!busy}>
+        <div className="profile-form space-y-3 py-1">
           <p className="text-[12px] leading-relaxed text-catFail">{t('settings.deleteAccountWarn')}</p>
           <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder={t('settings.passwordLabel')} aria-label={t('settings.passwordLabel')} className={inputCls} />
-          {error && <p className="text-[12px] text-catFail">{error}</p>}
-          <Button variant="primary" size="lg" className="w-full bg-catFail" disabled={busy} onClick={() => void onSubmit()}>{t('settings.deleteAccountConfirm')}</Button>
+          {error && <p role="alert" className="text-[13px] text-catFail">{error}</p>}
+          <Button variant="primary" size="lg" className="w-full bg-catFail" disabled={busy || !pw} onClick={() => void onSubmit()}>{t('settings.deleteAccountConfirm')}</Button>
         </div>
       </Sheet>
     )}</AnimatePresence>
@@ -258,10 +206,10 @@ function RedeemSheet({ open, onClose, onSuccess }: { open: boolean; onClose: () 
   }
   return (
     <AnimatePresence>{open && (
-      <Sheet title={t('settings.redeemCode')} onClose={onClose}>
-        <div className="space-y-2 py-1">
+      <Sheet title={t('settings.redeemCode')} onClose={onClose} dismissible={!busy}>
+        <div className="profile-form space-y-3 py-1">
           <input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder={t('settings.redeemCodePlaceholder')} aria-label={t('settings.redeemCode')} className={inputCls} />
-          {error && <p className="text-[12px] text-catFail">{error}</p>}
+          {error && <p role="alert" className="text-[13px] text-catFail">{error}</p>}
           <Button variant="primary" size="lg" className="w-full" disabled={busy} onClick={() => void onSubmit()}>{t('common.save')}</Button>
         </div>
       </Sheet>
@@ -318,8 +266,8 @@ function BindNetworkSheet({
   return (
     <AnimatePresence>
       {open && (
-        <Sheet title={t('settings.upgradeToNetwork')} onClose={onClose}>
-          <div className="space-y-2 py-1">
+        <Sheet title={t('settings.upgradeToNetwork')} onClose={onClose} dismissible={!busy}>
+          <div className="profile-form space-y-3 py-1">
             <input
               type="email"
               value={email}
@@ -344,7 +292,7 @@ function BindNetworkSheet({
               aria-label={t('settings.confirmPasswordLabel')}
               className="h-11 w-full rounded-btn border border-brd bg-card px-3 text-[13px] text-ink placeholder:text-t3 transition duration-base ease-out focus:border-pri/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-pri/15 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
             />
-            {error && <p className="text-[12px] text-catFail">{error}</p>}
+            {error && <p role="alert" className="text-[13px] text-catFail">{error}</p>}
             <Button
               variant="primary"
               size="lg"
@@ -361,320 +309,211 @@ function BindNetworkSheet({
   )
 }
 
+type Cover = NonNullable<Settings['profileCover']>
+const coverOptions = ['auto', 'sail', 'coast', 'night', 'bloom'] as const
+const coverLabels = {
+  auto: 'settings.autoCover', sail: 'quote.sail', coast: 'settings.coast', night: 'quote.night', bloom: 'quote.bloom',
+} as const
+
+function CoverChooser({ onClose, current }: { onClose: () => void; current: Cover }) {
+  const t = useT()
+  const setSettings = useUiStore(s => s.setSettings)
+  const [selection, setSelection] = useState(current)
+  return (
+    <Sheet title={t('settings.cover')} onClose={onClose} footer={
+      <Button className="w-full" size="lg" onClick={() => { setSettings({ profileCover: selection }); onClose() }}>
+        {t('common.save')}
+      </Button>
+    }>
+      <div className="cover-grid">
+        {coverOptions.map(cover => (
+          <button key={cover} type="button" aria-pressed={cover === selection} onClick={() => setSelection(cover)}>
+            <span className="profile-landscape" data-cover={cover} />
+            <span>{t(coverLabels[cover])}{selection === cover && <Check size={16} aria-hidden />}</span>
+          </button>
+        ))}
+      </div>
+      <p className="pref-caption">{t('settings.coverHint')}</p>
+    </Sheet>
+  )
+}
+
+type Panel = 'profile' | 'nickname' | 'cover' | 'source' | 'quota' | 'plans' | 'bind' | 'password' | 'delete' | 'redeem' | 'logout'
+
 export function AccountSection() {
   const navigate = useNavigate()
-  const account = useAccountStore((s) => s.account)
-  const sessionStale = useAccountStore((s) => s.sessionStale)
-  const sessionExpired = useAccountStore((s) => s.sessionExpired)
-  const settings = useUiStore((s) => s.settings)
-  const quota = useQuotaStore((s) => s.quota)
   const t = useT()
-  const [keySourceOpen, setKeySourceOpen] = useState(false)
-  const [quotaOpen, setQuotaOpen] = useState(false)
-  const [nickOpen, setNickOpen] = useState(false)
-  const [plansOpen, setPlansOpen] = useState(false)
-  const [bindOpen, setBindOpen] = useState(false)
-  const [pwOpen, setPwOpen] = useState(false)
-  const [delOpen, setDelOpen] = useState(false)
-  const [redeemOpen, setRedeemOpen] = useState(false)
-  const [toast, setToast] = useState<string | null>(null)
-  const fileRef = useRef<HTMLInputElement>(null)
-
-  // 本地瞬时 toast：2.5s 自动消失。AppShell 无 toast 系统，故局部实现。
-  useEffect(() => {
-    if (!toast) return
-    const tTimer = setTimeout(() => setToast(null), 2500)
-    return () => clearTimeout(tTimer)
-  }, [toast])
-
+  const account = useAccountStore(s => s.account)
+  const expired = useAccountStore(s => s.sessionExpired)
+  const stale = useAccountStore(s => s.sessionStale)
+  const quota = useQuotaStore(s => s.quota)
+  const source = useUiStore(s => s.settings.keySource ?? 'byok')
+  const cover = useUiStore(s => s.settings.profileCover ?? 'auto')
+  const notes = useUiStore(s => s.entries.length)
+  const drafts = useUiStore(s => s.drafts.length)
+  const trash = useUiStore(s => s.trashed.length)
+  // Browser Back first dismisses the account panel. The native shell owns its own
+  // back-handler stack. Keep drafts, credentials and form contents out of history.
+  const location = useLocation()
+  const [nativePanel, setNativePanel] = useState<Panel | null>(null)
+  const native = Capacitor.isNativePlatform()
+  const panel: Panel | null = native ? nativePanel : location.state?.profilePanel ?? null
+  const setPanel = (next: Panel | null) => {
+    if (native) setNativePanel(next)
+    else if (next) {
+      navigate(location.pathname + location.search, { replace: !!panel, state: { profilePanel: next } })
+    } else if (panel) navigate(-1)
+  }
+  const [toast, setToast] = useState<{ message: string; ok: boolean } | null>(null)
+  const file = useRef<HTMLInputElement>(null)
+  const request = useRef(0)
+  useEffect(() => () => { request.current++ }, [])
   if (!account) return null
 
-  const typeLabel = account.type === 'guest' ? t('settings.accTypeGuest') : t('settings.accTypeNetwork')
-  const planLabel =
-    account.plan === 'guest'
-      ? t('settings.accTypeGuest')
-      : account.plan === 'free'
-        ? t('settings.planFree')
-        : t('settings.planPaid')
-  const initial = account.nickname.trim().charAt(0) || t('settings.avatarFallback')
+  const guest = account.type === 'guest'
+  const name = account.nickname.trim() || t('settings.avatarFallback')
+  const plan = account.plan === 'paid'
+    ? t(account.paidPlanId === 'yearly' ? 'settings.planYearly' : 'settings.planMonthly')
+    : t('settings.planFree')
+  const description = guest ? t('settings.local') : maskEmail(account.email) || plan
+  const stats = [
+    { name: t('settings.records'), count: notes, to: '/' },
+    { name: t('drafts.title'), count: drafts, to: '/drafts' },
+    { name: t('trash.title'), count: trash, to: '/trash' },
+  ]
+  const close = () => setPanel(null)
+  const manage = () => setPanel('profile')
+  const notify = (message: string) => { close(); setToast({ message, ok: true }) }
 
-  // keySource 未定义（旧数据）按 byok 处理。游客下 builtin 由 setKeySource 守卫拦截，UI 也禁用。
-  const keySource: 'byok' | 'builtin' = settings.keySource === 'builtin' ? 'builtin' : 'byok'
-  const isGuest = account.type === 'guest'
-  const keySourceLabel = keySource === 'builtin' ? t('settings.keySourceBuiltin') : t('settings.keySourceByok')
-  const showQuotaRow = keySource === 'builtin'
-
-  // 升级行：guest 隐藏（需先 bindNetwork，T15c）；free 显「升级付费」；paid 显到期日期。
-  const showUpgradeRow = account.plan !== 'guest'
-  const paidPlanName =
-    account.paidPlanId === 'yearly' ? t('settings.planYearly') : t('settings.planMonthly')
-  const upgradeLabel =
-    account.plan === 'paid'
-      ? account.paidExpiresAt
-        ? t('settings.currentPlanUntil', { plan: paidPlanName, date: account.paidExpiresAt.slice(0, 10) })
-        : t('settings.currentPlan', { plan: paidPlanName })
-      : t('settings.upgradePaid')
-
-  async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const f = e.target.files?.[0]
-    // 清空 value 允许重复选同一文件。
-    e.target.value = ''
-    if (!f) return
+  async function pickAvatar(input: HTMLInputElement) {
+    const photo = input.files?.[0]
+    input.value = ''
+    if (!photo) return
+    const token = ++request.current
+    const revision = getOwnerRevision()
     try {
-      const dataUrl = await compressAvatar(f)
-      useAccountStore.getState().setAvatar(dataUrl)
+      const data = await compressAvatar(photo)
+      if (request.current === token && getOwnerRevision() === revision) useAccountStore.getState().setAvatar(data)
     } catch {
-      // 压缩 helper 内部已回落；此处兜底静默忽略。
+      if (request.current === token) setToast({ message: t('settings.changePhotoError'), ok: false })
     }
   }
 
+  const avatar = (
+    <button type="button" className="portrait-button" aria-label={t('settings.changeAvatar')} onClick={() => file.current?.click()}>
+      {account.avatar ? <img alt="" src={account.avatar} /> : <span className="portrait-letter">{Array.from(name)[0]}</span>}
+      <span className="portrait-camera"><Camera size={13} aria-hidden /></span>
+    </button>
+  )
+
   return (
-    <Card className="mt-4">
-      <div className="flex items-center gap-3">
-        {/* 头像：64px 圆，可点换图。 */}
-        <button
-          type="button"
-          onClick={() => fileRef.current?.click()}
-          aria-label={t('settings.changeAvatar')}
-          className="relative size-16 shrink-0 overflow-hidden rounded-full bg-priS shadow-sm ring-2 ring-pri/10 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-        >
-          {account.avatar ? (
-            <img
-              src={account.avatar}
-              alt={t('settings.avatar')}
-              loading="lazy"
-              className="h-full w-full object-cover"
-            />
-          ) : (
-            <span className="flex h-full w-full items-center justify-center text-[22px] font-bold text-pri">
-              {initial}
-            </span>
-          )}
-          {/* 相机角标。 */}
-          <span className="absolute bottom-0 right-0 flex size-5 items-center justify-center rounded-full bg-pri/95 text-white shadow-sm ring-2 ring-card">
-            <Camera size={11} strokeWidth={2.2} />
-          </span>
-        </button>
-        <input
-          ref={fileRef}
-          type="file"
-          accept="image/*"
-          onChange={(e) => void onPickFile(e)}
-          className="hidden"
-        />
-
-        {/* 昵称 + 徽章：点昵称弹编辑 sheet。 */}
-        <button
-          type="button"
-          onClick={() => setNickOpen(true)}
-          className="flex-1 text-left transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card rounded-btn"
-        >
-          <p className="text-[17px] font-bold text-ink">{account.nickname}</p>
-          <div className="mt-1 flex items-center gap-2">
-            <span className="rounded-chip bg-priS px-2.5 py-1 text-[11px] font-medium text-pri">
-              {typeLabel}
-            </span>
-            <span className="text-[11px] text-t3">{planLabel}</span>
-          </div>
-        </button>
-
-        {/* User 图标作右侧可点击提示（亦触发昵称编辑），44pt 触达。 */}
-        <button
-          type="button"
-          onClick={() => setNickOpen(true)}
-          aria-label={t('settings.editNickname')}
-          className="flex size-11 items-center justify-center text-t3 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-        >
-          <User size={18} strokeWidth={2} />
-        </button>
-      </div>
-
-      <div className="my-3 h-px bg-brd" />
-
-      {/* keySource 行：显当前来源，点开 KeySourceSheet 二选一。游客 disabled + 副标题。 */}
-      <button
-        type="button"
-        onClick={() => !isGuest && setKeySourceOpen(true)}
-        disabled={isGuest}
-        className={cn(
-          'flex w-full items-center justify-between rounded-btn py-1 transition duration-base ease-out focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-          isGuest
-            ? 'cursor-not-allowed opacity-50'
-            : 'cursor-pointer active:scale-[0.97]',
-        )}
-      >
-        <span className="flex flex-col">
-          <span className="text-[13px] text-ink">{keySourceLabel}</span>
-          {isGuest && (
-            <span className="mt-0.5 text-[11px] text-t3">{t('settings.requireNetwork')}</span>
-          )}
-        </span>
-        {!isGuest && <ChevronRight size={18} className="text-t2" />}
-      </button>
-
-      {/* 游客升级为网络账号行：仅 guest 显示。紧接 keySource（guest 下 disabled）形成自然引导。 */}
-      {isGuest && (
-        <button
-          type="button"
-          onClick={() => setBindOpen(true)}
-          className={cn(
-            'mt-1 flex w-full items-center justify-between rounded-btn py-1 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-          )}
-        >
-          <span className="text-[13px] text-ink">{t('settings.upgradeToNetwork')}</span>
-          <ChevronRight size={18} className="text-t2" />
+    <>
+      <section aria-label={t('settings.title')} className="profile-book">
+        <h1 className="sr-only">{t('settings.title')}</h1>
+        <div className="profile-landscape" data-cover={cover}>
+          <button type="button" className="cover-trigger" onClick={() => setPanel('cover')} aria-label={t('settings.cover')}>
+            <ImageIcon size={17} aria-hidden />
+          </button>
+        </div>
+        <div className="profile-identity">
+          {avatar}
+          <button className="profile-name" type="button" onClick={() => setPanel('nickname')} aria-label={t('settings.editNickname')}>
+            <span><strong>{name}</strong><PenLine size={14} aria-hidden /></span>
+            <small>{description}</small>
+          </button>
+          <button type="button" className="profile-manage" onClick={manage}>
+            {t('settings.account')}<ChevronRight size={15} aria-hidden />
+          </button>
+        </div>
+        <div className="profile-shelf">
+          {stats.map(stat => (
+            <button key={stat.to} type="button" onClick={() => navigate(stat.to)}>
+              <strong>{stat.count}</strong><span>{stat.name}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+      <input ref={file} type="file" accept="image/*" onChange={event => void pickAvatar(event.currentTarget)} hidden />
+      {!guest && (expired || stale) && (
+        <button className="profile-warning" type="button" onClick={() => navigate('/login')}>
+          {t(expired ? 'settings.sessionExpiredRelogin' : 'settings.sessionStaleHint')}<ChevronRight size={16} />
         </button>
       )}
 
-      {/* 额度行：仅 keySource=builtin 显示。sessionExpired（会话确定性失效）→ 显重登 CTA 直达
-          /login，不再显无限「加载中」；sessionStale（网络抖动）时灰色 + 提示重新登录。 */}
-      {showQuotaRow && (
-        <button
-          type="button"
-          onClick={() => (sessionExpired ? navigate('/login') : setQuotaOpen(true))}
-          className={cn(
-            'mt-1 flex w-full items-center justify-between rounded-btn py-1 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-            sessionStale && 'opacity-50',
-          )}
-        >
-          <span className="text-[13px] text-ink">
-            {sessionExpired ? (
-              <span className="text-catPending">{t('settings.sessionExpiredRelogin')}</span>
-            ) : quota === null ? (
-              t('common.loading')
+      {panel === 'profile' && (
+        <Sheet title={t('settings.account')} onClose={close}>
+          <div className="account-summary">
+            {avatar}
+            <button type="button" className="profile-name" onClick={() => setPanel('nickname')}>
+              <span><strong>{name}</strong><PenLine size={15} aria-hidden /></span>
+              <small>{guest ? description : plan}</small>
+            </button>
+          </div>
+          <div className="account-controls">
+            <SettingsRow icon={<ImageIcon />} label={t('settings.cover')} value={t(coverLabels[cover])} onClick={() => setPanel('cover')} />
+            {guest ? (
+              <SettingsRow icon={<Cloud />} label={t('settings.upgradeToNetwork')} help={t('settings.onlineNeeded')} onClick={() => setPanel('bind')} />
             ) : (
               <>
-                {t('settings.quotaSummary', {
-                  llmUsed: quota.llmUsed,
-                  llmLimit: quota.llmLimit < 0 ? '∞' : quota.llmLimit,
-                  sttUsedSec: quota.sttUsedSec,
-                  sttLimitSec: quota.sttLimitSec < 0 ? '∞' : quota.sttLimitSec,
-                })}
-                {sessionStale && (
-                  <span className="text-catPending">
-                    {' '}· {t('settings.sessionStaleHint')}
-                  </span>
+                <SettingsRow icon={<Mail />} label={description} help={t('settings.registeredAt', { date: account.createdAt.slice(0, 10) })} />
+                <SettingsRow icon={<KeyRound />} label={t('settings.source')}
+                  value={t(source === 'builtin' ? 'settings.builtIn' : 'settings.userKeys')} onClick={() => setPanel('source')} />
+                {source === 'builtin' && (
+                  <SettingsRow icon={<Gauge />} label={t('settings.quotaDetails')}
+                    help={expired ? t('settings.sessionExpiredRelogin') : quota ? t('settings.quotaSummary', {
+                      llmUsed: quota.llmUsed, llmLimit: quota.llmLimit < 0 ? '∞' : quota.llmLimit,
+                      sttUsedSec: quota.sttUsedSec, sttLimitSec: quota.sttLimitSec < 0 ? '∞' : quota.sttLimitSec,
+                    }) : t('settings.noQuota')}
+                    onClick={() => expired ? navigate('/login') : setPanel('quota')} />
                 )}
+                <SettingsRow icon={<Crown />} label={t('settings.plans')}
+                  value={plan} help={account.plan === 'paid' && account.paidExpiresAt
+                    ? t('settings.currentPlanUntil', { plan, date: account.paidExpiresAt.slice(0, 10) }) : undefined}
+                  onClick={() => setPanel('plans')} />
+                <SettingsRow icon={<Ticket />} label={t('settings.redeemCode')} onClick={() => setPanel('redeem')} />
+                <SettingsRow icon={<ShieldCheck />} label={t('settings.changePassword')} onClick={() => setPanel('password')} />
               </>
             )}
-          </span>
-          <ChevronRight size={18} className="text-t2" />
-        </button>
+            <RowDivider />
+            <SettingsRow icon={<LogOut />} label={t('settings.logout')} onClick={() => setPanel('logout')} />
+            {!guest && <SettingsRow danger icon={<UserRoundMinus />} label={t('settings.deleteAccount')} onClick={() => setPanel('delete')} />}
+          </div>
+        </Sheet>
       )}
-
-      {showUpgradeRow && (
-        <button
-          type="button"
-          onClick={() => setPlansOpen(true)}
-          className={cn(
-            'mt-1 flex w-full items-center justify-between rounded-btn py-1 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-          )}
-        >
-          <span className="text-[13px] text-ink">{upgradeLabel}</span>
-          <ChevronRight size={18} className="text-t2" />
-        </button>
+      {panel === 'logout' && (
+        <Sheet title={t('settings.signOutPrompt')} onClose={manage} footer={
+          <>
+            <Button variant="secondary" size="lg" className="flex-1" onClick={manage}>{t('common.cancel')}</Button>
+            <Button size="lg" className="flex-1" onClick={() => { useAccountStore.getState().logout(); navigate('/login', { replace: true }) }}>
+              {t('settings.logout')}
+            </Button>
+          </>
+        }>
+          <p className="text-[14px] text-t2">{t('settings.signOutDetail')}</p>
+        </Sheet>
       )}
-
-      {/* 账号信息：邮箱（脱敏）+ 注册时间。仅 network 账号有邮箱。 */}
-      {account.email && (
-        <div className="mt-1 flex w-full items-center justify-between rounded-btn py-1">
-          <span className="text-[13px] text-ink">{maskEmail(account.email)}</span>
-          <span className="text-[11px] text-t3">
-            {t('settings.registeredAt', { date: account.createdAt.slice(0, 10) })}
-          </span>
-        </div>
+      {panel === 'nickname' && <NicknameSheet initial={name} onClose={close} />}
+      {panel === 'cover' && <CoverChooser current={cover} onClose={close} />}
+      {panel === 'source' && !guest && <KeySourceSheet open onClose={manage} current={source} />}
+      {panel === 'quota' && !guest && <QuotaSheet open onClose={manage} />}
+      {panel === 'plans' && !guest && <PlansSheet open onClose={manage} />}
+      {panel === 'bind' && guest && (
+        <BindNetworkSheet open onClose={manage} onSuccess={() => notify(t('settings.upgradedToNetwork'))} />
       )}
-
-      {/* 输入兑换码（仅 network） */}
-      {!isGuest && (
-        <button type="button" onClick={() => setRedeemOpen(true)} className="mt-1 flex w-full items-center justify-between rounded-btn py-1 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card">
-          <span className="text-[13px] text-ink">{t('settings.redeemCode')}</span>
-          <ChevronRight size={18} className="text-t2" />
-        </button>
+      {panel === 'password' && !guest && (
+        <ChangePasswordSheet open onClose={manage} onSuccess={() => {
+          navigate('/login', { replace: true })
+        }} />
       )}
-
-      {/* 修改密码（仅 network） */}
-      {!isGuest && (
-        <button type="button" onClick={() => setPwOpen(true)} className="mt-1 flex w-full items-center justify-between rounded-btn py-1 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card">
-          <span className="text-[13px] text-ink">{t('settings.changePassword')}</span>
-          <ChevronRight size={18} className="text-t2" />
-        </button>
+      {panel === 'delete' && !guest && <DeleteAccountSheet open onClose={manage} />}
+      {panel === 'redeem' && !guest && (
+        <RedeemSheet open onClose={manage} onSuccess={() => {
+          const result = useAccountStore.getState().account
+          const planName = t(result?.paidPlanId === 'yearly' ? 'settings.planYearly' : 'settings.planMonthly')
+          notify(t('settings.redeemSuccess', { plan: planName, date: result?.paidExpiresAt?.slice(0, 10) ?? '' }))
+        }} />
       )}
-
-      {/* 注销账号（仅 network），catFail 警示 */}
-      {!isGuest && (
-        <button type="button" onClick={() => setDelOpen(true)} className="mt-1 flex w-full items-center justify-between rounded-btn py-1 transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card">
-          <span className="text-[13px] text-catFail">{t('settings.deleteAccount')}</span>
-          <ChevronRight size={18} className="text-t2" />
-        </button>
-      )}
-
-      {/* 退出登录：ghost 文字按钮，居中，更轻。 */}
-      <button
-        type="button"
-        onClick={() => {
-          useAccountStore.getState().logout()
-          navigate('/login')
-        }}
-        className="mt-2 w-full text-center text-[13px] text-catFail transition duration-base ease-out cursor-pointer active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card rounded-btn py-1"
-      >
-        {t('settings.logout')}
-      </button>
-
-      <KeySourceSheet
-        open={keySourceOpen}
-        onClose={() => setKeySourceOpen(false)}
-        current={keySource}
-      />
-      <QuotaSheet open={quotaOpen} onClose={() => setQuotaOpen(false)} />
-      <PlansSheet open={plansOpen} onClose={() => setPlansOpen(false)} />
-      <BindNetworkSheet
-        open={bindOpen}
-        onClose={() => setBindOpen(false)}
-        onSuccess={() => {
-          setBindOpen(false)
-          setToast(t('settings.upgradedToNetwork'))
-        }}
-      />
-      <ChangePasswordSheet
-        open={pwOpen}
-        onClose={() => setPwOpen(false)}
-        onSuccess={() => {
-          setPwOpen(false)
-          setToast(t('settings.changePasswordSuccess'))
-          // 后端已作废全部 session（changePassword 内 clearSession），跳登录重登。
-          window.setTimeout(() => navigate('/login'), 800)
-        }}
-      />
-      <DeleteAccountSheet open={delOpen} onClose={() => setDelOpen(false)} />
-      <RedeemSheet
-        open={redeemOpen}
-        onClose={() => setRedeemOpen(false)}
-        onSuccess={() => {
-          setRedeemOpen(false)
-          const a = useAccountStore.getState().account
-          const planName = a?.paidPlanId === 'yearly' ? t('settings.planYearly') : t('settings.planMonthly')
-          const date = a?.paidExpiresAt?.slice(0, 10) ?? ''
-          setToast(t('settings.redeemSuccess', { plan: planName, date }))
-        }}
-      />
-      {nickOpen && (
-        <NicknameSheet
-          initial={account.nickname}
-          onClose={() => setNickOpen(false)}
-        />
-      )}
-
-      {/* 瞬时 toast：固定底部居中，2.5s 自动消失。 */}
-      {toast && (
-        <div
-          className="pointer-events-none fixed bottom-24 left-1/2 z-[60] -translate-x-1/2 rounded-btn bg-ink/90 px-4 py-2 text-[13px] text-white shadow-sheet animate-fade-in"
-          role="status"
-          aria-live="polite"
-        >
-          {toast}
-        </div>
-      )}
-    </Card>
+      {toast && <Toast {...toast} onDismiss={() => setToast(null)} />}
+    </>
   )
 }

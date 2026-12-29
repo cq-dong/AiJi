@@ -14,6 +14,7 @@
 // localStorage is synchronous → enables 秒开 render before Dexie hydrate / async
 // aggregate reads resolve.
 
+import { getCurrentOwner } from '@/app/currentOwner'
 import { scopeRange } from '@/domain/dateRange'
 import type { AggregateScopeType } from '@/domain/types'
 
@@ -29,7 +30,8 @@ export interface CachedSummary {
 const PREFIX = 'aiji:summary'
 
 function key(type: AggregateScopeType, dateKey: string, detailLevel: number): string {
-  return `${PREFIX}:${type}:${dateKey}:L${detailLevel}`
+  // Pre-partition caches had no trustworthy owner. Never import those keys.
+  return `${PREFIX}:v2:${encodeURIComponent(getCurrentOwner())}:${type}:${dateKey}:L${detailLevel}`
 }
 
 export function get(type: AggregateScopeType, dateKey: string, detailLevel: number): CachedSummary | null {
@@ -84,4 +86,11 @@ export function shouldRefresh(
   }
   // month — cross-week: generatedAt's ISO week != current ISO week.
   return scopeRange('week', generatedAt) !== scopeRange('week', now)
+}
+
+export function clearEntryPeriods(createdAt: string) {
+  for (const type of ['day', 'week', 'month'] as const) {
+    const range = scopeRange(type, new Date(createdAt))
+    for (let level = 1; level <= 5; level++) clear(type, range, level)
+  }
 }

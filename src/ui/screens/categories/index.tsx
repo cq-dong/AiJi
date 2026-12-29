@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { Plus } from 'lucide-react'
 import { Button, EmptyState } from '@/ui/components'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
@@ -7,6 +8,7 @@ import type { Entry, EntryAi } from '@/domain/types'
 import { CategoryCard } from './CategoryCard'
 import { CategoryDetail } from './CategoryDetail'
 import { CategoryEditSheet } from './CategoryEditSheet'
+import { CategoryCatalogSheet } from './CategoryCatalogSheet'
 import { ViewSwitcher, type CategoryView } from './ViewSwitcher'
 import { PinnedCards } from './PinnedCards'
 import { TimeLens } from './TimeLens'
@@ -40,6 +42,7 @@ export default function Categories() {
   const t = useT()
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null)
   const [editingSlug, setEditingSlug] = useState<string | null>(null)
+  const [catalogOpen, setCatalogOpen] = useState(false)
   const [view, setView] = useState<CategoryView>('category')
 
   const entries = useUiStore((s) => s.entries)
@@ -48,8 +51,10 @@ export default function Categories() {
   const tags = useUiStore((s) => s.tags)
   const drafts = useUiStore((s) => s.drafts)
   const trashed = useUiStore((s) => s.trashed)
+  const privateCount = useUiStore((s) => s.privateCount)
   const saveCategory = useUiStore((s) => s.saveCategory)
   const deleteCategory = useUiStore((s) => s.deleteCategory)
+  const mergeCategory = useUiStore((s) => s.mergeCategory)
 
   const cards = useMemo(
     () =>
@@ -75,12 +80,26 @@ export default function Categories() {
   return (
     <div className="px-4 pt-4 pb-6">
       {isEmpty ? (
-        <EmptyState
-          icon={<HubIcon />}
-          title={t('categories.empty.title')}
-          subtitle={t('categories.empty.subtitle')}
-          action={<Button size="sm" onClick={() => navigate('/capture')}>{t('categories.empty.action')}</Button>}
-        />
+        <>
+          {(drafts.length > 0 || trashed.length > 0 || privateCount > 0) && (
+            <div className="mb-4">
+              <PinnedCards draftCount={drafts.length} trashCount={trashed.length} />
+            </div>
+          )}
+          <EmptyState
+            icon={<HubIcon />}
+            title={t('categories.empty.title')}
+            subtitle={t('categories.empty.subtitle')}
+            action={
+              <div className="flex items-center gap-2">
+                <Button size="sm" onClick={() => navigate('/capture')}>{t('categories.empty.action')}</Button>
+                <Button size="sm" variant="secondary" onClick={() => setCatalogOpen(true)}>
+                  {t('categories.catalog.open')}
+                </Button>
+              </div>
+            }
+          />
+        </>
       ) : selected ? (
         <CategoryDetail
           category={selected}
@@ -91,15 +110,25 @@ export default function Categories() {
         />
       ) : (
         <>
-          <div className="animate-fade-in-up">
-            <h1 className="text-[24px] font-bold leading-tight text-ink">{t('categories.title')}</h1>
-            <p className="mt-1 flex items-center gap-1.5 text-[12px] text-t3">
-              <span className="font-medium tabular-nums text-t2">{categories.length}</span> {t('categories.counts.emergedSuffix')}
-              <span aria-hidden="true" className="inline-block size-[3px] rounded-full bg-t3/50" />
-              <span className="font-medium tabular-nums text-t2">{totalCount}</span> {t('categories.counts.itemsSuffix')}
-              <span aria-hidden="true" className="inline-block size-[3px] rounded-full bg-t3/50" />
-              {t('categories.counts.llmHint')}
-            </p>
+          <div className="animate-fade-in-up flex items-start justify-between gap-2">
+            <div>
+              <h1 className="font-print text-[26px] leading-tight text-ink">{t('categories.title')}</h1>
+              <p className="mt-1 flex items-center gap-1.5 text-[12px] text-t3">
+                <span className="font-medium tabular-nums text-t2">{categories.length}</span> {t('categories.counts.emergedSuffix')}
+                <span aria-hidden="true" className="inline-block size-[3px] rounded-full bg-t3/50" />
+                <span className="font-medium tabular-nums text-t2">{totalCount}</span> {t('categories.counts.itemsSuffix')}
+                <span aria-hidden="true" className="inline-block size-[3px] rounded-full bg-t3/50" />
+                {t('categories.counts.llmHint')}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCatalogOpen(true)}
+              className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full border border-brd/80 bg-card px-3 text-[12px] font-medium text-ink shadow-sm transition hover:border-pri/40 hover:text-pri active:scale-95"
+            >
+              <Plus size={14} strokeWidth={2.1} />
+              {t('categories.catalog.open')}
+            </button>
           </div>
           <div className="mt-3">
             <ViewSwitcher view={view} onChange={setView} />
@@ -140,6 +169,7 @@ export default function Categories() {
         <CategoryEditSheet
           category={editing}
           liveCount={editingCount}
+          otherCategories={categories.filter((c) => c.slug !== editing.slug)}
           onClose={() => setEditingSlug(null)}
           onSave={(cat) => {
             void saveCategory(cat)
@@ -148,6 +178,19 @@ export default function Categories() {
           onDelete={(slug) => {
             void deleteCategory(slug)
             setEditingSlug(null)
+          }}
+          onMerge={(fromSlug, toSlug) => {
+            void mergeCategory(fromSlug, toSlug)
+            setEditingSlug(null)
+          }}
+        />
+      )}
+      {catalogOpen && (
+        <CategoryCatalogSheet
+          existing={categories}
+          onClose={() => setCatalogOpen(false)}
+          onAdd={(category) => {
+            void saveCategory(category)
           }}
         />
       )}

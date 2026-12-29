@@ -10,8 +10,11 @@ export interface SearchResult {
 
 const TAVILY_SEARCH = 'https://api.tavily.com/search'
 
-export async function webSearch(query: string, key: string): Promise<SearchResult[] | null> {
+export async function webSearch(query: string, key: string, signal?: AbortSignal): Promise<SearchResult[] | null> {
   const ctrl = new AbortController()
+  const abort = () => ctrl.abort()
+  if (signal?.aborted) return null
+  signal?.addEventListener('abort', abort, { once: true })
   const timer = setTimeout(() => ctrl.abort(), 10000)
   try {
     const res = await fetch(TAVILY_SEARCH, {
@@ -33,5 +36,6 @@ export async function webSearch(query: string, key: string): Promise<SearchResul
     return null
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
   }
 }

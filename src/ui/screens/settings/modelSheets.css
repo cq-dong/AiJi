@@ -1,0 +1,74 @@
+/* 统一设置页的表单 Sheet。原生与 visualViewport 可能同时报告同一块键盘遮挡。 */
+.model-sheet {
+  --model-native-ime: var(--safe-ime, 0px);
+}
+
+.model-sheet > [role="dialog"] {
+  --safe-ime: max(var(--model-native-ime), var(--model-bottom, 0px));
+  --model-headroom: max(var(--safe-top, 0px), var(--model-top, 0px), 8px);
+}
+
+.model-sheet > [role="dialog"] > div {
+  width: 100%;
+  margin-inline: auto;
+  max-height: min(calc(88% + var(--safe-ime)), calc(100% - var(--model-headroom)));
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+}
+
+@media (min-width: 768px) {
+  .model-sheet > [role="dialog"] > div { max-width: 480px; }
+}
+@media (max-height: 480px) {
+  .model-sheet > [role="dialog"] > div { max-height: calc(100% - var(--model-headroom)); }
+}
+
+.model-sheet h2 {
+  font-size: 16px;
+  line-height: 24px;
+  overflow-wrap: anywhere;
+}
+.model-sheet h2 + button { flex-shrink: 0; }
+
+.model-fields {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.model-control {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  padding-inline: 12px;
+  border: 1px solid rgb(var(--c-brd));
+  border-radius: 12px;
+  background-color: rgb(var(--c-page) / 0.8);
+  color: rgb(var(--c-ink));
+  font-size: 16px;
+  line-height: 24px;
+  text-overflow: ellipsis;
+  scroll-margin-block: 8px;
+  -webkit-user-select: text;
+  user-select: text;
+  transition: border-color 150ms, box-shadow 150ms, background-color 150ms;
+}
+.model-control::placeholder {
+  color: rgb(var(--c-t2));
+  font-size: 14px;
+}
+.model-control:focus {
+  outline: none;
+  border-color: rgb(var(--c-pri));
+  background-color: rgb(var(--c-card));
+  box-shadow: 0 0 0 3px rgb(var(--c-pri) / 0.12);
+  text-overflow: clip;
+}
+.model-field-icon {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: rgb(var(--c-t2));
+}
+.model-field-icon + .model-control { padding-left: 40px; }
+select.model-control { padding-right: 40px; }
+.model-fields :focus-within > .model-field-icon { color: rgb(var(--c-pri)); }

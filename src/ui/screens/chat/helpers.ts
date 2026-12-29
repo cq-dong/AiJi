@@ -1,183 +1,279 @@
-// AI Chat · 本地检索层 (docs/design/ai-chat-impl-plan.md §2)。
-// 纯函数，零 I/O：给定 LLM intent 轮解析出的 ChatQuery + store 内存里的 entries/aiByEntry/tags，
-// 并集召回（结构化过滤 ∪ keywords substring）→ rankScore 排序 → top-8 压缩成 ChatCite。
-// 压缩后的 cites 喂给 answer 轮 LLM；token 预算 top-8 × ≤120 字 excerpt ≈ 4K input。
-
+import { isPhotoPart } from '@/domain/mediaRef'
+// AI Chat · 本地检索。日期、类别限定候选集；关键词决定相关性，时间只打破平局。
+import { entryTexts, foldWidth, liveMediaExcerpt, spacedHanPattern, type EntryText } from '@/domain/mediaEvidence'
 import { scopeRange } from '@/domain/dateRange'
-import type { Category, ChatCite, ChatQuery, Entry, EntryAi, Tag } from '@/domain/types'
+import type { Category, ChatCite, ChatQuery, ChatSource, Entry, EntryAi, Tag } from '@/domain/types'
 import { getCurrentLang } from '@/app/currentLang'
 
-// 召回参数：宁可多召回喂给 LLM（token 便宜，效果优先）。top-15 × ≤240 字 excerpt ≈ 8K input，
-// 对现代长上下文模型无压力。旧值 8×120 太省，常漏掉相关条目致 LLM 拒答。
 export const RECALL_TOP_K = 15
 const EXCERPT_MAX = 240
 
-// 拼接条目所有可检索原文（text part 原文 + audio/video transcript）。供 excerpt + raw-text 匹配。
-function entryText(entry: Entry): string {
-  return entry.parts
-    .map((p) => (p.type === 'text' ? p.content : p.transcript ?? ''))
-    .filter(Boolean)
-    .join('\n')
+// 语义召回与本地检索共用。保留输入顺序，不评分、不截断，也不要求关键词命中。
+export function filterByScope(
+  query: ChatQuery,
+  entries: Entry[],
+  aiByEntry: Record<string, EntryAi>,
+): Entry[] {
+  const { scope, categorySlugs } = query
+  const categories = categorySlugs?.length ? new Set(categorySlugs) : null
+  return entries.filter(entry => {
+    if (entry.deletedAt) return false
+    if (categories) {
+      const category = aiByEntry[entry.id]?.category
+      if (!category || !categories.has(category)) return false
+    }
+    if (!scope) return true
+    const date = new Date(entry.createdAt)
+    return Number.isFinite(date.getTime()) && scopeRange(scope.type, date) === scope.range
+  })
 }
 
-// export（2026-10-03 P-B）：store 语义臂合并时为语义召回命中的条目补造 ChatCite，
-// 复用同一压缩逻辑（excerpt/tags/summary/place 形状与关键词臂一致）。
-export function toCite(entry: Entry, ai: EntryAi | undefined): ChatCite {
-  const full = entryText(entry)
-  const textExcerpt =
-    full.length > EXCERPT_MAX ? full.slice(0, EXCERPT_MAX) + '…' : full
-  const place = ai?.facets?.place?.trim() || entry.location?.address?.trim() || undefined
+// 仅去掉问句边缘的时间/指代包装，不按单字或任意二元片段拆分实体。
+const recentPrefix = /^(?:回顾|总结)?(?:我)?(?:最近(?!邻)|近期|近来|最新|这几天|这段时间|recent\b|latest\b)/
+const relativeDate = /^我?(?:今天|今日|昨天|昨日|前天|明天|刚才|刚刚|之前|以前|上次|[本这上下]个?月|[本今去明]年|today\b|yesterday\b)/
+const week = /^(?:[本这上下]个?(?:周|星期)[一二三四五六日天末]?|(?:周|星期)[一二三四五六日天末](?=$|的|[早晚]上|[上下]午))/
+const calendarDate = /^(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?|(?:\d{4}年)?\d{1,2}月(?:\d{1,2}[日号])?)/
+const timeOfDay = /^(?:上午|下午|早上|中午|晚上|凌晨|昨晚|今晚)/
+const timeOnly = /^(?:\d{4}年?|\d{1,2}:\d{2}|[\d一二两三四五六七八九十]{1,3}点半?)$/
+const filler = /^(?:我|了|的|吗|呢|那个|这个|全部|所有|相关|回顾|总结|什么|哪些|东西|记忆|notes?|entr(?:y|ies)|records?|that|this)$/
+const review = /^我?都?(?:有|记了|记录了|写了|做了)?(?:什么|哪些|啥)?(?:事|事情|内容|记录|笔记|日记|条目|记忆)?$/
+// 宽泛词可单独作普通查询的主题，但不能充当动作定位依据，或稀释同问的具体实体。
+const broad = /^(?:想法|项目|工作|生活|学习|计划|待办|提醒|活动|进展|情况|分类|类别|标签|时间|删除|删掉|改分类)(?:记录|笔记)?$/
+
+function clue(value: string, scoped: boolean): string {
+  const text = value.replace(/[?。!]+$/, '')
+  const withoutTime = text.replace(recentPrefix, '').replace(relativeDate, '').replace(week, '')
+    .replace(calendarDate, '').replace(timeOfDay, '')
+  const rest = (withoutTime === text ? text : withoutTime.replace(/^的/, ''))
+    .replace(/^我?(?:写|记录|记|录)的/, '')
+    .replace(/^(?:[这那上下]一?|最后一|一|几)[条篇]/, '')
+    .replace(/^(?:关于|有关|the )/, '')
+    .replace(/(?:的?[那这]一?[条篇](?:记录|笔记|日记|记忆)?|的(?:记录|笔记)| one)$/, '')
+    .trim().replace(/^[「『《“"']|[」』》”"']$/g, '').trim()
+  if (review.test(rest) || filler.test(rest) || timeOnly.test(rest)) return ''
+  // 无结构化日期时保留具体时间和主题之间的联系，防止命中任意日期的同名条目。
+  if (!scoped && withoutTime !== text && !recentPrefix.test(text)) return text
+  return rest
+}
+
+// null 表示没有足够的定位依据；[] 只允许在限定范围内回顾或按最近时间取样。
+function searchTerms(query: ChatQuery): string[] | null {
+  const action = query.kind === 'action'
+  if (action && query.action?.op === 'createReminder') return null
+  const input = [...(query.keywords ?? [])]
+  if (action && query.action?.entryHint) input.push(query.action.entryHint)
+  const raw = input.map(t => foldWidth(t).trim().toLowerCase()).filter(Boolean)
+  const terms = [...new Set(raw.map(t => clue(t, !!query.scope)).filter(Boolean))]
+  const topics = terms.filter(t => !broad.test(t))
+
+  if (action) {
+    // 目标类别不是条目线索。单字、时间和指代词均不能单独触发删除或改分类。
+    const categories = new Set([
+      ...(query.categorySlugs ?? []), query.action?.categorySlug ?? '', query.action?.categoryLabel ?? '',
+    ].map(t => foldWidth(t).trim().toLowerCase()))
+    const specific = topics.filter(t => !categories.has(t) && /[\p{L}\p{N}].*[\p{L}\p{N}]/u.test(t))
+    return specific.length ? specific : null
+  }
+  if (topics.length) return topics
+  if (terms.length) return terms
+  if (!raw.length || raw.some(t => recentPrefix.test(t)) || query.scope || query.categorySlugs?.length) return []
+  return null
+}
+
+type Term = { text: string; pattern: RegExp; spaced?: RegExp }
+
+function compileTerm(text: string, strict: boolean): Term {
+  // 只对拉丁字母和数字设置词界，以便「用AI记」能中，paid 不能中。
+  const left = /^[a-z0-9]/.test(text) ? '(?<![a-z0-9])' : ''
+  const right = /[a-z0-9]$/.test(text) ? '(?![a-z0-9])' : ''
+  const literal = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // Speech-to-text inserts spaces. A model can also collapse “项目的验收” to “项目验收”.
+  // Only allow 的 between two multi-character chunks, never for a write operation.
+  const spaced = strict ? undefined : spacedHanPattern(text)
+  return { text, pattern: new RegExp(left + literal + right, 'iu'), spaced }
+}
+
+export function excerptMatchIndex(source: string, keywords: string[]) {
+  const text = foldWidth(source)
+  for (const word of [...keywords].filter(Boolean).sort((a, b) => b.length - a.length)) {
+    const term = compileTerm(foldWidth(word.trim()), false)
+    const match = term.pattern.exec(text) ?? term.spaced?.exec(text)
+    if (match) return match.index
+  }
+  return 0
+}
+
+// The source preview and detail highlight must be the same exact substring.
+export function sourcePreview(text: string, keywords: string[]) {
+  if (text.length <= 72) return text
+  const terms = searchTerms({ scope: null, keywords }) ?? []
+  const match = excerptMatchIndex(text, [...terms, ...keywords])
+  const boundary = text.slice(0, match).search(/[^。！？.!?\n]*$/)
+  const start = Math.max(boundary, match - 16)
+  return text.slice(start, start + 96).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '').trim()
+}
+
+function matchEntry(entry: Entry, ai: EntryAi | undefined, labels: Map<string, string>, terms: Term[]) {
+  const titles = [entry.title, ai?.titleSuggestion].map(t => foldWidth(t?.trim() ?? ''))
+  const summary = foldWidth(ai?.summary ?? '')
+  const facets = ai?.facets
+  const blocks = entryTexts(entry, ai)
+  const metadata = [
+    ...blocks.filter(b => b.media?.kind === 'ai').map(b => b.text),
+    entry.location?.address, entry.location?.label, facets?.place, facets?.event,
+    facets?.project, facets?.mood, ...(facets?.person ?? []),
+    ...(ai?.tags ?? []).flatMap(slug => [slug, labels.get(slug)]),
+  ].map(s => foldWidth(s ?? ''))
+  const parts = blocks.filter(b => b.media?.kind !== 'ai').map(b => foldWidth(b.text))
+
+  // 每个不同的关键词只记最强证据。先比覆盖词数，再比字段权重。
+  let hits = 0
+  let score = 0
+  for (const { text, pattern, spaced } of terms) {
+    if (titles[0].length === text.length && pattern.test(titles[0])) score += 13
+    else if (titles[1].length === text.length && pattern.test(titles[1])) score += 12
+    else if (titles.some(t => pattern.test(t))) score += 9
+    else if (pattern.test(summary)) score += 6
+    else if (metadata.some(t => pattern.test(t))) score += 5
+    else if (parts.some(t => pattern.test(t))) score += 4
+    else if (spaced && (titles.some(t => spaced.test(t)) || spaced.test(summary) ||
+      metadata.some(t => spaced.test(t)) || parts.some(t => spaced.test(t)))) score += 2
+    else continue
+    hits++
+  }
+  return { hits, score }
+}
+
+// 窗口只截取一个原文块，保留真实空白、大小写和标点，边界避开代理对。
+function windowAt(source: string, position: number, length: number): string {
+  if (source.length <= EXCERPT_MAX) return source
+  const before = Math.max(0, Math.floor((EXCERPT_MAX - length) / 2))
+  let start = Math.max(0, Math.min(position - before, source.length - EXCERPT_MAX))
+  let end = start + EXCERPT_MAX
+  if (/[\uDC00-\uDFFF]/.test(source.charAt(start))) start++
+  if (/[\uDC00-\uDFFF]/.test(source.charAt(end))) end--
+  return source.slice(start, end)
+}
+
+function matchedExcerpt(blocks: EntryText[], terms: Term[]): EntryText | undefined {
+  if (!terms.length) return
+  let best: EntryText | undefined
+  let bestScore = 0
+  let longest = 0
+  for (const { text: part, media } of blocks) {
+    const text = foldWidth(part)
+    // 每个词至多提议一个窗口，避免长转写中的高频词产生大量切片。
+    for (const term of terms) {
+      const exact = term.pattern.exec(text)
+      const match = exact ?? term.spaced?.exec(text)
+      if (!match) continue
+      const candidate = windowAt(part, match.index, match[0].length)
+      let score = exact ? 2 : 1
+      if (terms.length > 1) {
+        const folded = foldWidth(candidate)
+        for (const other of terms) {
+          if (other !== term) score += other.pattern.test(folded) ? 2 : other.spaced?.test(folded) ? 1 : 0
+        }
+      }
+      const preferCaption = media?.kind === 'caption' && best?.media?.kind !== 'caption'
+      if (score > bestScore || (score === bestScore &&
+          (term.text.length > longest || (term.text.length === longest && preferCaption)))) {
+        best = { text: candidate, media }
+        bestScore = score
+        longest = term.text.length
+      }
+    }
+  }
+  return best
+}
+
+function cite(entry: Entry, ai: EntryAi | undefined, terms: Term[], question = '', prior?: ChatSource): ChatCite {
+  const blocks = entryTexts(entry, ai)
+  const originals = blocks.filter(b => !b.media || b.media.kind === 'transcript')
+  const descriptions: NonNullable<ChatCite['mediaDescription']> = {}
+  const groups: NonNullable<ChatCite['groupDescriptions']> = []
+  const captions: string[] = []
+  const sequence = new Map<string,string>()
+  let pictures = 0, videos = 0
+  for (const part of entry.parts) {
+    if (part.type !== 'video') continue
+    const ordinal = isPhotoPart(part) ? '第' + (++pictures) + '张图片' : '第' + (++videos) + '段视频'
+    // Legacy data can reuse a ref. Never assign it a unique ordinal in that case.
+    sequence.set(part.ref, sequence.has(part.ref) ? '' : ordinal)
+  }
+
+  const group = /视频|录像|\bvideos?\b/i.test(question) ? 'videos'
+    : /图片|照片|图中|图里|图上|图注|相片|\b(?:photos?|images?|pictures?)\b/i.test(question) ? 'images' : undefined
+  // Semantic hits may have no matching words. A group description is valid
+  // evidence; the first of several different captions is not a safe guess.
+  const visual = blocks.filter(b => b.media && (!group || b.media.group === group))
+  const requested = group && visual.length > 0
+  const match = matchedExcerpt(requested ? visual : blocks, terms)
+  const priorHit = liveMediaExcerpt(visual, prior)
+  const fallback = visual.find(b => b.media?.kind === 'ai') ?? (visual.length === 1 ? visual[0] : undefined)
+  const selected = match ?? priorHit ?? (requested || !originals.length ? fallback : undefined)
+  const mediaExcerpt = selected?.media ? { media: selected.media, text: windowAt(selected.text, 0, 0) } : undefined
+  for (const { text, media } of blocks) {
+    if (media?.kind === 'ai') {
+      descriptions[media.group] = text
+      if (!media.ref) groups.push(media.group)
+    } else if (media?.kind === 'caption' && (selected?.media?.kind !== 'caption' || media.ref !== selected.media.ref)) {
+      const ordinal = media.ref && sequence.get(media.ref)
+      captions.push((ordinal ? ordinal + ' · ' : '') + windowAt(text, 0, 0))
+    }
+  }
+  // AI observations never enter the original-text field. Keep short, multi-part
+  // originals for reviews and a contiguous window for a specific lookup.
+  const short = !terms.length && originals.reduce((n, part) => n + part.text.length + 1, -1) <= EXCERPT_MAX
+  const textExcerpt = selected && selected.media?.kind !== 'ai'
+    ? windowAt(selected.text, 0, 0)
+    : short ? originals.map(b => b.text).join('\n') : windowAt(originals[0]?.text ?? '', 0, 0)
   return {
     id: entry.id,
     createdAt: entry.createdAt,
+    title: entry.title?.trim() || ai?.titleSuggestion?.trim() || undefined,
     categorySlug: ai?.category ?? '',
     tags: ai?.tags ?? [],
     summary: ai?.summary,
     textExcerpt,
-    place,
+    ...(mediaExcerpt ? { mediaExcerpt } : {}),
+    ...(mediaExcerpt?.media.kind === 'caption' && mediaExcerpt.media.ref && sequence.get(mediaExcerpt.media.ref)
+      ? { captionOrdinal: sequence.get(mediaExcerpt.media.ref) } : {}),
+    ...(captions.length ? { captions } : {}),
+    ...(groups.length ? { groupDescriptions: groups } : {}),
+    ...(descriptions.images || descriptions.videos ? { mediaDescription: descriptions } : {}),
+    place: ai?.facets?.place?.trim() || entry.location?.address?.trim() || entry.location?.label?.trim() || undefined,
   }
 }
 
-// rankScore（plan §2 调整版）：per-keyword 取命中面最佳权重——summary(4) > tag(3) > raw(2)，
-// 同一 keyword 不重复计分（旧版 summary 命中既 +4 又经 keyword 臂 +2 = +6 双计，泛词「想法」
-// 误匹配大量条目 AI 摘要而盖过具体词「跑步」的 raw 命中）。category 命中 +3（过滤信号）+ 近期加成。
-// 近期按天衰减（最新 +5，7天前 ≈0），仅 tie-breaker，不盖过相关性。
-function scoreEntry(opts: {
-  ai?: EntryAi
-  keywords: string[]
-  tagLabel: Map<string, string>
-  entry: Entry
-  categoryMatched: boolean
-}): number {
-  const { ai, keywords, tagLabel, entry, categoryMatched } = opts
-  const summaryLower = ai?.summary?.toLowerCase() ?? ''
-  const tagLower = (ai?.tags ?? []).flatMap((s) => [s, tagLabel.get(s) ?? '']).join(' ').toLowerCase()
-  const rawLower = entry.parts
-    .map((p) => (p.type === 'text' ? p.content : p.transcript ?? ''))
-    .join(' ')
-    .toLowerCase()
-  // 地点/facets 检索面：location.address（reverse geocoded 文字地址）+ facets.place/person/project/event。
-  // 不加这些面，问「上海」时 location 存着但召回搜不到 → cites 空 → LLM 答「库内未找到依据」。
-  const facetLower = ai?.facets
-    ? [ai.facets.place, ai.facets.project, ai.facets.event, ai.facets.mood, ...(ai.facets.person ?? [])]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase()
-    : ''
-  const locLower = entry.location?.address?.toLowerCase() ?? ''
-
-  let kwScore = 0
-  for (const k of keywords) {
-    const inSummary = summaryLower.includes(k)
-    const inTag = tagLower.includes(k)
-    const inRaw = rawLower.includes(k)
-    const inFacet = facetLower.includes(k)
-    const inLoc = locLower.includes(k)
-    // 命中面最佳权重：summary(4) > tag(3) > facet/loc(3) > raw(2)。
-    kwScore += inSummary ? 4 : inTag ? 3 : inFacet ? 3 : inLoc ? 3 : inRaw ? 2 : 0
-  }
-
-  let score = kwScore
-  if (categoryMatched) score += 3
-  const ageDays = (Date.now() - new Date(entry.createdAt).getTime()) / 86_400_000
-  score += Math.max(0, 5 - ageDays * 0.7)
-  return score
+export function toCite(entry: Entry, ai: EntryAi | undefined, keywords: string[] = [], question = '', prior?: ChatSource): ChatCite {
+  const terms = searchTerms({ scope: null, keywords }) ?? []
+  return cite(entry, ai, terms.map(t => compileTerm(t, false)), question, prior)
 }
 
-// 并集召回：结构化臂（scope 时间 + categorySlugs）∪ keywords substring 臂（任一面命中即候选）。
-// 空 query（scope=null + 无 keywords + 无 categorySlugs）→ 兜底返回近期 top-K，不空召回。
-// 排序：score 降序，同分按 createdAt 降序（新者优先）。取 top-K 压缩成 ChatCite[]。
 export function localRecall(
   query: ChatQuery,
   entries: Entry[],
   aiByEntry: Record<string, EntryAi>,
   tags: Tag[],
+  question = '',
 ): ChatCite[] {
-  const tagLabel = new Map(tags.map((t) => [t.slug, t.label]))
-  const keywords = (query.keywords ?? [])
-    .map((k) => k.toLowerCase())
-    .filter(Boolean)
-  const catFilter = query.categorySlugs?.length ? new Set(query.categorySlugs) : null
-  const scope = query.scope
-  const emptyQuery = !scope && !catFilter && keywords.length === 0
-
-  // 空兜底：问句无任何可检索信号时，返回近期 top-K（answer 轮据此说「最近记了什么」）。
-  if (emptyQuery) {
-    const recent = [...entries]
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, RECALL_TOP_K)
-    return recent.map((e) => toCite(e, aiByEntry[e.id]))
-  }
-
-  const candidates: Array<{ entry: Entry; ai?: EntryAi; score: number }> = []
-
-  for (const entry of entries) {
+  const keywords = searchTerms(query)
+  if (!keywords) return []
+  const terms = keywords.map(t => compileTerm(t, query.kind === 'action'))
+  const labels = new Map(tags.map(t => [t.slug, t.label]))
+  const candidates = []
+  for (const entry of filterByScope(query, entries, aiByEntry)) {
     const ai = aiByEntry[entry.id]
-    const aiCat = ai?.category ?? ''
-
-    // 结构化臂：scope.range 与 entry.createdAt 的 scopeRange key 逐字比对（与 aggregate 落库同算法）。
-    let structHit = false
-    if (scope) {
-      const eRange = scopeRange(scope.type, new Date(entry.createdAt))
-      if (eRange === scope.range) {
-        structHit = true
-        if (catFilter && !catFilter.has(aiCat)) structHit = false
-      }
-    } else if (catFilter) {
-      if (catFilter.has(aiCat)) structHit = true
-    }
-
-    // keyword 臂：任一 keyword 命中任一面（summary/tag/raw/facet/location）即候选。
-    const summaryLower = ai?.summary?.toLowerCase() ?? ''
-    const tagLower = (ai?.tags ?? []).flatMap((s) => [s, tagLabel.get(s) ?? '']).join(' ').toLowerCase()
-    const rawLower = entry.parts
-      .map((p) => (p.type === 'text' ? p.content : p.transcript ?? ''))
-      .join(' ')
-      .toLowerCase()
-    const facetLower = ai?.facets
-      ? [ai.facets.place, ai.facets.project, ai.facets.event, ai.facets.mood, ...(ai.facets.person ?? [])]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase()
-      : ''
-    const locLower = entry.location?.address?.toLowerCase() ?? ''
-    let kwHits = 0
-    for (const k of keywords) {
-      if (
-        summaryLower.includes(k) ||
-        tagLower.includes(k) ||
-        rawLower.includes(k) ||
-        facetLower.includes(k) ||
-        locLower.includes(k)
-      ) {
-        kwHits++
-      }
-    }
-
-    const hit = structHit || kwHits > 0
-    if (!hit) continue
-
-    const score = scoreEntry({ ai, keywords, tagLabel, entry, categoryMatched: catFilter ? catFilter.has(aiCat) : false })
-
-    candidates.push({ entry, ai, score })
+    const { hits, score } = terms.length ? matchEntry(entry, ai, labels, terms) : { hits: 0, score: 0 }
+    // 普通问答允许部分实体命中。动作要求全部具体线索完整匹配，包含 entryHint。
+    if (terms.length && !hits) continue
+    if (query.kind === 'action' && hits !== terms.length) continue
+    const time = Date.parse(entry.createdAt)
+    candidates.push({ entry, ai, hits, score, time: Number.isFinite(time) ? time : -Infinity })
   }
-
-  // 兜底：intent 解析出 keywords 但全部 0 命中（如「上海」但地点存 location.address
-  // 而该条恰好没被 keyword 臂命中，或词太偏）→ 不空召回，回落近期 top-K 喂给 LLM，
-  // 让它自己判断相关性并诚实作答。空召回会让 store 直接裸答「未找到」，太死板。
-  if (candidates.length === 0) {
-    const recent = [...entries]
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, RECALL_TOP_K)
-    return recent.map((e) => toCite(e, aiByEntry[e.id]))
-  }
-
-  candidates.sort(
-    (a, b) =>
-      b.score - a.score ||
-      new Date(b.entry.createdAt).getTime() - new Date(a.entry.createdAt).getTime(),
-  )
-  return candidates.slice(0, RECALL_TOP_K).map(({ entry, ai }) => toCite(entry, ai))
+  candidates.sort((a, b) => b.hits - a.hits || b.score - a.score || b.time - a.time)
+  return candidates.slice(0, RECALL_TOP_K).map(({ entry, ai }) => cite(entry, ai, terms, question))
 }
 
 // ── 能力大补（2026-09-29）：store 编排复用的纯函数 ─────────────────────────

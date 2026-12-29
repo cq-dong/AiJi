@@ -253,3 +253,28 @@ describe('stopVideo（poster 抽帧）', () => {
     expect(r?.posterBlob).toBeUndefined()
   })
 })
+
+it('does not discard a slow selection after 30s spent in the Android picker', async () => {
+  vi.useFakeTimers()
+  try {
+    const pending = webCapture.pickMedia()
+    const input = document.querySelector<HTMLInputElement>('input[type=file]')!
+    window.dispatchEvent(new Event('blur'))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(input.isConnected).toBe(true)
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(480)
+    const file = new File(['photo'], 'image.jpg', {type:'image/jpeg'})
+    Object.defineProperty(input, 'files', {value:[file],configurable:true})
+    input.dispatchEvent(new Event('change'))
+    expect(await pending).toMatchObject({kind:'image'})
+    expect(input.isConnected).toBe(false)
+  } finally { vi.useRealTimers() }
+})
+it('removes the temporary element after a cancelled gallery selection', async () => {
+  const pending = webCapture.pickMedia()
+  const input = document.querySelector<HTMLInputElement>('input[type=file]')!
+  input.dispatchEvent(new Event('cancel'))
+  expect(await pending).toBeNull()
+  expect(input.isConnected).toBe(false)
+})

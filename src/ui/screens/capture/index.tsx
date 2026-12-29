@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { getCurrentLang } from '@/app/currentLang'
+import { getOwnerRevision } from '@/app/currentOwner'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Capacitor } from '@capacitor/core'
 import { useUiStore } from '@/app/store'
@@ -8,21 +10,13 @@ import { di } from '@/app/di'
 import { useT } from '@/app/i18n/useT'
 import { enrichLocation } from '@/adapters/geocoding'
 import type { EntryPart } from '@/domain/types'
-import { posterRefOf } from '@/domain/mediaRef'
-import {
-  CameraView,
-  CaptureHeader,
-  CaptureKeyframes,
-  CaptureToolbar,
-  Composer,
-  DraftHintBanner,
-  FlowPart,
-  InterimBubble,
-  NoMicPanel,
-  SaveBar,
-  Toast,
-  VoiceBar,
-} from './widgets'
+import { isPhotoPart, posterRefOf } from '@/domain/mediaRef'
+import type { PhotoItem } from '@/ui/folio'
+import { AutoGrowTextarea, CameraView, CaptureKeyframes, InterimBubble, NoMicPanel, Toast, VoiceBar } from './widgets'
+import { CaptureHeader, CaptureMeta, CaptureToolbar, PhotoToolbar } from './EditorControls'
+import { PartsFlow } from './PartsFlow'
+import { hasContent, usePartsEditor } from './usePartsEditor'
+import './capture.css'
 
 // Task 16: toast 可携带可选 action（"注册网络账号"链接），pointer-events 启用以便点击。
 function ActionToast({
@@ -42,7 +36,7 @@ function ActionToast({
   }, [onDone])
   return (
     <div className="pointer-events-auto absolute inset-x-0 bottom-24 z-40 flex justify-center px-4">
-      <div className="flex max-w-full items-center gap-3 rounded-btn bg-black/85 px-4 py-2.5 text-[13px] font-medium text-white shadow-lg">
+      <div className="flex max-w-full items-center gap-3 rounded-btn bg-ink px-4 py-2.5 text-[13px] font-medium text-card shadow-pop">
         <span className="flex-1">{message}</span>
         {actionLabel && onAction && (
           <button
@@ -60,7 +54,30 @@ function ActionToast({
 
 type View = 'compose' | 'camera'
 
+// A long paragraph is part of the page, not an inner scroll area. Measure
+// only the lines through the caret without touching the IME's active field.
+function writingBounds(field: HTMLTextAreaElement, available: number) {
+  const bounds = field.getBoundingClientRect()
+  if (!available || bounds.height <= available - 40 || !field.parentElement) return bounds
+  const line = parseFloat(getComputedStyle(field).lineHeight)
+  const probe = field.cloneNode(false) as HTMLTextAreaElement
+  probe.setAttribute('aria-hidden', 'true')
+  probe.style.cssText = 'position:absolute;visibility:hidden;inset:0 auto auto 0;height:0;min-height:0;width:' + bounds.width + 'px'
+  probe.value = field.value.slice(0, field.selectionEnd) + '\u200b'
+  field.parentElement.appendChild(probe)
+  const bottom = bounds.top + probe.scrollHeight
+  probe.remove()
+  return { top: bottom - line, bottom }
+}
+
+// Use a separate editor session for every account. This also scopes the
+// local undo stack and immediate preview URLs to the owner that created them.
 export default function Capture() {
+  const revision = useUiStore(() => getOwnerRevision())
+  return <CaptureSession key={revision} />
+}
+
+function CaptureSession() {
   const navigate = useNavigate()
   const parts = useUiStore((s) => s.capture.parts)
   const recording = useUiStore((s) => s.capture.recording)
@@ -73,9 +90,7 @@ export default function Capture() {
   const hydrated = useUiStore((s) => s.hydrated)
   const startRecording = useUiStore((s) => s.startRecording)
   const stopRecording = useUiStore((s) => s.stopRecording)
-  const beginSave = useUiStore((s) => s.beginSave)
   const finishSave = useUiStore((s) => s.finishSave)
-  const addPart = useUiStore((s) => s.addPart)
   const allowMic = useUiStore((s) => s.allowMic)
   const clearDraft = useUiStore((s) => s.clearDraft)
   const saveDraft = useUiStore((s) => s.saveDraft)
@@ -84,12 +99,26 @@ export default function Capture() {
 
   const [view, setView] = useState<View>('compose')
   const [elapsed, setElapsed] = useState(0)
-  // 自由书写面：常驻 Composer 的本地草稿。不加框、无确认钮——加媒体/录音/保存/
-  // 离开时自动并入 parts 流（commitTextDraft），时间序保持、输入永不丢。
-  const [textDraft, setTextDraft] = useState('')
+  const [openedAt] = useState(() => new Date())
+  const resumedAt = useUiStore(s => s.drafts.find(d => d.id === s.capture.resumedDraftId)?.createdAt)
+  const editor = usePartsEditor()
+  const [stacked, setStacked] = useState(false)
+  const [writingIndex, setWritingIndex] = useState<number>()
+  const selected = editor.selectedIndex === undefined ? undefined : parts[editor.selectedIndex]
+  const photos: PhotoItem[] = parts.flatMap((part, index) =>
+    part.type === 'video' && isPhotoPart(part) ? [{ part, index }] : [])
+  const count = parts.filter(hasContent).length
+  const newMedia = useRef<string | null>(null)
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({})
   const composerRef = useRef<HTMLTextAreaElement>(null)
+  const captureMainRef = useRef<HTMLElement>(null)
+  const activeWritingRef = useRef<HTMLTextAreaElement | null>(null)
+  const blurTimerRef = useRef<number | null>(null)
+  const [writing, setWriting] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
+  const [saveError, setSaveError] = useState(false)
+  const [acquiring, setAcquiring] = useState(false)
+  const acquiringRef = useRef(false)
   // Task 16: 富 toast（带可选 action 链接）—— 采集失败引导 / session 过期。
   const [actionToast, setActionToast] = useState<{
     message: string
@@ -117,51 +146,133 @@ export default function Capture() {
     setActionToast({
       message: t('capture.sessionStale'),
     })
-  }, [sessionStale, sessionExpired])
-  // Wave 3 #4: draft hint banner — shows when parts are restored from a
-  // persisted draft on hydrate. Initialized from current parts (common case:
-  // hydrate completed before navigating to /capture). Also checks once more
-  // after hydrated transitions to true to catch the loadDraft async race.
-  const [showDraftHint, setShowDraftHint] = useState(() => parts.length > 0)
-  const draftChecked = useRef(parts.length > 0)
+  }, [sessionStale, sessionExpired, t])
+  const resumedId = useUiStore(s => s.capture.resumedDraftId)
+  const [dismissedId, setDismissedId] = useState<string>()
+  // 键盘会同时压缩可视高度、上移底部 inset；两者生效的时序在不同 ROM/WebView
+  // 上并不一致。输入框聚焦、文本增长和 viewport 尺寸变化后都做一次最小滚动，
+  // 只调整采集页自己的滚动容器，避免把外层 BareLayout 一起滚动。
+  const revealWritingSurface = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const scroller = captureMainRef.current
+    const target = activeWritingRef.current
+    if (!scroller || !target || !scroller.contains(target)) return
+    const scrollerRect = scroller.getBoundingClientRect()
+    const targetRect = writingBounds(target, scrollerRect.height)
+    const inset = 20
+    let delta = 0
+    if (targetRect.bottom > scrollerRect.bottom - inset) {
+      delta = targetRect.bottom - scrollerRect.bottom + inset
+    } else if (targetRect.top < scrollerRect.top + inset) {
+      delta = targetRect.top - scrollerRect.top - inset
+    }
+    if (delta !== 0) {
+      if (typeof scroller.scrollBy === 'function') {
+        scroller.scrollBy({ top: delta, behavior })
+      } else {
+        scroller.scrollTop += delta
+      }
+    }
+  }, [])
+
+  const beginWriting = useCallback((target: HTMLTextAreaElement) => {
+    if (blurTimerRef.current !== null) {
+      window.clearTimeout(blurTimerRef.current)
+      blurTimerRef.current = null
+    }
+    activeWritingRef.current = target
+    setWritingIndex(target.dataset.index ? Number(target.dataset.index) : undefined)
+    setWriting(true)
+  }, [])
+
+  const focusComposer = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const composer = composerRef.current
+    if (!composer) return
+    beginWriting(composer)
+    composer.focus({ preventScroll: true })
+    window.requestAnimationFrame(() => revealWritingSurface(behavior))
+  }, [beginWriting, revealWritingSurface])
+
+  useEffect(() => {
+    if (!writing) return
+    const frame = window.requestAnimationFrame(() => revealWritingSurface())
+    return () => window.cancelAnimationFrame(frame)
+  }, [writing, parts, title, revealWritingSurface])
+
+  useEffect(() => {
+    if (!writing) return
+    const visualViewport = window.visualViewport
+    const page = captureMainRef.current?.parentElement
+    const scheduleReveal = () => {
+      // On web the keyboard may only shrink the visual viewport. Native
+      // WebView already shrinks the frame or applies --safe-ime in BareLayout.
+      if (visualViewport && visualViewport.scale === 1 && visualViewport.height < window.innerHeight - 80) {
+        const gap = Math.max(0, (page?.getBoundingClientRect().top ?? 0) - visualViewport.offsetTop)
+        page?.style.setProperty('--capture-viewport', (visualViewport.height - gap) + 'px')
+      } else page?.style.removeProperty('--capture-viewport')
+      window.requestAnimationFrame(() => revealWritingSurface())
+    }
+    scheduleReveal()
+    visualViewport?.addEventListener('resize', scheduleReveal)
+    visualViewport?.addEventListener('scroll', scheduleReveal)
+    window.addEventListener('resize', scheduleReveal)
+    // 等键盘动画和 --safe-ime 注入都稳定后再校正一次。
+    const settleTimer = window.setTimeout(scheduleReveal, 320)
+    return () => {
+      visualViewport?.removeEventListener('resize', scheduleReveal)
+      visualViewport?.removeEventListener('scroll', scheduleReveal)
+      window.removeEventListener('resize', scheduleReveal)
+      window.clearTimeout(settleTimer)
+      page?.style.removeProperty('--capture-viewport')
+    }
+  }, [writing, revealWritingSurface])
+
+  useEffect(() => () => {
+    if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current)
+  }, [])
 
   // Mirror into a ref so the unmount cleanup revokes the latest object URLs.
   const urlsRef = useRef<Record<string, string>>({})
   urlsRef.current = mediaUrls
   useEffect(() => () => { Object.values(urlsRef.current).forEach((u) => URL.revokeObjectURL(u)) }, [])
 
-  // Composer 草稿 ref 镜像（卸载 cleanup 提交用，避开闭包旧值）+ NoMicPanel
-  // 「改用文本」聚焦旗标（面板卸载后 Composer 才挂载，需延迟一帧 focus）。
-  const draftRef = useRef(textDraft)
-  draftRef.current = textDraft
+  // Keep a deleted preview only as long as undo can still bring it back.
+  useEffect(() => {
+    const live = new Set(parts.flatMap(p => p.type === 'text' ? [] : [p.ref]))
+    for (const action of editor.history) {
+      if (action.kind === 'remove' && action.part.type !== 'text') live.add(action.part.ref)
+    }
+    const retired = Object.keys(mediaUrls).filter(ref => !live.has(ref))
+    if (!retired.length) return
+    const next = { ...mediaUrls }
+    for (const ref of retired) {
+      URL.revokeObjectURL(next[ref])
+      delete next[ref]
+    }
+    setMediaUrls(next)
+  }, [parts, editor.history, mediaUrls])
+
   const wantFocusRef = useRef(false)
-
-  // 把书写面文本并入 parts 流（追加到末尾 = 时间序）。addPart 同步落 store，
-  // 后续 finishSave/saveDraft/addMediaPart 立刻可见。空文本 no-op。
-  const commitTextDraft = () => {
-    const v = draftRef.current.trim()
-    if (!v) return
-    addPart({ type: 'text', content: v, mediaType: 'text' })
-    setTextDraft('')
-  }
-
-  // D1: 保存预检——byok-no-key / guest 含语音 part 时，显示转写失败 + 注册网络账号链接，
-  // 仍保存（条目落库→processEntry STT 失败→条目 failed，匹配 spec「条目 failed」）但抑制
-  // 即时 navigate，让 toast 留在屏上可点。3.5s 后自动回首页；点链接则清定时器去 /login。
-  const skipNavigateRef = useRef(false)
   const navTimerRef = useRef<number | null>(null)
-  useEffect(() => () => {
-    if (navTimerRef.current !== null) window.clearTimeout(navTimerRef.current)
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (navTimerRef.current !== null) window.clearTimeout(navTimerRef.current)
+    }
   }, [])
 
   // L1: 卸载时若在录音/相机 → 停 tracks，免麦克风指示灯/相机常驻（用户按 X 关、navigate 离开均触发 unmount）。
   // stopRecording 把在录音频 finalize 成 part 落到 store（post-unmount set 仍生效），stopCamera 释放相机流。
-  // 书写面未提交文本一并并入 parts（内存草稿保留，重进 /capture 仍在；save 后清空故不会重复）。
-  useEffect(() => () => {
-    if (useUiStore.getState().capture.recording) void useUiStore.getState().stopRecording()
-    void di.capture.stopCamera()
-    const v = draftRef.current.trim()
-    if (v) useUiStore.getState().addPart({ type: 'text', content: v, mediaType: 'text' })
+  useEffect(() => {
+    const ownerRevision = getOwnerRevision()
+    return () => {
+      void di.capture.stopCamera()
+      if (getOwnerRevision() !== ownerRevision) return
+      if (useUiStore.getState().capture.recording) {
+        void useUiStore.getState().stopRecording().catch((e) => console.warn('[capture] stop on exit failed', e))
+      }
+    }
   }, [])
 
   // Count-up timer while voice-recording.
@@ -175,8 +286,8 @@ export default function Capture() {
   useEffect(() => {
     if (micDenied || !wantFocusRef.current) return
     wantFocusRef.current = false
-    composerRef.current?.focus()
-  }, [micDenied])
+    focusComposer()
+  }, [micDenied, focusComposer])
 
   // recordLocation 修复：capture 屏挂载即取地点，覆盖文本/相机/相册条目（此前仅语音
   // startRecording 调 primeLocation → 其他条目类型 entry.location 恒丢）。幂等：recordLocation
@@ -206,76 +317,46 @@ export default function Capture() {
     return () => { cancelled = true }
   }, [location])
 
-  // Saving: persist + return home. (B3: 去掉原 1200ms 人工延迟——延迟期间条目只在 Zustand 内存，
-  // 刷新/崩溃丢文本 part + 已 saveMedia 的 blob 成孤儿。finishSave (D7) 已 await saveEntry 落库；
-  // saving 态在 await 期间自然驱动 SaveBar spinner，是真实落库耗时而非假延迟。)
-  // D1: skipNavigateRef 由 handleSave 预检置位——byok-no-key/guest 语音保存时抑制即时 navigate，
-  // 让 conversion toast 留屏可点；3.5s 后由 navTimer 自动回首页。
+  // The toolbar follows the photo across group boundaries, including
+  // movement past text, videos, and voice recordings.
   useEffect(() => {
-    if (!saving) return
-    void finishSave()
-    if (!skipNavigateRef.current) {
-      navigate('/')
-    }
-    skipNavigateRef.current = false
-  }, [saving, finishSave, navigate])
-
-  // Draft hint: if parts were empty on mount, check again after hydrate
-  // completes (loadDraft runs async inside hydrate, so parts may arrive
-  // a tick after hydrated becomes true). Only checks once — user-added parts
-  // during a fresh session won't trigger the hint.
-  useEffect(() => {
-    if (draftChecked.current || !hydrated) return
-    const id = window.setTimeout(() => {
-      if (useUiStore.getState().capture.parts.length > 0) {
-        setShowDraftHint(true)
+    const scroller = captureMainRef.current
+    if (!scroller || view !== 'compose') return
+    const active = editor.selectedIndex !== undefined
+      ? scroller.querySelector<HTMLElement>('[data-selected]')
+      : newMedia.current && Array.from(scroller.querySelectorAll<HTMLElement>('[data-media-ref]'))
+          .find(node => node.dataset.mediaRef === newMedia.current)
+    if (!active) return
+    newMedia.current = null
+    const reveal = () => {
+      const box = scroller.getBoundingClientRect()
+      const target = active.getBoundingClientRect()
+      if (target.top < box.top || target.bottom > box.bottom) {
+        scroller.scrollTop += target.height > box.height || target.top < box.top
+          ? target.top - box.top - 10 : target.bottom - box.bottom + 10
       }
-      draftChecked.current = true
-    }, 150)
-    return () => window.clearTimeout(id)
-  }, [hydrated])
+    }
+    reveal()
+    if (editor.selectedIndex === undefined || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(reveal)
+    observer.observe(scroller)
+    observer.observe(active)
+    return () => observer.disconnect()
+  }, [editor.selectedIndex, editor.captioning, view, mediaUrls])
 
   // Persist a media blob + add the part. Keeps a local object URL for live preview.
-  // 书写面文本先并入（媒体追加在后 → 时间序正确）。
   const addMediaPart = (part: EntryPart, blob: Blob, posterBlob?: Blob) => {
-    if (part.type !== 'video' && part.type !== 'audio') return
-    commitTextDraft()
+    if (!mounted.current || part.type === 'text' || useUiStore.getState().capture.saving) return
     const url = URL.createObjectURL(blob)
+    newMedia.current = part.ref
     setMediaUrls((m) => ({ ...m, [part.ref]: url }))
-    void di.storage.saveMedia(part.ref, blob).catch((e) => console.error('[capture] saveMedia failed', e))
+    editor.insertMedia(part, blob)
     // Q6 ②：视频 poster 帧随主 blob 一并落 OPFS（键 posterRefOf(ref)）——列表 MediaThumb
     // 直出 <img> 免滚动解码。镜像主 blob 的 fire-and-forget 风格；失败仅记日志，消费方回落
     // <video #t=0.1>。durationSec>0 守卫：拍照 part（mediaType=image, durationSec=0）不存 poster。
     if (posterBlob && part.type === 'video' && part.durationSec > 0) {
       void di.storage.saveMedia(posterRefOf(part.ref), posterBlob).catch((e) => console.error('[capture] saveMedia poster failed', e))
     }
-    addPart(part)
-  }
-
-  const editPart = (idx: number, content: string) => {
-    useUiStore.setState((s) => ({
-      capture: {
-        ...s.capture,
-        parts: s.capture.parts.map((p, i) =>
-          i === idx && p.type === 'text' ? { ...p, content } : p,
-        ),
-      },
-    }))
-  }
-
-  const removePart = (idx: number) => {
-    const p = parts[idx]
-    if (p && (p.type === 'video' || p.type === 'audio') && mediaUrls[p.ref]) {
-      URL.revokeObjectURL(mediaUrls[p.ref])
-      setMediaUrls((m) => {
-        const next = { ...m }
-        delete next[p.ref]
-        return next
-      })
-    }
-    useUiStore.setState((s) => ({
-      capture: { ...s.capture, parts: s.capture.parts.filter((_, i) => i !== idx) },
-    }))
   }
 
   // D3: On Capacitor native (Android WebView), navigator.permissions.query is
@@ -285,36 +366,58 @@ export default function Capture() {
   // proceed to startRecording; if it fails, the NoMicPanel stays.
   // D3 修复：native 路径先 probe，成功才清 micDenied——此前 allowMic() 先清再 probe，
   // probe 失败时 micDenied 残留 false，UI 卡在无 NoMicPanel 但 startRecording 又失败。
+  const beginAcquiring = () => {
+    if (acquiringRef.current || useUiStore.getState().capture.saving) return false
+    acquiringRef.current = true
+    setAcquiring(true)
+    return true
+  }
+
+  const endAcquiring = () => {
+    acquiringRef.current = false
+    setAcquiring(false)
+  }
+
   const handleVoice = async () => {
-    if (micDenied) {
-      if (Capacitor.isNativePlatform()) {
+    if (!beginAcquiring()) return
+    try {
+      if (micDenied && Capacitor.isNativePlatform()) {
         const ok = await di.capture.requestMicPermission()
-        if (!ok) return // truly denied — micDenied 仍 true，NoMicPanel 保持
-        allowMic() // probe 成功 → 清 micDenied
-      } else {
-        allowMic()
+        if (!ok || !mounted.current) return
       }
+      if (micDenied) allowMic()
+      await startRecording()
+      if (!mounted.current) await stopRecording()
+    } catch {
+      if (mounted.current) void showCaptureFailureToast()
+    } finally {
+      endAcquiring()
     }
-    commitTextDraft() // 书写面文本先并入，录音 part 追加在后（时间序）
-    void startRecording().catch(() => showCaptureFailureToast())
   }
   const handleStopVoice = () => {
     void stopRecording().catch(() => showCaptureFailureToast())
   }
 
-  const openCamera = () => setView('camera')
+  const openCamera = () => {
+    editor.rememberCaret(activeWritingRef.current)
+    setView('camera')
+  }
 
   const handleGallery = async () => {
+    if (!beginAcquiring()) return
+    editor.rememberCaret(activeWritingRef.current)
     try {
       const r = await di.capture.pickMedia()
-      if (!r) return
+      if (!r || !mounted.current) return
       addMediaPart(
         { type: 'video', ref: r.ref, durationSec: r.kind === 'image' ? 0 : Math.max(1, Math.round(r.durationSec)), mime: r.mime, mediaType: r.kind === 'image' ? 'image' : 'video' },
         r.blob,
         r.posterBlob,
       )
     } catch {
-      showCaptureFailureToast()
+      if (mounted.current) void showCaptureFailureToast()
+    } finally {
+      endAcquiring()
     }
   }
 
@@ -346,107 +449,136 @@ export default function Capture() {
     else if (mode === 'camera') openCamera()
     else if (mode === 'gallery') void handleGallery()
     else if (mode === 'text') {
-      wantFocusRef.current = true
-      composerRef.current?.focus()
+      focusComposer()
     }
     // eslint 依赖数组写全会每渲染重跑——guard ref 已保证幂等，刻意只在挂载消费。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams])
 
-  // Wave 3 #3: title editing — update store.capture.title directly (no setTitle
-  // action; UI-only field). Empty string on blur → set undefined (display "新条目").
-  const handleTitleChange = (v: string | undefined) => {
-    useUiStore.setState((s) => ({ capture: { ...s.capture, title: v } }))
+  const handleTitleChange = (value: string) => {
+    useUiStore.setState(s => ({ capture: { ...s.capture, title: value || undefined, hasLocalInput: true } }))
   }
 
-  // Wave 3 #4: 清空 — confirm before clearing (draft in memory + Dexie).
   const handleClear = () => {
-    if (parts.length === 0 && !textDraft.trim()) return
     if (window.confirm(t('capture.clearConfirm'))) {
+      editor.reset()
       clearDraft()
-      setTextDraft('')
-      setShowDraftHint(false)
+      setSaveError(false)
       setToast(t('capture.cleared'))
     }
   }
 
-  // Wave 3 #4: 存草稿 — persist parts+title+location to Dexie, brief toast.
-  // 书写面文本先并入，保证 saveDraft 落库含正在输入的内容。
-  const handleSaveDraft = () => {
-    commitTextDraft()
-    saveDraft()
-    setToast(t('capture.draftSaved'))
+  const handleSaveDraft = async () => {
+    if (acquiringRef.current || useUiStore.getState().capture.saving) return
+    if (!editor.prepareSave()) return
+    setSaveError(false)
+    setToast(null)
+    const saved = await saveDraft()
+    if (!mounted.current) return
+    if (saved) {
+      setDismissedId(useUiStore.getState().capture.resumedDraftId)
+      setToast(t('capture.draftSaved'))
+    } else setSaveError(true)
   }
 
-  // D1: 保存前预检——含 audio part 且用户为 guest 或 (byok 且未配 stt:key) 时，
-  // 显示「未配置语音 Key，转写将失败」+ 注册网络账号链接 toast，仍保存（条目经 processEntry
-  // STT 失败→failed，匹配 spec「条目 failed」），但抑制即时 navigate 让 toast 可点；
-  // 3.5s 后自动回首页，点链接则清定时器跳 /login。其余情况走正常保存+navigate。
   const handleSave = async () => {
-    commitTextDraft() // 书写面文本先并入，finishSave 落库含正在输入的内容
-    const hasAudio = parts.some((p) => p.type === 'audio')
-    if (hasAudio) {
-      const sttKey = await di.secrets.get('stt:key')
-      const eligible = isGuest || (keySource === 'byok' && !sttKey)
-      if (eligible) {
-        skipNavigateRef.current = true
-        setActionToast({
-          message: t('capture.noSttKey'),
-          actionLabel: t('capture.registerNetwork'),
-          onAction: () => {
-            if (navTimerRef.current !== null) {
-              window.clearTimeout(navTimerRef.current)
-              navTimerRef.current = null
-            }
-            navigate('/login')
-          },
-        })
-        beginSave()
-        navTimerRef.current = window.setTimeout(() => {
-          navTimerRef.current = null
-          navigate('/')
-        }, 3500)
-        return
-      }
+    if (acquiringRef.current || useUiStore.getState().capture.saving) return
+    if (!editor.prepareSave()) return
+    setSaveError(false)
+    setToast(null)
+    const hasAudio = useUiStore.getState().capture.parts.some((p) => p.type === 'audio')
+    const saved = await finishSave()
+    if (!mounted.current) return
+    if (!saved) {
+      setSaveError(true)
+      return
     }
-    beginSave()
+
+    editor.reset()
+    const missingSttKey = hasAudio && (isGuest ||
+      (keySource === 'byok' && !(await di.secrets.get('stt:key').catch(() => undefined))))
+    if (!mounted.current) return
+    if (missingSttKey) {
+      setActionToast({
+        message: t('capture.noSttKey'),
+        actionLabel: t('capture.registerNetwork'),
+        onAction: () => navigate('/login'),
+      })
+      navTimerRef.current = window.setTimeout(() => {
+        navTimerRef.current = null
+        // Allow the user to start another record while the toast is visible.
+        const capture = useUiStore.getState().capture
+        if (!capture.parts.length && !capture.recording && !capture.title) navigate('/')
+      }, 3500)
+      return
+    }
+    navigate('/')
   }
 
-  const showHeader = view === 'compose'
   const liveTranscript = (finalized + interim).trim()
+  const busy = saving || acquiring
+  const hideKeyboard = () => {
+    activeWritingRef.current?.blur()
+    activeWritingRef.current = null
+    setWritingIndex(undefined)
+    setWriting(false)
+  }
+  const focusEnd = () => {
+    const field = composerRef.current
+    if (!field) return
+    field.setSelectionRange(field.value.length, field.value.length)
+    focusComposer()
+  }
+  const handleAddText = () => {
+    if (writingIndex === undefined && !parts.length) {
+      focusComposer()
+      return
+    }
+    const index = editor.insertText(writingIndex)
+    window.requestAnimationFrame(() => {
+      const field = captureMainRef.current?.querySelector<HTMLTextAreaElement>(`textarea[data-index="${index}"]`)
+      field?.focus({ preventScroll: true })
+    })
+  }
 
   return (
-    <div className="relative flex h-full w-full flex-col bg-page">
+    <div
+      lang={getCurrentLang()}
+      className="capture-page folio-page relative flex h-full min-h-0 w-full flex-col overflow-hidden"
+      onFocusCapture={(e) => {
+        if (!(e.target instanceof HTMLTextAreaElement)) return
+        if (e.target.name !== 'captureCaption') editor.deselect()
+        beginWriting(e.target)
+        window.requestAnimationFrame(() => revealWritingSurface())
+      }}
+      onBlurCapture={(e) => {
+        if (!(e.target instanceof HTMLTextAreaElement)) return
+        if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current)
+        blurTimerRef.current = window.setTimeout(() => {
+          blurTimerRef.current = null
+          if (document.activeElement instanceof HTMLTextAreaElement) return
+          activeWritingRef.current = null
+          setWriting(false)
+          setWritingIndex(undefined)
+        }, 80)
+      }}
+      onKeyDown={e => {
+        if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+          editor.deselect()
+          hideKeyboard()
+        }
+      }}
+    >
       <CaptureKeyframes />
-
-      {showHeader && (
-        <CaptureHeader
-          partCount={parts.length + (textDraft.trim() ? 1 : 0)}
-          location={location}
-          title={title}
-          onTitleChange={handleTitleChange}
-          onClose={() => navigate('/')}
-        />
+      {view === 'compose' && (
+        <CaptureHeader saving={saving} disabled={busy || recording || count === 0 || micDenied}
+          onClose={() => navigate('/')} onSaveDraft={handleSaveDraft} onSave={handleSave} />
       )}
 
-      {/* Wave 3 #4: draft restored hint */}
-      {view === 'compose' && showDraftHint && parts.length > 0 && (
-        <DraftHintBanner onDismiss={() => setShowDraftHint(false)} />
-      )}
-
-      {/* Task 16: quota 耗尽提示（仅 builtin 用户）—— byok 用自己的 key 不受此限。 */}
-      {view === 'compose' && quotaBlocked && (
-        <div className="mx-4 mb-2 rounded-chip bg-catPending/10 px-3 py-2.5">
-          <p className="text-[12px] font-medium text-catPending">
-            {t('capture.quotaExhausted')}
-          </p>
-          <p className="mt-0.5 text-[11px] text-t3">
-            {t('capture.quotaUseOwnKey')}
-          </p>
-        </div>
-      )}
-
-      <main className="relative flex-1 overflow-y-auto">
+      <main ref={captureMainRef} inert={busy} className="capture-main relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
+        onClick={e => {
+          if (e.target === e.currentTarget && view === 'compose') focusEnd()
+        }}>
         {view === 'compose' && (
           micDenied && !recording ? (
             <NoMicPanel
@@ -454,84 +586,67 @@ export default function Capture() {
                 wantFocusRef.current = true
                 allowMic()
               }}
-              onRetry={() => {
-                // D3 修复：native 先 probe，成功才清 micDenied + 开始录音——
-                // 此前 allowMic() 先清再 probe，probe 失败时 micDenied 残留 false。
-                if (Capacitor.isNativePlatform()) {
-                  void di.capture.requestMicPermission().then((ok) => {
-                    if (ok) {
-                      allowMic()
-                      void startRecording()
-                    }
-                  })
-                } else {
-                  allowMic()
-                  void startRecording()
-                }
-              }}
+              onRetry={handleVoice}
             />
           ) : (
-            // 自由书写流：parts 时间序在上，常驻 Composer 书写面在末尾——
-            // 无边框、无确认钮，写完继续录/拍/存，文本随动作自动并入。
-            <div className="flex flex-col gap-3 px-4 py-4">
-              {parts.map((p, i) => (
-                <FlowPart
-                  key={i}
-                  part={p}
-                  mediaUrl={p.type === 'video' ? mediaUrls[p.ref] : undefined}
-                  onRemove={() => removePart(i)}
-                  onEdit={(v) => editPart(i, v)}
-                />
-              ))}
-              {/* Wave 3 #2: interim transcription bubble — stays inline during recording */}
-              {recording && <InterimBubble liveTranscript={liveTranscript} />}
-              <Composer
-                value={textDraft}
-                onChange={setTextDraft}
-                empty={parts.length === 0}
-                textareaRef={composerRef}
-              />
-              {parts.length === 0 && !recording && (
-                <p className="text-[11px] leading-relaxed text-t3/80 animate-fade-in-up">
-                  {t('capture.emptyHint')}
+            <article className="capture-flow">
+              <CaptureMeta count={count} date={resumedAt ? new Date(resumedAt) : openedAt} location={location}
+                showDraft={!!resumedId && resumedId !== dismissedId} onDismiss={() => setDismissedId(resumedId)}
+                onClear={handleClear} canClear={!recording && !!(parts.length || title || resumedId)} />
+              {quotaBlocked && (
+                <p className="capture-quota-banner text-catPending">
+                  {t('capture.quotaExhausted')} {t('capture.quotaUseOwnKey')}
                 </p>
               )}
-            </div>
+              <div className="capture-title font-print">
+                <AutoGrowTextarea name="captureTitle" maxLength={60}
+                  ariaLabel={t('capture.aria.entryTitle')} placeholder={t('capture.titleHint')}
+                  value={title ?? ''} onChange={handleTitleChange}
+                  onKeyDown={e => {
+                    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return
+                    e.preventDefault()
+                    captureMainRef.current?.querySelector<HTMLTextAreaElement>('textarea[name=captureText]')?.focus()
+                  }} />
+              </div>
+              <PartsFlow parts={parts} allPhotos={photos} composerRef={composerRef} previews={mediaUrls} stacked={stacked}
+                selectedIndex={editor.selectedIndex} onSelect={index => {
+                  if (recording) return
+                  hideKeyboard()
+                  editor.pick(index)
+                }}
+                onText={editor.changeText} onRemove={editor.remove} />
+              {recording && <InterimBubble liveTranscript={liveTranscript} />}
+            </article>
           )
         )}
-
         {view === 'camera' && (
-          <CameraView
-            onPart={addMediaPart}
-            onClose={() => setView('compose')}
-          />
+          <CameraView onPart={addMediaPart} onClose={() => setView('compose')} />
         )}
       </main>
 
       {view === 'compose' && (
         recording ? (
-          // Wave 3 #2: compact recording bar at footer — parts list stays visible
           <VoiceBar elapsed={elapsed} onStop={handleStopVoice} />
         ) : !micDenied && (
-          <footer className="flex shrink-0 flex-col gap-3 border-t border-brd/70 bg-card/90 px-4 pb-5 pt-3 backdrop-blur-lg">
-            <CaptureToolbar
-              onText={() => {
-                wantFocusRef.current = true
-                composerRef.current?.focus()
-                composerRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-              }}
-              onVoice={handleVoice}
-              onCamera={openCamera}
-              onGallery={handleGallery}
-              disabled={saving || quotaBlocked}
-            />
-            <SaveBar
-              saving={saving}
-              disabled={parts.length === 0 && !textDraft.trim()}
-              onClear={handleClear}
-              onSaveDraft={handleSaveDraft}
-              onSave={handleSave}
-            />
+          <footer className={'capture-footer ' + (writing ? 'capture-footer--writing' : 'capture-footer--idle')}>
+            {saveError && <p role="alert" className="text-[12px] text-catFail">{t('capture.saveFailed')}</p>}
+            {selected?.type === 'video' && editor.selectedIndex !== undefined ? (
+              <div inert={busy}>
+                <PhotoToolbar photo={selected} first={editor.selectedIndex === 0} last={editor.selectedIndex === parts.length - 1}
+                  captioning={editor.captioning} onMove={editor.move} onCaption={editor.beginCaption}
+                  onChange={editor.changeCaption} onRemove={() => {
+                    if (editor.selectedIndex !== undefined) editor.remove(editor.selectedIndex)
+                  }}
+                  onDone={() => { hideKeyboard(); editor.deselect() }} />
+              </div>
+            ) : (
+              <CaptureToolbar onText={handleAddText} onVoice={handleVoice} onCamera={openCamera}
+                onGallery={handleGallery} writing={writing} disabled={busy} quotaBlocked={quotaBlocked}
+                onUndo={() => { hideKeyboard(); editor.undo() }} canUndo={editor.history.length > 0}
+                onToggle={() => setStacked(!stacked)} stacked={stacked} canStack={photos.length > 1}
+                onHide={hideKeyboard} onRemoveText={writingIndex !== undefined && parts[writingIndex]?.type === 'text'
+                  ? () => { hideKeyboard(); editor.remove(writingIndex) } : undefined} />
+            )}
           </footer>
         )
       )}

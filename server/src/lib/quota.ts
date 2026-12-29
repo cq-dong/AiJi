@@ -48,9 +48,8 @@ export function getAccount(userId: string): Account | null {
   return row ? rowToAccount(row) : null
 }
 
-export function todayQuota(userId: string): QuotaRow {
+export function todayQuota(userId: string, date = shanghaiDate()): QuotaRow {
   const db = getDb()
-  const date = shanghaiDate()
   const existing = db.prepare(`SELECT * FROM quotas WHERE user_id = ? AND date = ?`).get(userId, date) as QuotaRow | undefined
   if (existing) return existing
   db.prepare(`INSERT OR IGNORE INTO quotas (user_id, date) VALUES (?, ?)`).run(userId, date)
@@ -73,24 +72,42 @@ export function getQuotaForUser(userId: string) {
   }
 }
 
-// 原子 check+deduct：BEGIN IMMEDIATE 事务内检查余额并扣减。返回 true=成功，false=超限。
-// amount 为负=回滚（减扣，不检查上限）。
-export function consumeQuota(userId: string, type: 'llm' | 'stt' | 'agg', amount: number): boolean {
+export type QuotaCharges = Partial<Record<'llm' | 'stt' | 'agg', number>>
+export interface QuotaReservation {
+  date: string
+  /** Idempotent, bound to the original date; never creates rows for deleted users. */
+  refund: () => void
+}
+
+// Atomically reserve all dimensions. The receipt, rather than the current date,
+// owns any later refund (requests can finish after Beijing midnight).
+export function reserveQuota(userId: string, charges: QuotaCharges): QuotaReservation | null {
+  const llm = charges.llm ?? 0
+  const stt = charges.stt ?? 0
+  const agg = charges.agg ?? 0
+  if (![llm, stt, agg].every((n) => Number.isSafeInteger(n) && n >= 0) || llm + stt + agg === 0) {
+    throw new RangeError('Quota charges must be nonnegative safe integers with a positive total')
+  }
   const db = getDb()
+  const date = shanghaiDate()
   const tx = db.transaction(() => {
     const account = getAccount(userId)
     if (!account) throw new Error('user not found')
     const limits = resolveLimits(account)
-    const q = todayQuota(userId)
-    if (amount > 0) {
-      if (type === 'llm' && limits.llmLimit >= 0 && q.llm_used + amount > limits.llmLimit) return false
-      if (type === 'stt' && limits.sttLimitSec >= 0 && q.stt_used_sec + amount > limits.sttLimitSec) return false
-      if (type === 'agg' && limits.aggLimit >= 0 && q.agg_used + amount > limits.aggLimit) return false
-    }
-    const col = type === 'llm' ? 'llm_used' : type === 'stt' ? 'stt_used_sec' : 'agg_used'
-    db.prepare(`UPDATE quotas SET ${col} = ${col} + ? WHERE user_id = ? AND date = ?`)
-      .run(amount, q.user_id, q.date)
+    const q = todayQuota(userId, date)
+    if ((limits.llmLimit >= 0 && q.llm_used + llm > limits.llmLimit)
+      || (limits.sttLimitSec >= 0 && q.stt_used_sec + stt > limits.sttLimitSec)
+      || (limits.aggLimit >= 0 && q.agg_used + agg > limits.aggLimit)) return false
+    db.prepare(`UPDATE quotas SET llm_used = llm_used + ?, stt_used_sec = stt_used_sec + ?, agg_used = agg_used + ? WHERE user_id = ? AND date = ?`)
+      .run(llm, stt, agg, userId, date)
     return true
   })
-  return tx()
+  if (!tx.immediate()) return null
+  let refunded = false
+  return { date, refund: () => {
+    if (refunded) return
+    db.prepare(`UPDATE quotas SET llm_used = MAX(0, llm_used - ?), stt_used_sec = MAX(0, stt_used_sec - ?), agg_used = MAX(0, agg_used - ?) WHERE user_id = ? AND date = ?`)
+      .run(llm, stt, agg, userId, date)
+    refunded = true
+  } }
 }

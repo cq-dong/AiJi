@@ -1,18 +1,30 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
+import type { Category, Entry, EntryAi, Settings, Tag } from '@/domain/types'
 import { builtinLlm } from '@/adapters/builtinLlm'
+import { collectEntryImages } from '@/adapters/llmShared'
+import { compressImage, extractFrame, pickFrameTimes } from '@/adapters/visionMedia'
 import { SessionExpiredError, NotNetworkError } from '@/ports'
 import { localSession } from '@/app/session'
 import { useAccountStore } from '@/app/accountStore'
 
 // 可变 entry/ai/fixtures，供单个用例覆盖（含图条目、纯图条目等）。
-const fixtures = vi.hoisted(() => ({
+interface Fixtures {
+  entry: Entry
+  ai: Pick<EntryAi, 'summary' | 'mediaDescription'> | undefined
+  categories: Category[]
+  tags: Tag[]
+  settings: Pick<Settings, 'videoVisionEnabled' | 'videoFrameIntervalSec'>
+  mediaBlob: Blob
+}
+
+const fixtures = vi.hoisted((): Fixtures => ({
   entry: {
-    id: 'e1', createdAt: '2026-07-17T10:00:00+08:00', updatedAt: '', status: 'idle' as const,
+    id: 'e1', createdAt: '2026-07-17T10:00:00+08:00', updatedAt: '', status: 'idle',
     parts: [{ type: 'text', content: '测试内容' }],
   },
-  ai: undefined as undefined | { summary?: string; mediaDescription?: { images?: string; videos?: string } },
-  categories: [] as never[],
-  tags: [] as never[],
+  ai: undefined,
+  categories: [],
+  tags: [],
   settings: { videoVisionEnabled: true, videoFrameIntervalSec: 10 },
   mediaBlob: new Blob(['x'], { type: 'image/jpeg' }),
 }))
@@ -132,7 +144,7 @@ describe('builtinLlm', () => {
     expect(refreshFn).toHaveBeenCalledOnce()
   })
   it('401 → refresh fails → SessionExpiredError + session cleared', async () => {
-    refreshFn.mockRejectedValueOnce(new Error('AUTH_401'))
+    refreshFn.mockRejectedValueOnce(new SessionExpiredError())
     globalThis.fetch = vi.fn(async () => new Response('', { status: 401 })) as never
     await expect(builtinLlm.classify('e1')).rejects.toBeInstanceOf(SessionExpiredError)
     expect(localSession.get()).toBeNull()
@@ -144,7 +156,7 @@ describe('builtinLlm', () => {
   })
 
   // ── A2 VLM 多模态 ──────────────────────────────────────────────
-  it('含图条目走 /api/vlm/chat 且 mediaDescription 落 EntryAi', async () => {
+  it('含图条目走 /api/llm/chat 且 mediaDescription 落 EntryAi', async () => {
     // 照片 part（durationSec<=0 → image）+ 文本
     fixtures.entry = {
       id: 'e2', createdAt: '2026-07-17T10:00:00+08:00', updatedAt: '', status: 'idle',
@@ -158,7 +170,7 @@ describe('builtinLlm', () => {
       mediaDescription: { images: '一只橘猫蹲在路边的花坛上。' },
     }))
     const ai = await builtinLlm.classify('e2')
-    expect(lastFetchUrl()).toContain('/api/vlm/chat')
+    expect(lastFetchUrl()).toContain('/api/llm/chat')
     // user message content 为多模态数组（含 image_url）
     const init = lastFetchInit()
     const body = JSON.parse(init.body as string)
@@ -168,21 +180,36 @@ describe('builtinLlm', () => {
     expect(ai.mediaDescription?.images).toBe('一只橘猫蹲在路边的花坛上。')
   })
 
-  it('纯图无文本 + vlm 端点 500 → throw 不降级', async () => {
+  it('extracts a first frame for an explicit zero-duration video while compressing legacy photos directly', async () => {
+    const result = await collectEntryImages({
+      ...fixtures.entry,
+      parts: [
+        { type: 'video', ref: 'photo', durationSec: 0 },
+        { type: 'video', ref: 'movie', durationSec: 0, mime: 'video/mp4' },
+      ],
+    }, 10)
+    expect(result).toHaveLength(2)
+    expect(pickFrameTimes).not.toHaveBeenCalled()
+    expect(extractFrame).toHaveBeenCalledOnce()
+    expect(extractFrame).toHaveBeenCalledWith(fixtures.mediaBlob, 0)
+    expect(compressImage).toHaveBeenNthCalledWith(1, fixtures.mediaBlob)
+  })
+
+  it('纯图无文本 + 图文请求 500 → throw 不降级', async () => {
     // 仅一张照片，无文本 part → content.trim()===''
     fixtures.entry = {
       id: 'e3', createdAt: '2026-07-17T10:00:00+08:00', updatedAt: '', status: 'idle',
       parts: [{ type: 'video', ref: 'm1', durationSec: 0 }],
     }
     statusReply(500, 'upstream error')
-    await expect(builtinLlm.classify('e3')).rejects.toThrow(/VLM 不可用且无文本内容可分类/)
+    await expect(builtinLlm.classify('e3')).rejects.toThrow(/IMAGE_INPUT_FAILED/)
     // 只调了一次 fetch（vlm），未降级到 /api/llm/chat
     const calls = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls
     expect(calls).toHaveLength(1)
-    expect(String(calls[0][0])).toContain('/api/vlm/chat')
+    expect(String(calls[0][0])).toContain('/api/llm/chat')
   })
 
-  it('含图+文本但 vlm 端点非 OK → 降级去图走 /api/llm/chat', async () => {
+  it('含图+文本但 图文请求非 OK → 降级去图走 /api/llm/chat', async () => {
     fixtures.entry = {
       id: 'e4', createdAt: '2026-07-17T10:00:00+08:00', updatedAt: '', status: 'idle',
       parts: [
@@ -229,10 +256,10 @@ describe('builtinLlm', () => {
 // BYOK 在 LLM 漏写「图片内容：/视频内容：」备注时用 VLM 原文（ai.mediaDescription）补齐；
 // builtin 此前缺这张网，两路行为漂移（builtin 用户聚合摘要静默丢图/视频理解备注）。
 describe('builtinLlm — aggregate mediaBlock 安全网（对齐 BYOK D28）', () => {
-  const entryWith = (id: string, parts: { type: string; ref?: string; durationSec?: number; content?: string }[]) => {
+  const entryWith = (id: string, parts: Entry['parts']) => {
     fixtures.entry = {
       id, createdAt: '2026-07-17T10:00:00+08:00', updatedAt: '', status: 'idle',
-      parts: parts as never,
+      parts,
     }
   }
 

@@ -31,10 +31,6 @@ describe('defaultSettings module (d1-perf a)', () => {
         'theme',
         'videoFrameIntervalSec',
         'videoVisionEnabled',
-        'vlmKeyRef',
-        'vlmModel',
-        'vlmProvider',
-        'vlmUrl',
       ].sort(),
     )
   })

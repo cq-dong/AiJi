@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import type { Account, AuthSession } from '@/domain/account'
 
 // Mock di.auth / di.plan / di.storage；localAccount / localSession 走真实 localStorage（jsdom）。
@@ -45,6 +45,7 @@ import { useAccountStore, registerStoreRehydrate, registerQuotaReset } from '@/a
 import { SessionExpiredError } from '@/ports'
 import { localAccount } from '@/adapters/localAccount'
 import { localSession } from '@/app/session'
+import { getCurrentOwner } from '@/app/currentOwner'
 
 // 注册 rehydrate 回调（模拟 store.ts 模块加载时的注册）。回调含 `if (hydrated)` 守卫——
 // storeHydrated=false 时跳过（模拟 boot 期 store 未 hydrated），=true 时调 rehydrate。
@@ -93,6 +94,54 @@ beforeEach(() => {
   mocks.quotaReset.mockReset()
   mocks.quotaReset.mockResolvedValue(undefined)
   useAccountStore.setState({ account: null, session: null, sessionStale: false, sessionExpired: false, hydrated: false })
+})
+
+afterEach(() => vi.restoreAllMocks())
+
+describe('identity operation boundaries', () => {
+  it('does not switch identities when login cannot persist atomically', async () => {
+    localAccount.set(networkAccount)
+    localSession.set(sess)
+    useAccountStore.getState().hydrate()
+    const next = { ...networkAccount, id: 'net-2' }
+    mocks.authLogin.mockResolvedValue({ account: next, session: { ...sess, jwt: 'j2', refreshToken: 'r2' } })
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError') })
+    await expect(useAccountStore.getState().login('b@b.com', 'password1')).rejects.toThrow()
+    expect(getCurrentOwner()).toBe(networkAccount.id)
+    expect(useAccountStore.getState().account?.id).toBe(networkAccount.id)
+    expect(localSession.get()?.jwt).toBe(sess.jwt)
+    expect(mocks.adoptLocal).not.toHaveBeenCalledWith(next.id)
+  })
+
+  it('ignores a boot refresh that finishes after another account logs in', async () => {
+    let finish!: (value: AuthSession) => void
+    mocks.authRefresh.mockImplementation(() => new Promise<AuthSession>((resolve) => { finish = resolve }))
+    localAccount.set(networkAccount)
+    localSession.set(sess)
+    useAccountStore.getState().hydrate()
+    const nextSession = { ...sess, jwt: 'j2', refreshToken: 'r2' }
+    mocks.authLogin.mockResolvedValue({ account: { ...networkAccount, id: 'net-2' }, session: nextSession })
+    await useAccountStore.getState().login('b@b.com', 'password1')
+    finish({ ...sess, jwt: 'old-late', refreshToken: 'old-late' })
+    await Promise.resolve()
+    expect(localSession.get()).toEqual(nextSession)
+    expect(useAccountStore.getState().session).toEqual(nextSession)
+  })
+
+  it('does not apply a late upgrade result to a newly logged-in account', async () => {
+    let finish!: (value: unknown) => void
+    mocks.planUpgrade.mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    mocks.authLogin.mockResolvedValue({ account: networkAccount, session: sess })
+    await useAccountStore.getState().login('a@b.com', 'password1')
+    const pending = useAccountStore.getState().upgradePlan('monthly').catch((error: unknown) => error)
+    const next = { ...networkAccount, id: 'net-2' }
+    mocks.authLogin.mockResolvedValue({ account: next, session: { ...sess, jwt: 'j2', refreshToken: 'r2' } })
+    await useAccountStore.getState().login('b@b.com', 'password1')
+    finish({ account: { ...networkAccount, plan: 'paid' } })
+    await pending
+    expect(useAccountStore.getState().account).toEqual(next)
+    expect(localAccount.get()).toEqual(next)
+  })
 })
 
 describe('accountStore — register', () => {
@@ -230,7 +279,7 @@ describe('accountStore — hydrate', () => {
     expect(s.session).not.toBeNull() // 载入的 local session 仍在（refresh 失败不清空）
   })
 
-  it('hydrate 持久化 network 账号 → adoptLocal 被调 + keySource=builtin', async () => {
+  it('hydrate 持久化 network 账号 → adoptLocal 被调，不覆盖已选的个人密钥', async () => {
     localAccount.set(networkAccount)
     localSession.set(sess)
     mocks.authRefresh.mockResolvedValue(sess)
@@ -239,8 +288,7 @@ describe('accountStore — hydrate', () => {
     useAccountStore.getState().hydrate()
     // 幂等补 adopt（修升级用户开机空库）
     await vi.waitFor(() => expect(mocks.adoptLocal).toHaveBeenCalledWith(networkAccount.id))
-    // 防漂移：keySource 写 builtin
-    await vi.waitFor(() => expect(mocks.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ keySource: 'builtin' })))
+    expect(mocks.saveSettings).not.toHaveBeenCalled()
     // store 未 hydrated（mock hydrated=false）→ post-adopt rehydrate 守卫跳过，不调 rehydrate
     expect(mocks.storeRehydrate).not.toHaveBeenCalled()
   })

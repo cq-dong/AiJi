@@ -3,7 +3,7 @@
 import { useEffect, useRef } from 'react'
 import { pushBackHandler } from '@/app/backButton'
 
-export function useBackDismiss(onClose: () => void): void {
+export function useBackDismiss(onClose: () => void | false): void {
   const ref = useRef(onClose)
   ref.current = onClose
   useEffect(() => pushBackHandler(() => ref.current()), [])

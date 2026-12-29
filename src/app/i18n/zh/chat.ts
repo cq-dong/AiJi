@@ -5,6 +5,29 @@
 // 「已记住：…」确认消息由 store 生成（chat.memoryConfirm，见 common.ts），不在此。
 // login.aria.* 同理；login.error* 是客户端校验；login.errorAuth409Hint 是 AUTH_409 展示提示。
 export const chat = {
+  'chat.edit.changedTitle': '已把《{label}》的标题改为「{text}」。',
+  'chat.edit.appended': '已在《{label}》末尾追加一段。',
+  'chat.edit.replaced': '已在《{label}》替换一处原文。',
+  'chat.edit.undone': '已撤销对《{label}》的修改。',
+  'chat.edit.which': '请告诉我要改的是哪一条，给我标题或几个原文关键词就好。',
+  'chat.edit.exact': '请提供只出现一次的原文和替换后的文字。只修改文字段落，不会改动录音或图片。',
+  'chat.edit.noChange': '内容相同，没有修改。',
+  'chat.edit.busy': '这条记录还在处理中，请稍后再试。',
+  'chat.edit.missingCategory': '请告诉我要改到哪个分类。',
+  'chat.edit.uncategorized': '未分类',
+  'chat.edit.sourceChanged': '提问期间原图发生了变化，请按最新内容重试。',
+  'chat.edit.unsafe': '请直接说明想修改哪条记录，以及具体改动。尚未修改任何内容。',
+  'chat.flow.actionDetail': '请补充要操作的记录或提醒内容。',
+  'chat.flow.network': '连接中断了，请再试一次。',
+  'chat.flow.config': '请先在设置中配置可用的 AI 服务。',
+  'chat.flow.quota': '本次可用额度已用完，请稍后重试。',
+  'chat.flow.retry': '这次没能生成回答，请再试一次。',
+  'chat.flow.followEvidence': '哪些原文支持这个判断？',
+  'chat.flow.followNext': '接下来我可以先做什么？',
+  'chat.flow.followReview': '哪些事还需要跟进？',
+  'chat.flow.followTimeline': '按时间顺序帮我梳理一下。',
+  'chat.flow.note': '来自问 AI',
+  'chat.flow.invalidReminder': '请填写提醒内容和未来的时间。',
   // ── chat 屏 ──
   'chat.title': '问 AI',
   'chat.aria.back': '返回',
@@ -72,7 +95,7 @@ export const chat = {
   'chat.action.delete.done': '已把《{label}》移到回收站',
   // D1（2026-10-05）：deleteEntry done 卡紧凑式「《label》→「回收站」」的目标名（平行 changeCategory 的「分类」）。
   'chat.action.delete.bin': '回收站',
-  'chat.action.delete.notFound': '没找到「{hint}」对应的条目，可能已经被删过了；换个说法试试？',
+  'chat.action.delete.notFound': '没找到与「{hint}」匹配的记录。还记得当时写的其他关键词吗？',
   // 空态（2026-09-10 陪伴化）：伙伴式问候（按时段）+ 开场建议 chips（点一下填入输入框）。
   'chat.greet.morning': '早安',
   'chat.greet.afternoon': '下午好',
@@ -96,7 +119,7 @@ export const chat = {
   'chat.ago.days': '{n} 天前',
   'chat.privacy': '问答检索你的本地条目，也可按需查天气、搜网络；问题与相关内容会上送 LLM 及对应服务 · 修改条目前会先经你确认',
   'chat.errOffline': '离线中，连上网再问。',
-  'chat.errNoCites': '库里还没记过相关内容。可以换个问法，或告诉我大致的时间、关键词。',
+  'chat.errNoCites': '这次没找到匹配的记录。还记得大致日期、人名或原文里的关键词吗？',
   'chat.errGeneric': '问答出了点问题：{reason}',
   'chat.offlineHint': '离线中，连上网再问',
   'chat.micDenied': '麦克风被拒，去系统设置开权限后重试',

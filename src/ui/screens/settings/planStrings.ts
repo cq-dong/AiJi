@@ -1,0 +1,33 @@
+export const planZh = {
+  'settings.plan.choose': '选择方案',
+  'settings.plan.confirm': '确认变更',
+  'settings.plan.switch': '确认后立即切换为{plan}，有效期从今天重新计算。原方案的剩余天数不会叠加。',
+  'settings.plan.success': '方案已更新',
+  'settings.plan.confirmTitle': '确认变更方案',
+  'settings.plan.redeem': '兑换',
+  'settings.plan.redeemed': '兑换成功',
+  'settings.plan.until': '有效期至',
+  'settings.quota.used': '已用',
+  'settings.quota.unlimited': '不限量',
+  'settings.quota.zero': '无额度',
+  'settings.quota.full': '已用完',
+  'settings.quota.over': '已超额',
+  'settings.quota.unknown': '暂无数据',
+} as const
+
+export const planEn = {
+  'settings.plan.choose': 'Select plan',
+  'settings.plan.confirm': 'Confirm change',
+  'settings.plan.switch': 'Switch to {plan} immediately. The new period starts today. Any remaining days on the current plan will be lost.',
+  'settings.plan.success': 'Plan updated',
+  'settings.plan.confirmTitle': 'Confirm plan change',
+  'settings.plan.redeem': 'Redeem',
+  'settings.plan.redeemed': 'Code redeemed',
+  'settings.plan.until': 'Valid until',
+  'settings.quota.used': 'Used',
+  'settings.quota.unlimited': 'Unlimited',
+  'settings.quota.zero': 'No quota',
+  'settings.quota.full': 'Used up',
+  'settings.quota.over': 'Over limit',
+  'settings.quota.unknown': 'Unavailable',
+} as const satisfies Record<keyof typeof planZh, string>

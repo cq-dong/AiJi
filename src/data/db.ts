@@ -1,6 +1,7 @@
 import Dexie, { type Table } from 'dexie'
 import type { Aggregate, Category, Conversation, Draft, Entry, EntryAi, EntryEmbedding, Memory, Reminder, Settings, Tag } from '@/domain/types'
 import type { OutboxRow, SyncMediaTrackRow, SyncStateRow } from '@/domain/sync'
+import { upgradeAccountPartitions } from './upgradeAccountPartitions'
 
 // IndexedDB schema (PRD §7.3). UI 层先用 mock 适配器，schema 已就位待接入。
 export class AiJiDB extends Dexie {
@@ -8,6 +9,10 @@ export class AiJiDB extends Dexie {
   entryAi!: Table<EntryAi, string>
   categories!: Table<Category, string>
   tags!: Table<Tag, string>
+  // v11: legacy categories/tags/drafts above remain read-only recovery sources.
+  categoriesScoped!: Table<Category, [string, string]>
+  tagsScoped!: Table<Tag, [string, string]>
+  ownedDrafts!: Table<Draft, [string, string]>
   aggregates!: Table<Aggregate, string>
   // Single-row settings: stored at fixed key 1 (put(obj, 1) upserts). ++id schema,
   // but we always pass the explicit key — auto-increment never fires.
@@ -76,8 +81,7 @@ export class AiJiDB extends Dexie {
       drafts: 'id',
     })
     // v5: Wave 4 — 30-day trash (entries.deletedAt index) + multi-row drafts.
-    // Draft id changed from literal 1 (number) to string; old single-row draft (key=1)
-    // would violate the new type, so the upgrade clears stale drafts (dev data, fine).
+    // Keep numeric-key legacy drafts intact; v11 exposes explicit recovery.
     this.version(5).stores({
       entries: 'id, createdAt, updatedAt, status, deletedAt',
       entryAi: 'id, entryId, version',
@@ -87,8 +91,6 @@ export class AiJiDB extends Dexie {
       settings: '++id',
       reminders: 'id, dueAt, status, entryId',
       drafts: 'id, updatedAt',
-    }).upgrade(async (tx) => {
-      await tx.table('drafts').clear()
     })
     // v6: AI Chat · conversations 表（keyPath id, updatedAt 索引）。MVP 单会话 id=1。
     // .stores() 非增量——所有 store 逐字重声明。纯加表，无 keyPath 变更，安全迁移。
@@ -180,6 +182,13 @@ export class AiJiDB extends Dexie {
       syncState: 'key',
       embeddings: 'entryId, ownerId, updatedAt',
     })
+    // Add new stores: IndexedDB cannot change an existing store's primary key.
+    // Keep every legacy table for recovery. Unowned drafts are never auto-adopted.
+    this.version(11).stores({
+      categoriesScoped: '[ownerId+slug], ownerId, usageCount',
+      tagsScoped: '[ownerId+slug], ownerId, usageCount',
+      ownedDrafts: '[ownerId+id], ownerId, updatedAt',
+    }).upgrade(upgradeAccountPartitions)
   }
 }
 

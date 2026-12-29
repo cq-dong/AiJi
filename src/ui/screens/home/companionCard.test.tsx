@@ -120,13 +120,12 @@ describe('CompanionCard', () => {
 // P-F 周回顾变体（2026-10-04）：weekly prop 在 → 整卡切「上周回顾」——
 // 标题 + 摘要（line-clamp-2）+ CTA；点卡体 onOpen，× onDismiss 且不冒泡到 onOpen。
 describe('CompanionCard 周回顾变体', () => {
-  function weeklyOf(over: Partial<{ range: string; summary: string; onOpen: ReturnType<typeof vi.fn>; onDismiss: ReturnType<typeof vi.fn> }> = {}) {
+  function weeklyOf() {
     return {
       range: '2026-W40',
       summary: '上周你记了 5 条：方案讨论有了结论，周末去了植物园，还读完了半本书。',
       onOpen: vi.fn(),
       onDismiss: vi.fn(),
-      ...over,
     }
   }
 
@@ -180,7 +179,7 @@ async function renderHome() {
     aiByEntry: {},
     categories: [],
     online: true,
-    justSaved: null,
+    justSaved: false,
   })
   await act(async () => {
     root.render(
@@ -227,7 +226,7 @@ describe('home 屏问候卡挂载', () => {
       aiByEntry: {},
       categories: [],
       online: true,
-      justSaved: null,
+      justSaved: false,
     })
     await act(async () => {
       root.render(

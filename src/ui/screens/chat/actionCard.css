@@ -1,0 +1,137 @@
+.chat-action {
+  container-type: inline-size;
+  min-width: 0;
+  padding: 12px 14px;
+  scroll-margin-block: 12px;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  color: rgb(var(--c-ink));
+}
+
+.chat-action svg { flex-shrink: 0; }
+.chat-action :is(button, input, textarea, select):focus-visible {
+  outline: 2px solid rgb(var(--c-pri));
+  outline-offset: -2px;
+}
+
+.chat-action :is(input, textarea, select) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: rgb(var(--c-page));
+  border: 1px solid rgb(var(--c-brd));
+  color: rgb(var(--c-ink));
+  font-size: 16px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+}
+.chat-action label input { margin-top: 4px; }
+.chat-action textarea {
+  field-sizing: content;
+  min-height: 84px;
+  max-height: 200px;
+  resize: vertical;
+  overflow: auto;
+}
+.chat-action button:disabled { opacity: 0.55; }
+
+.action-link, .action-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 11px;
+  color: rgb(var(--c-pri));
+  font-size: 13px;
+  font-weight: 500;
+  text-align: start;
+}
+.action-link { padding-inline: 6px; }
+
+.action-note {
+  display: flex;
+  align-items: center;
+  border-radius: 12px;
+  background: rgb(var(--c-page));
+  border: 1px solid transparent;
+}
+.action-note[data-selected=true] {
+  background: rgb(var(--c-priS) / 0.65);
+  border-color: rgb(var(--c-pri) / 0.65);
+}
+.action-option {
+  display: flex;
+  align-items: flex-start;
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 12px;
+  gap: 9px;
+  border-radius: 11px;
+  text-align: start;
+}
+.action-option[aria-pressed] { padding-inline-end: 0; }
+.action-radio {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-top: 3px;
+  width: 17px;
+  height: 17px;
+  border: 1px solid rgb(var(--c-t3));
+  border-radius: 50%;
+}
+[aria-pressed=true] > .action-radio {
+  color: rgb(var(--c-card));
+  background: rgb(var(--c-pri));
+  border-color: transparent;
+}
+.action-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 4px;
+  font-size: 13px;
+  white-space: pre-line;
+  color: rgb(var(--c-t2));
+}
+
+/* 改前与改后共用一条页边线，让长句换行后仍能对齐。 */
+.action-diff {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  row-gap: 10px;
+  margin: 14px 0;
+  color: rgb(var(--c-t2));
+}
+.action-diff dt {
+  padding: 2px 10px 0 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+.action-diff dd {
+  min-width: 0;
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid rgb(var(--c-brd));
+}
+.action-diff dd:last-child { border-color: rgb(var(--c-pri)); }
+.action-error { margin-top: 8px; font-size: 13px; color: #b91c1c; }
+.dark .action-error { color: #fca5a5; }
+
+@container (max-width: 280px) {
+  .action-diff { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .action-diff dt:not(:first-child) { margin-top: 6px; }
+  .action-option { gap: 6px; padding-inline-start: 8px; }
+}
+@media (hover: hover) {
+  .chat-action :is(.action-option, .action-open, .action-link):enabled:hover {
+    background-color: rgb(var(--c-priS) / 0.7);
+  }
+}

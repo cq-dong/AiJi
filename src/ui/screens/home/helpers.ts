@@ -1,6 +1,7 @@
 import { t } from '@/app/i18n'
 import { getCurrentLang } from '@/app/currentLang'
-import type { EntryPart } from '@/domain/types'
+import { isPhotoPart } from '@/domain/mediaRef'
+import type { Entry, EntryPart, MediaType } from '@/domain/types'
 
 // ISO → 本地日期键；seed +08:00 与新条目 Z 都走 new Date(iso) 取本地年月日，避免裸 slice 落到 UTC 日期。
 function localDateKey(iso: string): string {
@@ -46,7 +47,8 @@ function dayDiff(aKey: string, bKey: string): number {
 
 // 日期分组表头：今天 / 昨天 / 明天 / 「M月D日 周X」
 export function groupLabel(iso: string, todayKey: string): string {
-  const key = dateKey(iso)
+  // 已分组的日期键是本地日历日，不能再当 UTC 零点解析一次。
+  const key = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : dateKey(iso)
   const diff = dayDiff(key, todayKey)
   if (diff === 0) return t('date.today')
   if (diff === -1) return t('date.yesterday')
@@ -73,9 +75,7 @@ export function modalityLabel(parts: EntryPart[]): string {
   if (!p) return t('comp.modality.text')
   if (p.type === 'audio') return t('comp.modality.audio')
   if (p.type === 'video') {
-    // CLAUDE.md: 照片是 durationSec=0 的 video part（mediaType='image'）。
-    // 区分照片与真视频，否则单拍照片在时间线被错标「视频」（D14）。
-    return p.mediaType === 'image' || p.durationSec === 0 ? t('comp.modality.image') : t('comp.modality.video')
+    return isPhotoPart(p) ? t('comp.modality.image') : t('comp.modality.video')
   }
   return t('comp.modality.text')
 }
@@ -90,24 +90,32 @@ export function firstText(parts: EntryPart[]): string {
   return ''
 }
 
-// 首个可作为缩略图的媒体 part 的 ref + 是否真视频。无则 undefined。
-// isVideo 判定链（Q6 钉死顺序）：mediaType==='video' → true；mime video/* → true；
-// durationSec>0 → true；否则 false。照片 = type:'video' + durationSec:0
-//（mediaType='image' / mime image/*）→ false；seed 老数据无 mime/mediaType → 靠 durationSec。
-export function firstThumb(parts: EntryPart[]): { ref: string; isVideo: boolean } | undefined {
+// 时间线的照片单独排版。找视频封面时跳过照片，即使首个媒体是照片也保留视频入口。
+export function firstThumb(parts: EntryPart[], videoOnly = false): { ref: string; isVideo: boolean } | undefined {
   for (const p of parts) {
     if (p.type !== 'video') continue
-    const isVideo = p.mediaType === 'video' || (p.mime?.startsWith('video/') ?? false) || p.durationSec > 0
+    const isVideo = !isPhotoPart(p)
+    if (videoOnly && !isVideo) continue
     return { ref: p.ref, isVideo }
   }
   return undefined
+}
+
+export type TimelineFilter = 'all' | 'issues' | MediaType
+
+export function matchesFilter(entry: Entry, filter: TimelineFilter): boolean {
+  if (filter === 'all') return true
+  if (filter === 'issues') return entry.status === 'failed' || entry.status === 'offline-pending'
+  return entry.parts.some((part) => {
+    if (part.type !== 'video') return part.type === filter
+    return (isPhotoPart(part) ? 'image' : 'video') === filter
+  })
 }
 
 // P-A 性能（2026-10-03）：窗口化分组。按组顺序累计渲染到 limit 截断（组内允许截断——
 // 该组剩余条目下次加载再出）。纯函数，jsdom 可测。
 export interface EntryGroup<E> {
   key: string
-  label: string
   entries: E[]
 }
 

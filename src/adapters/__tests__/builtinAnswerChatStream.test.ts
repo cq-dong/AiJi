@@ -102,6 +102,14 @@ describe('builtinLlm.answerChat 流式分支', () => {
     const body = JSON.parse(String(lastFetchInit().body)) as Record<string, unknown>
     expect(body.stream).toBe(true)
     expect(body.thinking).toBe(true)
+    expect(body.compactStream).toBeUndefined()
+  })
+
+  it('仅有正文的界面请求紧凑数据流，保留模型推理和引用', async () => {
+    mockFetchOnce(sseBody([delta({ content: '{"answer":"参考记录","citedEntryIds":["e1"]}' })]))
+    const answer = await builtinLlm.answerChat({ question: 'q', cites, conversation: [], compactStream: true }, () => {})
+    expect(JSON.parse(String(lastFetchInit().body))).toMatchObject({ thinking: true, stream: true, compactStream: true })
+    expect(answer.citedEntryIds).toEqual(['e1'])
   })
 
   it('401 → refresh → 重放成功（第二次请求带 newjwt）', async () => {
@@ -121,7 +129,7 @@ describe('builtinLlm.answerChat 流式分支', () => {
   })
 
   it('401 → refresh 失败 → SessionExpiredError + session 清除', async () => {
-    refreshFn.mockRejectedValueOnce(new Error('AUTH_401'))
+    refreshFn.mockRejectedValueOnce(new SessionExpiredError())
     globalThis.fetch = vi.fn(async () => new Response('', { status: 401 })) as never
     await expect(
       builtinLlm.answerChat({ question: 'q', cites, conversation: [] }, () => {}),
@@ -140,7 +148,7 @@ describe('builtinLlm.answerChat 流式分支', () => {
     })
     mockFetchOnce(stream, { status: 200 })
     const ans = await builtinLlm.answerChat({ question: 'q', cites, conversation: [] }, () => {})
-    expect(ans).toEqual({ answer: '部分回答', citedEntryIds: [] })
+    expect(ans).toEqual({ answer: '部分回答', citedEntryIds: [], incomplete: true })
     expect(consumeFn).toHaveBeenCalledWith('llm', 1)
   })
 

@@ -52,6 +52,33 @@ beforeEach(() => {
 })
 
 describe('openAiCompatLlm.embed', () => {
+  it('将调用者的 signal 原样传给 embeddings 请求', async () => {
+    const { signal } = new AbortController()
+    okEmbeddings([[1]])
+    await expect(openAiCompatLlm.embed!(['x'], signal)).resolves.toEqual([[1]])
+    expect(vi.mocked(fetch).mock.calls[0][1]?.signal).toBe(signal)
+  })
+
+  it('已取消时不发请求', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    okEmbeddings([[1]])
+    await expect(openAiCompatLlm.embed!(['x'], controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('读取向量响应时取消，不能作为普通坏数据吞掉', async () => {
+    const controller = new AbortController()
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => {
+        controller.abort()
+        throw controller.signal.reason
+      },
+    })) as never
+    await expect(openAiCompatLlm.embed!(['x'], controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
   it('成功 → 返回 number[][]，URL 由 chat/completions 派生为 embeddings', async () => {
     okEmbeddings([[0.1, 0.2], [0.3, 0.4]])
     const out = await openAiCompatLlm.embed!(['文本一', '文本二'])

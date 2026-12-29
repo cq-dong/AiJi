@@ -1,12 +1,18 @@
 // Port interfaces (PRD §7.3). PWA-agnostic; adapters implement these.
 // UI 层阶段：mock 适配器返回原型样例数据，真实采集/STT/LLM 后续接入。
 
-import type { Aggregate, AggregateScopeType, Category, ChatAnswer, ChatCite, ChatQuery, Conversation, Draft, Entry, EntryAi, FeedbackItem, GeoPoint, Memory, MemoryVerdict, Reminder, Settings, Tag } from '@/domain/types'
+import type { Aggregate, AggregateScopeType, Category, ChatAnswer, ChatCite, ChatContext, ChatQuery, Conversation, Draft, Entry, EntryAi, EntryPart, FeedbackItem, GeoPoint, Memory, MemoryVerdict, Reminder, Settings, Tag } from '@/domain/types'
 import type { Account, AuthSession } from '@/domain/account'
 import type { Quota } from '@/domain/quota'
 import type { PlanTier } from '@/domain/plan'
 
 export interface StoragePort {
+  // Local reads and writes only. Commit the note, category, outbox and chat receipt together.
+  noteTransaction<T>(work: () => Promise<T>): Promise<T>
+  removeManualAnalysis(entryId: string, id: string): Promise<void>
+  removeUnusedCategory(slug: string, label: string, createdAt: string): Promise<boolean>
+  getAnalysisVersion(entryId: string, id: string): Promise<EntryAi | undefined>
+  invalidateEmbedding(entryId: string): Promise<void>
   listEntries(): Promise<Entry[]>
   getEntry(id: string): Promise<Entry | undefined>
   saveEntry(entry: Entry): Promise<void>
@@ -14,6 +20,7 @@ export interface StoragePort {
   saveEntryAi(ai: EntryAi): Promise<void>
   listCategories(): Promise<Category[]>
   saveCategory(cat: Category): Promise<void>
+  listSuppressedCategorySlugs?(): Promise<string[]>
   listTags(): Promise<Tag[]>
   saveTag(tag: Tag): Promise<void>
   listAggregates(): Promise<Aggregate[]>
@@ -23,7 +30,8 @@ export interface StoragePort {
   saveSettings(s: Settings): Promise<void>
   // Media blobs (audio/video) persist to OPFS (PRD §7.2 媒体后置→A2)。ref = EntryPart.ref。
   // saveMedia: persist (or overwrite) a blob. getMedia: read back; undefined if absent or OPFS unsupported。
-  // deleteMedia (D5): hard-delete paths (trash 永久删除 + 30 天 purge) 调用，清 OPFS blob 免配额累积。
+  // deleteMedia is called only after checking references. Missing files are
+  // a success; transient I/O failures must surface for durable retry.
   saveMedia(ref: string, blob: Blob): Promise<void>
   getMedia(ref: string): Promise<Blob | undefined>
   deleteMedia(ref: string): Promise<void>
@@ -35,33 +43,37 @@ export interface StoragePort {
   // Category/entry deletion (Wave 1 core). deleteCategory only drops the row —
   // the store action re-maps affected entries' AI category to '' (未分类) first.
   deleteCategory(slug: string): Promise<void>
-  deleteEntry(id: string): Promise<void>
+  deleteEntry(id: string, expected?: Pick<Entry, 'deletedAt' | 'updatedAt'>): Promise<void>
   // Capture drafts (Wave 4: multi-row). saveDraft upserts by d.id (string);
   // listDrafts feeds the drafts view; getDraft(id) resumes a specific one;
   // deleteDraft(id) on discard or after the draft becomes a saved entry.
-  saveDraft(d: Draft): Promise<void>
+  // Stale resumed editors fork without touching the current draft or its files.
+  saveDraft(d: Draft, resumedUpdatedAt?: string): Promise<{ saved: Draft; preserved?: Draft }>
   listDrafts(): Promise<Draft[]>
   getDraft(id: string): Promise<Draft | undefined>
-  deleteDraft(id: string): Promise<void>
+  deleteDraft(id: string, expectedUpdatedAt?: string): Promise<void>
+  countLegacyDrafts(): Promise<number>
+  recoverLegacyDrafts(): Promise<number>
   // 30-day trash (Wave 4). trashEntry soft-deletes (sets deletedAt); recoverEntry
-  // clears it; listTrashed surfaces recoverable entries; purgeExpired hard-deletes
-  // entries whose deletedAt is older than 30 days (cascades entryAi + reminders).
-  // deleteEntry (above) stays a hard, immediate delete — trash "删除 forever" + purge use it.
+  // clears it; purgeExpired only hard-deletes local-only trash older than 30 days.
+  // Network expiry requires a server version check after pull. deleteEntry is explicit.
   listTrashed(): Promise<Entry[]>
-  trashEntry(id: string): Promise<void>
-  recoverEntry(id: string): Promise<void>
+  listPrivateEntries?(): Promise<Entry[]>
+  countPrivateEntries?(): Promise<number>
+  setEntryPrivate?(id: string, isPrivate: boolean): Promise<Entry | undefined>
+  trashEntry(id: string): Promise<Entry | undefined>
+  recoverEntry(id: string): Promise<Entry | undefined>
   purgeExpired(): Promise<number>
-  // AI Chat · conversations (docs/design/ai-chat-impl-plan.md §3)。MVP 单会话 id=1；
-  // 多会话 schema 已就位，v1.1 铺 listConversations UI。getConversation 载入、
-  // saveConversation upsert（messages 内嵌数组整体覆写）、deleteConversation 清会话。
+  // 首轮创建会话。后续仅合并本次改动的消息，空数组仅更新滚动摘要。
   listConversations(): Promise<Conversation[]>
   getConversation(id: string): Promise<Conversation | undefined>
-  saveConversation(c: Conversation): Promise<void>
+  saveConversation(c: Conversation, patch?: { updateOnly: true; messageIds: string[] }): Promise<void>
   deleteConversation(id: string): Promise<void>
   // 账号分区 · 收养 local 数据（Slice B）。login/register 成功后调用：把 6 张分区表里
   // ownerId==='local' 的行改盖为 accountId，未登录期间记的数据归属首次登录的网络账号。
-  // 单用户手机语义；多用户共用设备不在本期。entryAi/drafts/settings 不参与。
+  // Includes owned local drafts; unowned legacy drafts require explicit recovery.
   adoptLocal(accountId: string): Promise<void>
+  removeAccountData(accountId: string): Promise<void>
   // AI 记忆（2026-07-22）：用户明确记忆/偏好。分区语义同 reminders——list 按 currentOwner
   // 过滤、save 强制盖章、delete 先 get 验 owner。classify 与 answerChat 注入 prompt。
   listMemories(): Promise<Memory[]>
@@ -72,7 +84,12 @@ export interface StoragePort {
 export interface CapturePort {
   // onInterim: partial transcript (overwrites prior interim). onFinal: a finalized
   // segment (appends). WebSpeech live preview; Whisper final-quality STT is SttPort (deferred).
-  startAudio(opts: { onInterim?: (text: string) => void; onFinal?: (text: string) => void }): Promise<void>
+  // checkpoint enables durable per-chunk OPFS persistence for capture recordings; chat voice omits it.
+  startAudio(opts: {
+    onInterim?: (text: string) => void
+    onFinal?: (text: string) => void
+    checkpoint?: AudioRecordingCheckpointOptions
+  }): Promise<void>
   // Returns the recorded blob so the store can persist it (StoragePort.saveMedia).
   // blob undefined when MediaRecorder unsupported (degrades to transcript-only).
   stopAudio(): Promise<{ ref: string; durationSec: number; blob?: Blob; mime: string }>
@@ -101,6 +118,17 @@ export interface CapturePort {
    *  压缩成功且体积更小；否则原始 file 直通（压缩永不丢媒体）。
    *  posterBlob（视频分支）：0.1s 抽帧 JPEG；失败缺省。 */
   pickMedia(): Promise<{ ref: string; blob: Blob; kind: 'image' | 'video'; durationSec: number; mime: string; posterBlob?: Blob } | null>
+}
+
+export interface AudioRecordingCheckpointOptions {
+  sessionId: string
+  draftId: string
+  ownerId: string
+  baseParts: EntryPart[]
+  title?: string
+  location?: GeoPoint
+  finalized?: string
+  interim?: string
 }
 
 export interface SttPort {
@@ -148,9 +176,10 @@ export interface LlmPort {
     question: string,
     nowIso: string,
     categories?: { slug: string; label: string }[],
+    context?: ChatContext,
   ): Promise<ChatQuery>
   // answer 轮：基于传入 cites（已压缩）+ 对话历史作答。铁律：citedEntryIds 必须来自 cites.id；
-  // port 层后校验剔非法 id。空 cites 调用方应直接走「库内未找到依据」不调此方法。
+  // port 层后校验剔非法 id。闲聊与外部工具可在无本地依据时作答。
   // onEvent（2026-09-28 流式输出）：传入时适配器走流式链路，逐帧回调 reasoning/content 增量；
   // 省略 = 旧非流式行为（向后兼容，intent/extractMemory 等调用不动）。返回值不变——
   // 流式结束仍产完整 ChatAnswer（落库/缓存收口不变）；断流有部分内容时宽容返回部分答案。
@@ -159,6 +188,9 @@ export interface LlmPort {
   // extraSystem（2026-09-29 能力大补）：store 侧拼好的附加 system 段——当前时间行（timeIntent）/
   // 天气数据块 / 搜索结果块，拼在 memoryBlock 之后。一个口子覆盖所有注入，prompt 本体零改动。
   answerChat(opts: {
+    signal?: AbortSignal
+    // The visible answer UI only consumes content, not provider reasoning deltas.
+    compactStream?: boolean
     question: string
     cites: ChatCite[] // 已压缩的 top-K 召回条目（LLM 作答的上下文素材）
     conversation: { role: 'user' | 'assistant'; content: string; date?: string }[] // 先前多轮对话
@@ -175,7 +207,7 @@ export interface LlmPort {
   // 静默降级纯关键词召回。返回 null 同上语义。抛错 = 调用失败（网络/key），调用方 catch
   // 后同样降级。**任何失败都不允许影响问答主流程。** BYOK：POST {baseUrl}/embeddings，
   // model 读 settings.embeddingModel（缺省 text-embedding-3-small）。
-  embed?(texts: string[]): Promise<number[][] | null>
+  embed?(texts: string[], signal?: AbortSignal): Promise<number[][] | null>
   // 滚动对话摘要（2026-10-03 P-B，必需方法）：把对话片段压缩成第三人称摘要，prior 为
   // 已有摘要（并入输出合并后的新摘要）。保留事实/约定/进行中事项/用户偏好与状态，丢弃
   // 寒暄。max_tokens ~300 / temperature 0。失败抛错由调用方吞掉（摘要失败不影响问答）。
@@ -200,8 +232,10 @@ export interface LlmPort {
   // Connectivity probe：tiniest chat ping（max_tokens:1）。设置页连通性测试用。
   // opts 传入时直接用表单值（url/model/key），不读 Dexie/secrets——测未保存的新配置；
   // 省略时回落 settings + secrets（测已落库配置）。key 为空串视为省略（回落已存 key）。
-  // 返回 ok + latencyMs；失败返 error（url/key 缺失 / HTTP 错 / 网络抛）。
-  ping(opts?: { url?: string; model?: string; key?: string }): Promise<{ ok: boolean; latencyMs?: number; error?: string }>
+  // 返回 ok + latencyMs；失败返 error（url/key 缺失 / HTTP 错 / 网络抛）+ HTTP status（若有，
+  // UI 据此给可读建议：404=路径不存在 / 401=key 无效 / 400=模型名错）+ cause（仅 404：
+  // 'route'=路径不存在 / 'model'=模型名不存在，由适配器判定，UI 直接读、不重算）。
+  ping(opts?: { url?: string; model?: string; key?: string }): Promise<{ ok: boolean; latencyMs?: number; error?: string; status?: number; cause?: 'route' | 'model' }>
 }
 
 export interface SecretStorePort {
@@ -296,7 +330,7 @@ export class StorageFullError extends Error {
 export interface AuthPort {
   register(email: string, password: string): Promise<{ account: Account; session: AuthSession }>
   login(email: string, password: string): Promise<{ account: Account; session: AuthSession }>
-  refresh(): Promise<AuthSession>
+  refresh(refreshToken?: string): Promise<AuthSession>
   // 修改密码（网络账号）。成功后后端作废全部 refresh token → 前端清 session 重登。
   changePassword(oldPassword: string, newPassword: string): Promise<void>
   // 注销账号（二次确认密码）。成功后前端清本地全部数据。

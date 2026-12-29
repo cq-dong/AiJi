@@ -1,6 +1,10 @@
 // F2 · 可恢复 .zip 导出：手写 STORE method（无压缩）+ CRC32 + local/central/EOCD 头。
 // 不引新 npm 依赖。读 store 快照（entries/aiByEntry/categories/tags）+ 每条 media blob
 // （di.storage.getMedia），打 entries/<id>.md + media/<ref>.<ext> + ai.json + manifest.json。
+import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
+import { t } from '@/app/i18n'
+import { isPhotoPart } from '@/domain/mediaRef'
+import { downloadMedia } from './syncHttp'
 import { di } from '@/app/di'
 import { useUiStore } from '@/app/store'
 import type { Entry, EntryAi } from '@/domain/types'
@@ -19,10 +23,10 @@ const CRC_TABLE: Uint32Array = (() => {
   return table
 })()
 
-function crc32(data: Uint8Array): number {
+export function crc32(data: Uint8Array, table = CRC_TABLE): number {
   let crc = 0xffffffff
   for (let i = 0; i < data.length; i++) {
-    crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ data[i]) & 0xff]
+    crc = (crc >>> 8) ^ table[(crc ^ data[i]) & 0xff]
   }
   return (crc ^ 0xffffffff) >>> 0
 }
@@ -48,12 +52,14 @@ interface ZipFile {
 // Build a zip archive using STORE method (no compression) with CRC32.
 // Layout: [local file header + filename + data]... [central directory]... [EOCD]
 function buildZip(files: ZipFile[]): Uint8Array {
+  if (files.length > 0xffff) throw new Error(t('settings.zipTooLarge'))
   const enc = new TextEncoder()
   const { time, date } = dosDateTime(new Date())
 
   // Pre-encode filenames and compute per-file metadata
   const meta = files.map((f) => {
     const nameBytes = enc.encode(f.name)
+    if (nameBytes.length > 0xffff) throw new Error(t('settings.zipTooLarge'))
     const crc = crc32(f.data)
     return {
       name: nameBytes,
@@ -134,6 +140,7 @@ function buildZip(files: ZipFile[]): Uint8Array {
   // Assemble all parts
   const localSize = localChunks.reduce((s, c) => s + c.length, 0)
   const total = localSize + cdSize + 22
+  if (total > 0xffffffff) throw new Error(t('settings.zipTooLarge'))
   const out = new Uint8Array(total)
   let pos = 0
   for (const c of localChunks) {
@@ -173,11 +180,12 @@ function buildEntryMarkdown(
   ai: EntryAi | undefined,
   catLabel: (slug: string) => string,
   tagLabel: (slug: string) => string,
+  paths?: Map<string, string>,
 ): string {
   const firstText = entry.parts.find((p) => p.type === 'text')?.content
   const firstTranscript = entry.parts.find((p) => p.type !== 'text')?.transcript
   const fallbackTitle = (firstText ?? firstTranscript ?? '').slice(0, 16)
-  const title = ai?.titleSuggestion || fallbackTitle || '（无标题）'
+  const title = entry.title || ai?.titleSuggestion || fallbackTitle || '（无标题）'
   const lines: string[] = []
   lines.push(`## ${title}`)
   lines.push('')
@@ -186,7 +194,18 @@ function buildEntryMarkdown(
   const bodyLines: string[] = []
   for (const p of entry.parts) {
     if (p.type === 'text') bodyLines.push(p.content)
-    else if (p.transcript) bodyLines.push(p.transcript)
+    else {
+      if (paths) {
+        const path = paths.get(p.ref)
+        const photo = p.type === 'video' && isPhotoPart(p)
+        const label = t(photo ? 'settings.zipPhoto' : p.type === 'audio' ? 'settings.zipAudio' : 'settings.zipVideo')
+        bodyLines.push(path
+          ? `${photo ? '!' : ''}[${label}](../media/${encodeURIComponent(path.slice('media/'.length))})`
+          : t('settings.zipMissingPart', { label }))
+      }
+      if (p.type === 'video' && p.caption) bodyLines.push(p.caption)
+      if (p.transcript) bodyLines.push(p.transcript)
+    }
   }
   lines.push(bodyLines.join('\n\n') || '（无正文）')
   lines.push('')
@@ -205,81 +224,6 @@ function buildEntryMarkdown(
   return lines.join('\n')
 }
 
-export async function exportZip(): Promise<SaveResult> {
-  // Cold-load guard: the user may trigger export before hydrate finishes (e.g. a
-  // deep-linked settings action on a fresh load). Snapshot would be empty → empty zip.
-  if (!useUiStore.getState().hydrated) await useUiStore.getState().hydrate()
-  const { entries, aiByEntry, categories, tags } = useUiStore.getState()
-  const catLabel = (slug: string) => categories.find((c) => c.slug === slug)?.label ?? slug
-  const tagLabel = (slug: string) => tags.find((t) => t.slug === slug)?.label ?? slug
-  const sorted = [...entries].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
-
-  const files: ZipFile[] = []
-  const enc = new TextEncoder()
-
-  // entries/<id>.md — one markdown file per entry
-  for (const e of sorted) {
-    const md = buildEntryMarkdown(e, aiByEntry[e.id], catLabel, tagLabel)
-    files.push({ name: `entries/${e.id}.md`, data: enc.encode(md) })
-  }
-
-  // media/<ref>.<ext> — binary media blobs from OPFS. D5: prefer the part's capture-time
-  // mime (OPFS stores refs extension-less → getFile().type==="" on read-back, so blob.type
-  // alone would force every audio to .bin). Map ref→mime so dedup still works.
-  const mediaMimes = new Map<string, string>()
-  for (const e of entries) {
-    for (const p of e.parts) {
-      if (p.type === 'audio' || p.type === 'video') mediaMimes.set(p.ref, p.mime ?? '')
-    }
-  }
-  for (const [ref, mime] of mediaMimes) {
-    try {
-      const blob = await di.storage.getMedia(ref)
-      if (!blob) continue
-      const buf = new Uint8Array(await blob.arrayBuffer())
-      files.push({ name: `media/${ref}.${extFromType(mime || blob.type)}`, data: buf })
-    } catch (e) {
-      console.error('[exportZip] getMedia failed for ' + ref, e)
-    }
-  }
-
-  // ai.json — full aiByEntry map
-  files.push({ name: 'ai.json', data: enc.encode(JSON.stringify(aiByEntry, null, 2)) })
-
-  // v2（PRD trust pack t1）：机器可还原真源。markdown 是有损格式（音视频 part 只剩转写），
-  // entries.json 带原始 parts 结构/ref/location/status；categories/tags 让类别标签随备份走。
-  files.push({ name: 'entries.json', data: enc.encode(JSON.stringify(entries, null, 2)) })
-  files.push({ name: 'categories.json', data: enc.encode(JSON.stringify(categories, null, 2)) })
-  files.push({ name: 'tags.json', data: enc.encode(JSON.stringify(tags, null, 2)) })
-
-  // manifest.json — recoverability metadata
-  const manifest = {
-    version: 2,
-    exportedAt: new Date().toISOString(),
-    entryCount: entries.length,
-    schema: {
-      entries: 'Entry[] as markdown in entries/<id>.md (human-readable, lossy)',
-      entriesJson: 'Raw Entry[] in entries.json (machine-restorable source of truth)',
-      categoriesJson: 'Category[] in categories.json',
-      tagsJson: 'Tag[] in tags.json',
-      media: 'Binary media blobs in media/<ref>.<ext>',
-      ai: 'EntryAi map (entryId -> EntryAi) in ai.json',
-      description: 'AiJi export — raw JSON + entries as markdown + media blobs + AI metadata + manifest for recoverability',
-    },
-  }
-  files.push({ name: 'manifest.json', data: enc.encode(JSON.stringify(manifest, null, 2)) })
-
-  const zip = buildZip(files)
-  const blob = new Blob([zip.buffer as ArrayBuffer], { type: 'application/zip' })
-  // D10: 平台分流落盘（Web Share / Filesystem / a.click fallback），返回 SaveResult
-  // 供调用方给出"已分享"/"已保存到 xxx"反馈。
-  return saveBlob(blob, 'aiji-export.zip')
-}
-
-// ── Wave 4: per-entry export + share ──────────────────────────────────────
-// Reuses buildEntryMarkdown + buildZip (global export internals). detail screen TopBar
-// 「更多」wires to exportEntryZip (download single-entry .zip) + shareEntry (Web Share text).
-
 function entryContext(id: string) {
   const { entries, aiByEntry, categories, tags } = useUiStore.getState()
   const entry = entries.find((e) => e.id === id)
@@ -289,93 +233,155 @@ function entryContext(id: string) {
   return { entry, ai: aiByEntry[id], catLabel, tagLabel }
 }
 
-// Single-entry .zip: entries/<id>.md + media/<ref>.<ext> + manifest.json. Mirrors global exportZip.
-export async function exportEntryZip(id: string): Promise<SaveResult> {
-  if (!useUiStore.getState().hydrated) await useUiStore.getState().hydrate()
-  const ctx = entryContext(id)
-  if (!ctx) return { ok: false, method: 'none', error: '条目不存在' }
-  const { entry, ai, catLabel, tagLabel } = ctx
-  const enc = new TextEncoder()
-  const files: ZipFile[] = [
-    { name: `entries/${entry.id}.md`, data: enc.encode(buildEntryMarkdown(entry, ai, catLabel, tagLabel)) },
-  ]
-  const mediaMimes = new Map<string, string>()
-  for (const p of entry.parts) {
-    if (p.type === 'audio' || p.type === 'video') mediaMimes.set(p.ref, p.mime ?? '')
+// 仅从当前账号已有记录引用的本地文件或同步端补齐，不覆盖本机原件。
+export async function readOwnedZipMedia(ref: string, revision: number) {
+  async function read(blob: Blob | null | undefined) {
+    if (!blob?.size) return
+    const data = new Uint8Array(await blob.arrayBuffer())
+    if (data.length === blob.size) return { data, type: blob.type }
   }
-  for (const [ref, mime] of mediaMimes) {
-    try {
-      const blob = await di.storage.getMedia(ref)
-      if (!blob) continue
-      files.push({ name: `media/${ref}.${extFromType(mime || blob.type)}`, data: new Uint8Array(await blob.arrayBuffer()) })
-    } catch (e) {
-      console.error('[exportEntryZip] getMedia failed for ' + ref, e)
-    }
+  if (revision !== getOwnerRevision()) return
+  try {
+    const local = await read(await di.storage.getMedia(ref))
+    if (local) return local
+  } catch {
+    // 本地文件不可读或在读取过程中被删除，继续尝试当前账号同步副本。
   }
-  files.push({
-    name: 'manifest.json',
-    data: enc.encode(JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), entryId: id, schema: 'single-entry zip (markdown + media)' }, null, 2)),
-  })
-  const zip = buildZip(files)
-  const blob = new Blob([zip.buffer as ArrayBuffer], { type: 'application/zip' })
-  return saveBlob(blob, `aiji-entry-${entry.id}.zip`)
+  if (revision !== getOwnerRevision() || getCurrentOwner() === 'local' ||
+      !useUiStore.getState().settings.syncEnabled || navigator.onLine === false) return
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 15_000)
+  try {
+    return await read(await downloadMedia(ref, controller.signal))
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
-// Per-category .zip: all entries whose AI category === slug, as
-// entries/<id>.md + media/<ref>.<ext> + manifest.json. Mirrors global exportZip,
-// restricted to the category's entries. Empty category → silent no-op (MVP).
-export async function exportCategoryZip(slug: string): Promise<SaveResult> {
+export interface PartialZip {
+  filename: string
+  entryCount: number
+  mediaCount: number
+  missingMediaCount: number
+  affectedEntryCount: number
+  save: () => Promise<SaveResult>
+}
+
+interface ZipResult extends SaveResult {
+  partial?: PartialZip
+}
+
+function failure(error: string): ZipResult {
+  return { ok: false, method: 'none', error }
+}
+
+// 三个入口使用同一份 v2 格式。局部导出只取所选条目及其关联信息。
+async function exportScope(scope: { entryId?: string; categorySlug?: string }): Promise<ZipResult> {
+  const revision = getOwnerRevision()
   if (!useUiStore.getState().hydrated) await useUiStore.getState().hydrate()
-  const { entries, aiByEntry, categories, tags } = useUiStore.getState()
-  const catLabel = (s: string) => categories.find((c) => c.slug === s)?.label ?? s
-  const tagLabel = (s: string) => tags.find((t) => t.slug === s)?.label ?? s
-  const catEntries = entries
-    .filter((e) => aiByEntry[e.id]?.category === slug)
-    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
-  if (catEntries.length === 0) return { ok: false, method: 'none', error: '该类别下没有条目' }
-
-  const files: ZipFile[] = []
-  const enc = new TextEncoder()
-
-  for (const e of catEntries) {
-    const md = buildEntryMarkdown(e, aiByEntry[e.id], catLabel, tagLabel)
-    files.push({ name: `entries/${e.id}.md`, data: enc.encode(md) })
+  const state = useUiStore.getState()
+  const { entryId, categorySlug } = scope
+  const scoped = entryId !== undefined || categorySlug !== undefined
+  const entries = state.entries.filter(e =>
+    (entryId === undefined || e.id === entryId) &&
+    (categorySlug === undefined || state.aiByEntry[e.id]?.category === categorySlug))
+  if (!entries.length) return failure(t('settings.noEntriesToExport'))
+  if (revision !== getOwnerRevision() || entries.some(e => e.ownerId && e.ownerId !== getCurrentOwner())) {
+    return failure(t('settings.zipOwnerChanged'))
   }
+  const aiByEntry = Object.fromEntries(entries.filter(e => state.aiByEntry[e.id]).map(e => [e.id, state.aiByEntry[e.id]]))
+  const usedCategories = new Set(Object.values(aiByEntry).map(ai => ai.category))
+  const usedTags = new Set(Object.values(aiByEntry).flatMap(ai => ai.tags))
+  const categories = state.categories.filter(c => !scoped || usedCategories.has(c.slug))
+  const tags = state.tags.filter(tag => !scoped || usedTags.has(tag.slug))
+  const catLabel = (slug: string) => categories.find(c => c.slug === slug)?.label ?? slug
+  const tagLabel = (slug: string) => tags.find(tag => tag.slug === slug)?.label ?? slug
+  const filename = entryId !== undefined ? `aiji-entry-${entryId}.zip`
+    : categorySlug !== undefined ? `aiji-category-${categorySlug}.zip` : 'aiji-export.zip'
 
-  const mediaMimes = new Map<string, string>()
-  for (const e of catEntries) {
-    for (const p of e.parts) {
-      if (p.type === 'audio' || p.type === 'video') mediaMimes.set(p.ref, p.mime ?? '')
+  const mimes = new Map<string, string>()
+  for (const entry of entries) {
+    for (const part of entry.parts) {
+      if (part.type !== 'text' && !mimes.get(part.ref)) mimes.set(part.ref, part.mime ?? '')
     }
   }
-  for (const [ref, mime] of mediaMimes) {
-    try {
-      const blob = await di.storage.getMedia(ref)
-      if (!blob) continue
-      const buf = new Uint8Array(await blob.arrayBuffer())
-      files.push({ name: `media/${ref}.${extFromType(mime || blob.type)}`, data: buf })
-    } catch (e) {
-      console.error('[exportCategoryZip] getMedia failed for ' + ref, e)
+  const media: ZipFile[] = []
+  const paths = new Map<string, string>()
+  const missing = new Set<string>()
+  for (const [ref, mime] of mimes) {
+    const file = await readOwnedZipMedia(ref, revision)
+    if (revision !== getOwnerRevision()) return failure(t('settings.zipOwnerChanged'))
+    if (!file) {
+      missing.add(ref)
+      continue
+    }
+    const name = `media/${ref}.${extFromType(mime || file.type)}`
+    media.push({ name, data: file.data })
+    paths.set(ref, name)
+  }
+
+  async function save(): Promise<SaveResult> {
+    if (revision !== getOwnerRevision()) return failure(t('settings.zipOwnerChanged'))
+    const enc = new TextEncoder()
+    const files: ZipFile[] = []
+    for (const entry of entries) {
+      const md = buildEntryMarkdown(entry, aiByEntry[entry.id], catLabel, tagLabel, paths)
+      files.push({ name: `entries/${entry.id}.md`, data: enc.encode(md) })
+    }
+    for (const file of media) files.push(file)
+    function json(name: string, value: unknown) {
+      files.push({ name, data: enc.encode(JSON.stringify(value, null, 2)) })
+    }
+    // 单条和分类包可用于分享，不额外带出定位、账号及内部报错。
+    json('entries.json', scoped ? entries.map(({ ownerId: _o, location: _l, processError: _e, ...e }) => e) : entries)
+    json('ai.json', aiByEntry)
+    json('categories.json', scoped ? categories.map(({ ownerId: _o, ...c }) => c) : categories)
+    json('tags.json', scoped ? tags.map(({ ownerId: _o, ...tag }) => tag) : tags)
+    json('manifest.json', {
+      version: 2, exportedAt: new Date().toISOString(), ...scope,
+      categoryLabel: categorySlug === undefined ? undefined : catLabel(categorySlug),
+      entryCount: entries.length, mediaCount: media.length, missingMediaRefs: [...missing],
+      schema: {
+        entries: 'Entry[] as markdown in entries/<id>.md (human-readable, lossy)',
+        entriesJson: 'Raw Entry[] in entries.json (machine-restorable source of truth)',
+        categoriesJson: 'Category[] in categories.json',
+        tagsJson: 'Tag[] in tags.json',
+        media: 'Binary media blobs in media/<ref>.<ext>',
+        ai: 'EntryAi map (entryId -> EntryAi) in ai.json',
+      },
+    })
+    const zip = buildZip(files)
+    const blob = new Blob([zip.buffer as ArrayBuffer], { type: 'application/zip' })
+    return saveBlob(blob, missing.size ? partialFilename : filename)
+  }
+
+  // 只允许在设置页明确二次确认后另存不完整备份，不能覆盖上次的完整 ZIP。
+  const partialFilename = 'aiji-export-incomplete.zip'
+  if (!missing.size) return save()
+  const affectedEntryCount = entries.filter(e => e.parts.some(p => p.type !== 'text' && missing.has(p.ref))).length
+  const result = failure(t('settings.zipMissing', { count: missing.size, entries: affectedEntryCount }))
+  if (!scoped) {
+    result.partial = {
+      filename: partialFilename, entryCount: entries.length, mediaCount: media.length,
+      missingMediaCount: missing.size, affectedEntryCount, save,
     }
   }
+  return result
+}
 
-  const manifest = {
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    categorySlug: slug,
-    categoryLabel: catLabel(slug),
-    entryCount: catEntries.length,
-    schema: {
-      entries: 'Entry[] as markdown in entries/<id>.md',
-      media: 'Binary media blobs in media/<ref>.<ext>',
-      description: 'AiJi per-category export — entries whose AI category === slug',
-    },
-  }
-  files.push({ name: 'manifest.json', data: enc.encode(JSON.stringify(manifest, null, 2)) })
+export function exportZip() {
+  return exportScope({})
+}
 
-  const zip = buildZip(files)
-  const blob = new Blob([zip.buffer as ArrayBuffer], { type: 'application/zip' })
-  return saveBlob(blob, `aiji-category-${slug}.zip`)
+export function exportEntryZip(entryId: string) {
+  return exportScope({ entryId })
+}
+
+export function exportCategoryZip(categorySlug: string) {
+  return exportScope({ categorySlug })
 }
 
 // Web Share API available (mobile share sheet). UI gates the 分享 button on this.
@@ -391,7 +397,7 @@ export async function shareEntry(id: string): Promise<{ shared: boolean; method:
   const { entry, ai, catLabel, tagLabel } = ctx
   const md = buildEntryMarkdown(entry, ai, catLabel, tagLabel)
   const fallbackTitle = (entry.parts.find((p) => p.type === 'text')?.content ?? '').slice(0, 16)
-  const title = ai?.titleSuggestion || fallbackTitle || 'AiJi 条目'
+  const title = entry.title || ai?.titleSuggestion || fallbackTitle || 'AiJi 条目'
   const nav = navigator as unknown as { share?: (opts: { title: string; text: string }) => Promise<void> }
   if (typeof nav.share === 'function') {
     try {

@@ -7,6 +7,7 @@ export const capture = {
   'capture.noSttKey': 'No voice key configured, transcription will fail',
   'capture.clearConfirm': 'Clear current draft?',
   'capture.cleared': 'Cleared',
+  'capture.saveFailed': 'Could not save. Your content is still here. Tap to try again.',
   'capture.draftSaved': 'Draft saved',
   'capture.quotaExhausted': "Today's built-in quota is used up, resets at 8 AM",
   'capture.quotaUseOwnKey': 'Or switch to your own key',

@@ -19,6 +19,7 @@ const Onboarding = lazy(() => import('@/ui/screens/onboarding'))
 const Login = lazy(() => import('@/ui/screens/login'))
 const Drafts = lazy(() => import('@/ui/screens/drafts'))
 const Trash = lazy(() => import('@/ui/screens/trash'))
+const PrivateSpace = lazy(() => import('@/ui/screens/private'))
 const Chat = lazy(() => import('@/ui/screens/chat'))
 const Feedback = lazy(() => import('@/ui/screens/feedback'))
 const ShareTarget = lazy(() => import('@/ui/screens/shareTarget'))
@@ -83,6 +84,7 @@ export function AppRouter() {
           <Route path="login" element={<Login />} />
           <Route path="drafts" element={<Drafts />} />
           <Route path="trash" element={<Trash />} />
+          <Route path="private" element={<PrivateSpace />} />
           <Route path="chat" element={<Chat />} />
           <Route path="feedback" element={<Feedback />} />
           <Route path="share-target" element={<ShareTarget />} />

@@ -78,7 +78,8 @@ const llmProxy: LlmPort = {
   aggregate: (ids, scope, range, d, id) => pickLlm().then((l) => l.aggregate(ids, scope, range, d, id)),
   // parseChatIntent 三参透传（2026-09-29 能力大补）：categories 注入 intent prompt
   // 提高 action 分支 slug 命中率；与 answerChat onEvent 同理必须显式透传（旧只转两参会吞掉）。
-  parseChatIntent: (q, now, categories) => pickLlm().then((l) => l.parseChatIntent(q, now, categories)),
+  parseChatIntent: (q, now, categories, context) => pickLlm().then((l) =>
+    context ? l.parseChatIntent(q, now, categories, context) : l.parseChatIntent(q, now, categories)),
   // answerChat 必须双参透传（2026-09-28 流式修复 B1）：旧实现只转单参吞掉 onEvent，
   // 真链路（builtin/byok 经 DI）流式全灭——单测全 mock di.llm 漏检，diProxy.test 已补透传断言。
   answerChat: (o, onEvent) => pickLlm().then((l) => l.answerChat(o, onEvent)),
@@ -88,7 +89,7 @@ const llmProxy: LlmPort = {
   // embed（2026-10-03 P-B 语义召回）：builtin 老服务端无 embed 端点（builtinLlm 不实现
   // embed）→ embed?.() 缺席为 undefined → null（调用方降级纯关键词召回）；byok 透传
   // openAiCompatLlm.embed（可选方法，缺席同样 → null）。
-  embed: (texts) => pickLlm().then((l) => l.embed?.(texts) ?? null),
+  embed: (texts, signal) => pickLlm().then((l) => l.embed?.(texts, signal) ?? null),
   summarizeConversation: (prior, chunk) => pickLlm().then((l) => l.summarizeConversation(prior, chunk)),
   adjudicateMemory: (n, sim) => pickLlm().then((l) => l.adjudicateMemory(n, sim)),
   proactiveGreeting: (ctx) => pickLlm().then((l) => l.proactiveGreeting(ctx)),

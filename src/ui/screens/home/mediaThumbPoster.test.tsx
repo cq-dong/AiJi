@@ -9,7 +9,12 @@ import { createRoot, type Root } from 'react-dom/client'
 
 const { acquireFn, releaseFn } = vi.hoisted(() => ({ acquireFn: vi.fn(), releaseFn: vi.fn() }))
 vi.mock('@/app/mediaCache', () => ({
-  acquireMediaUrl: acquireFn,
+  acquireMediaUrl: async (key: string) => {
+    const result = await acquireFn(key)
+    return result ? { ...result, release: () => releaseFn(key) } : null
+  },
+  useMediaRevision: () => '0',
+
   releaseMediaUrl: releaseFn,
 }))
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
@@ -66,7 +71,7 @@ describe('MediaThumb poster 优先（Q6）', () => {
     await act(async () => {
       root.unmount()
     })
-    expect(releaseFn.mock.calls.map((c) => c[0])).toEqual(['v2.poster', 'v2'])
+    expect(releaseFn.mock.calls.map((c) => c[0])).toEqual(['v2'])
   })
 
   it('MAJOR-1 回归：poster miss + blob MIME 空串（Chromium OPFS getFile() 不持久化 type 实态）→ 按 isVideo prop 渲染 <video>，不裂图', async () => {
@@ -84,7 +89,7 @@ describe('MediaThumb poster 优先（Q6）', () => {
     await act(async () => {
       root.unmount()
     })
-    expect(releaseFn.mock.calls.map((c) => c[0])).toEqual(['v6.poster', 'v6'])
+    expect(releaseFn.mock.calls.map((c) => c[0])).toEqual(['v6'])
   })
 
   it('!isVideo（照片）→ 只 acquire 主 ref 渲染 <img>，不触碰 poster', async () => {
@@ -121,13 +126,13 @@ describe('MediaThumb poster 优先（Q6）', () => {
     await act(async () => {
       root.unmount()
     })
-    // 每个被 acquire 过的 ref，release 次数必须 == acquire 次数（refs 不欠计不溢出）
+    // Only successful URL acquisitions hold leases; a missing poster holds none.
     const countBy = (calls: unknown[][]) => {
       const m = new Map<string, number>()
       for (const c of calls) m.set(c[0] as string, (m.get(c[0] as string) ?? 0) + 1)
       return m
     }
-    const acquired = countBy(acquireFn.mock.calls)
+    const acquired = countBy(acquireFn.mock.calls.filter(([key]) => key !== 'v5.poster'))
     const released = countBy(releaseFn.mock.calls)
     expect([...released.keys()].sort()).toEqual([...acquired.keys()].sort())
     for (const [key, n] of acquired) {

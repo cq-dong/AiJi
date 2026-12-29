@@ -11,14 +11,18 @@ import type { Entry, Settings } from '@/domain/types'
 
 const mocks = vi.hoisted(() => ({
   saveEntry: vi.fn(),
+  getEntry: vi.fn(),
   listEntries: vi.fn(),
   processEntry: vi.fn(),
+  classify: vi.fn(),
 }))
 
 vi.mock('@/app/di', () => ({
   di: {
     storage: {
+      noteTransaction: async (work: () => Promise<unknown>) => work(),
       purgeExpired: vi.fn().mockResolvedValue(0),
+      getEntry: (id: string) => mocks.getEntry(id),
       listEntries: () => mocks.listEntries(),
       getSettings: vi.fn().mockResolvedValue({ language: 'zh' } as Settings),
       saveSettings: vi.fn().mockResolvedValue(undefined),
@@ -31,11 +35,14 @@ vi.mock('@/app/di', () => ({
       listMemories: vi.fn().mockResolvedValue([]),
       listConversations: vi.fn().mockResolvedValue([]),
       getEntryAi: vi.fn().mockResolvedValue(undefined),
+      saveEntryAi: vi.fn().mockResolvedValue(undefined),
       saveEntry: (e: Entry) => mocks.saveEntry(e),
+      getAggregate: vi.fn().mockResolvedValue(undefined),
+      saveAggregate: vi.fn().mockResolvedValue(undefined),
     },
     secrets: { get: vi.fn().mockResolvedValue(undefined) },
     stt: { transcribe: vi.fn().mockResolvedValue('') },
-    llm: { classify: vi.fn() },
+    llm: { classify: (id: string) => mocks.classify(id) },
     localNotifications: {
       schedule: vi.fn().mockResolvedValue(undefined),
       cancel: vi.fn().mockResolvedValue(undefined),
@@ -262,5 +269,36 @@ describe('hydrate 集成：boot 链 sweep → retry', () => {
 
     expect(useUiStore.getState().entries.find((e) => e.id === 'c1')).toMatchObject({ status: 'failed' })
     expect(mocks.processEntry).not.toHaveBeenCalled()
+  })
+
+  it('正在执行 processEntry 的活跃条目在 rehydrate 期间不会被误判为尸体', async () => {
+    const live = mkEntry('live-1', 'processing')
+    mocks.getEntry.mockResolvedValue(live)
+    mocks.listEntries.mockResolvedValue([live])
+    let releaseClassify!: (ai: { id: string; entryId: string; version: number; category: string; tags: string[]; facets: Record<string, never>; modelUsed: string; createdAt: string }) => void
+    mocks.classify.mockReturnValue(new Promise((resolve) => { releaseClassify = resolve }))
+
+    useUiStore.setState({ entries: [live], online: true, hydrated: true })
+    const job = useUiStore.getState().processEntry('live-1', true)
+    await flush()
+
+    await useUiStore.getState().rehydrate()
+    await flush()
+
+    expect(mocks.saveEntry).not.toHaveBeenCalled()
+    expect(useUiStore.getState().entries.find((e) => e.id === 'live-1')?.status).toBe('processing')
+
+    releaseClassify({
+      id: 'ai-live',
+      entryId: 'live-1',
+      version: 1,
+      category: 'idea',
+      tags: [],
+      facets: {},
+      modelUsed: 'test',
+      createdAt: '2026-10-05T00:00:01.000Z',
+    })
+    await job
+    expect(useUiStore.getState().entries.find((e) => e.id === 'live-1')?.status).toBe('ready')
   })
 })

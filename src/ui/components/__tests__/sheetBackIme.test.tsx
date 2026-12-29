@@ -123,4 +123,64 @@ describe('Sheet A1 ①②', () => {
     expect(panel!.style.paddingBottom).toContain('var(--safe-bottom')
     expect(panel!.style.paddingBottom).toContain('var(--safe-ime')
   })
+
+  it('keeps pending edits visible when all close controls and back are used', async () => {
+    const onClose = vi.fn()
+    await renderSheet(onClose)
+    await act(async () => {
+      root!.render(<Sheet title="Saving" dismissible={false} onClose={onClose}><input defaultValue="unsaved" /></Sheet>)
+    })
+    const buttons = container.querySelectorAll('button')
+    expect(buttons.length).toBe(2)
+    for (const button of buttons) {
+      expect(button.disabled).toBe(true)
+      button.click()
+    }
+    expect(backStack.at(-1)!()).toBe(false)
+    expect(backStack.at(-1)!()).toBe(false)
+    expect(onClose).not.toHaveBeenCalled()
+    expect(container.querySelector('input')!.value).toBe('unsaved')
+    await act(async () => {
+      root!.render(<Sheet title="Saved" onClose={onClose}><input defaultValue="unsaved" /></Sheet>)
+    })
+    await act(async () => container.querySelectorAll('button')[1].click())
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('keeps Tab inside the named dialog and restores its opener', async () => {
+    const opener = document.createElement('button')
+    document.body.appendChild(opener)
+    opener.focus()
+    await renderSheet(vi.fn())
+    await act(async () => {
+      root!.render(<AnimatePresence><Sheet title="Edit note" onClose={() => {}}><input aria-label="Note" /><button>Save</button></Sheet></AnimatePresence>)
+    })
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!
+    const titleId = dialog.getAttribute('aria-labelledby')
+    expect(titleId).toBeTruthy()
+    expect(document.getElementById(titleId!)?.textContent).toBe('Edit note')
+    const buttons = dialog.querySelectorAll('button')
+    const close = buttons[1]
+    const save = buttons[2]
+    save.focus()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(close)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(save)
+    await act(async () => root!.unmount())
+    root = null
+    expect(document.activeElement).toBe(opener)
+    opener.remove()
+  })
+
+  it('consumes Escape without dismissing a saving sheet, then allows closing', async () => {
+    const onClose = vi.fn()
+    await renderSheet(onClose)
+    await act(async () => root!.render(<Sheet title="Edit" onClose={onClose} dismissible={false}><input /></Sheet>))
+    await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })))
+    expect(onClose).not.toHaveBeenCalled()
+    await act(async () => root!.render(<Sheet title="Edit" onClose={onClose}><input /></Sheet>))
+    await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })))
+    expect(onClose).toHaveBeenCalledOnce()
+  })
 })

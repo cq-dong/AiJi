@@ -32,14 +32,18 @@ async function buildSession(userId: string): Promise<AuthSession> {
   return { jwt, refreshToken, expiresAt }
 }
 
+function nonemptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0
+}
+
 // 注册：邮箱密码。30s/IP 限频防爆破。
 auth.post('/register', async (c) => {
   const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? c.req.header('x-real-ip') ?? 'unknown'
   if (!rateLimit(`register:${ip}`, 5, 30_000)) {
     return errorJson(c, 429, 'AUTH_429', '操作过于频繁，请稍后再试')
   }
-  const body = await c.req.json().catch(() => null) as { email?: string; password?: string } | null
-  if (!body?.email || !body?.password) return errorJson(c, 400, 'AUTH_400', '邮箱和密码必填')
+  const body = await c.req.json().catch(() => null) as { email?: unknown; password?: unknown } | null
+  if (!nonemptyString(body?.email) || !nonemptyString(body?.password)) return errorJson(c, 400, 'AUTH_400', '邮箱和密码必填')
   const email = body.email.toLowerCase().trim()
   const password = body.password
   if (!validateEmail(email)) return errorJson(c, 400, 'AUTH_400', '邮箱格式无效')
@@ -56,9 +60,10 @@ auth.post('/register', async (c) => {
   const trialExpiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString()
   const nickname = email.split('@')[0]
   const hash = await hashPassword(password)
-  db.prepare(
-    `INSERT INTO users (id, email, password_hash, nickname, plan, created_at, bound_at, trial_expires_at) VALUES (?, ?, ?, ?, 'free', ?, ?, ?)`,
+  const inserted = db.prepare(
+    `INSERT INTO users (id, email, password_hash, nickname, plan, created_at, bound_at, trial_expires_at) VALUES (?, ?, ?, ?, 'free', ?, ?, ?) ON CONFLICT(email) DO NOTHING`,
   ).run(id, email, hash, nickname, nowIso, nowIso, trialExpiresAt)
+  if (inserted.changes === 0) return errorJson(c, 409, 'AUTH_409', '该邮箱已注册')
 
   const session = await buildSession(id)
   const account: Account = {
@@ -73,8 +78,8 @@ auth.post('/login', async (c) => {
   if (!rateLimit(`login:${ip}`, 5, 30_000)) {
     return errorJson(c, 429, 'AUTH_429', '操作过于频繁，请稍后再试')
   }
-  const body = await c.req.json().catch(() => null) as { email?: string; password?: string } | null
-  if (!body?.email || !body?.password) return errorJson(c, 400, 'AUTH_400', '邮箱和密码必填')
+  const body = await c.req.json().catch(() => null) as { email?: unknown; password?: unknown } | null
+  if (!nonemptyString(body?.email) || !nonemptyString(body?.password)) return errorJson(c, 400, 'AUTH_400', '邮箱和密码必填')
   const email = body.email.toLowerCase().trim()
 
   const db = getDb()
@@ -90,8 +95,8 @@ auth.post('/login', async (c) => {
 
 // 刷新：单次轮换。响应附带最新 account（前端 hydrate 可同步刷新 plan 状态）。
 auth.post('/refresh', async (c) => {
-  const body = await c.req.json().catch(() => null) as { refreshToken?: string } | null
-  if (!body?.refreshToken) return errorJson(c, 401, 'AUTH_401', 'refresh token 缺失')
+  const body = await c.req.json().catch(() => null) as { refreshToken?: unknown } | null
+  if (!nonemptyString(body?.refreshToken)) return errorJson(c, 401, 'AUTH_401', 'refresh token 缺失')
   const result = consumeRefreshToken(body.refreshToken)
   if (!result) return errorJson(c, 401, 'AUTH_401', 'refresh token 已失效')
 
@@ -106,8 +111,8 @@ auth.post('/refresh', async (c) => {
 // 修改密码：校验旧密码 → 换 hash → 作废全部 refresh token（强制各端重登）。
 auth.post('/change-password', async (c) => {
   const userId = c.get('userId') as string
-  const body = await c.req.json().catch(() => null) as { oldPassword?: string; newPassword?: string } | null
-  if (!body?.oldPassword || !body?.newPassword) return errorJson(c, 400, 'AUTH_400', '旧密码和新密码必填')
+  const body = await c.req.json().catch(() => null) as { oldPassword?: unknown; newPassword?: unknown } | null
+  if (!nonemptyString(body?.oldPassword) || !nonemptyString(body?.newPassword)) return errorJson(c, 400, 'AUTH_400', '旧密码和新密码必填')
   if (!validatePassword(body.newPassword)) return errorJson(c, 400, 'AUTH_400', '新密码至少 8 位')
   const db = getDb()
   const row = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as UserRow | undefined
@@ -120,10 +125,13 @@ auth.post('/change-password', async (c) => {
   return c.json({ ok: true })
 })
 
-// 登出：作废该用户全部 refresh token。
+// 登出：仅作废当前设备的 refresh token。
 auth.post('/logout', async (c) => {
-  const body = await c.req.json().catch(() => ({})) as { refreshToken?: string } | null
-  if (body?.refreshToken) {
+  const body = await c.req.json().catch(() => ({})) as { refreshToken?: unknown } | null
+  if (body?.refreshToken !== undefined && typeof body.refreshToken !== 'string') {
+    return errorJson(c, 400, 'AUTH_400', 'refresh token 格式无效')
+  }
+  if (nonemptyString(body?.refreshToken)) {
     // 仅作废当前 token（设备级登出）
     consumeRefreshToken(body.refreshToken)
   }

@@ -4,8 +4,9 @@ export const home = {
   'home.title': 'Journal',
 
   // home empty state
-  'home.empty.title': 'Nothing here yet',
-  'home.empty.subtitle': 'Tap the mic below to jot something',
+  'home.empty.title': 'What’s on your mind?',
+  'home.empty.subtitle': 'Start with a line, a voice note, or a photo.',
+  'home.empty.card': 'Make a quote card',
   'home.empty.action': 'Jot',
   'home.loadMore': 'Load more',
 
@@ -69,6 +70,7 @@ export const home = {
 
   // shared · FAB
   'comp.fab.startCapture': 'Start capture',
+  'comp.fab.quickVoice': 'Voice quick capture',
 
   // shared · top bar (AppShell)
   'comp.topbar.askAi': 'Ask AI',

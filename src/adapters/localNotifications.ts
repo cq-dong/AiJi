@@ -1,3 +1,4 @@
+import { scheduleAt } from '@/app/scheduleAt'
 // D4 · LocalNotificationsPort 适配器。
 // 平台分流：原生（Android/iOS）走 @capacitor/local-notifications → 系统级本地通知
 // （铃声 + 弹窗 + 锁屏，app 后台/被杀仍触发）；PWA web 走浏览器 Notification API
@@ -72,7 +73,7 @@ function hashId(id: string): number {
 // 前台 only：setTimeout 到点 fire Notification。app 关闭后不推（web 无后台通知）。
 // 降级：无 Notification API / 权限 denied → CustomEvent toast（AppShell 监听）。
 // D20: 同步调 fireHandler 触发 in-app 弹窗+声音（与原生 listener 对齐）。
-const webTimeouts = new Map<string, ReturnType<typeof setTimeout>>()
+const webTimeouts = new Map<string, () => void>()
 
 function webNotify(label: string, body: string, tag: string): void {
   // D20: 先触发 in-app handler（弹窗+声音），不依赖 Notification API 是否可用。
@@ -110,17 +111,17 @@ const webImpl: LocalNotificationsPort = {
     if (diff <= 0) return // overdue；store 的 scheduleReminders 走 fireReminder/notify 补推
     // reschedule：同 id 先清旧 timeout
     const existing = webTimeouts.get(reminder.id)
-    if (existing !== undefined) clearTimeout(existing)
-    const h = setTimeout(() => {
+    if (existing !== undefined) existing()
+    const h = scheduleAt(due, () => {
       webTimeouts.delete(reminder.id)
       webNotify('AiJi 提醒', reminder.label, reminder.id)
-    }, diff)
+    })
     webTimeouts.set(reminder.id, h)
   },
   async cancel(id: string): Promise<void> {
     const h = webTimeouts.get(id)
     if (h !== undefined) {
-      clearTimeout(h)
+      h()
       webTimeouts.delete(id)
     }
   },

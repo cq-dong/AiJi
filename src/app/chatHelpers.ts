@@ -1,42 +1,33 @@
-import type { ChatAnswer, ChatCite, ChatMessage, Conversation, Entry, EntryAi, EntryEmbedding } from '@/domain/types'
+import { contextForNotes } from './contentRevision'
+import type { ChatCite, ChatMessage, Conversation, Entry, EntryAi, EntryEmbedding } from '@/domain/types'
 import { dateKey, toCite } from '@/ui/screens/chat/helpers'
 import { semanticArm, mergeCites, queryVectorCache, DEFAULT_EMBEDDING_MODEL } from '@/app/semanticRecall'
 import { buildEmbeddingText, textHash, listEmbeddings, saveEmbedding, deleteStaleEmbeddings } from '@/data/embeddings'
-import { getCurrentOwner } from '@/app/currentOwner'
+import { chatExists } from './chatSession'
+import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
 import { di } from './di'
 import type { UiState } from '@/app/store'
 
-// E2（2026-10-05 store 拆分一阶）：chat 辅助簇 + P-B 簇自 store.ts 逐字迁入，函数体零改动。
-// 运行时依赖核实：仅 maybeRollSummary 碰 useUiStore（conversation 读 + setState）——经
-// initChatHelpers 晚绑定注入（句柄沿用 useUiStore 命名保逐字一致）；withSemanticArm /
-// backfillEmbeddings / embedEntryNow 只碰 di（di 不引 useUiStore，无环）。UiState 走
-// import type（verbatimModuleSyntax 编译期抹除）→ 零运行时环。
+// store 创建后注入滚动摘要所需的会话读写接口，避免运行时循环依赖。
+// 每轮问答的生命周期和取消由 chatSession 管理。
 type ChatHelpersStore = {
-  getState: () => Pick<UiState, 'conversation'>
+  getState: () => Pick<UiState, 'conversation' | 'entries'>
   setState: (partial: Pick<UiState, 'conversation'>) => void
 }
-// store.ts 在 create 完成后立即 initChatHelpers 注入。definite-assignment：
-// init 先于任何调用（模块级无调用，sendMessage 链路才首次触发）。
 let useUiStore!: ChatHelpersStore
 
 export function initChatHelpers(store: ChatHelpersStore): void {
   useUiStore = store
 }
 
-// ── AI Chat · 纯读检索 (docs/design/ai-chat-impl-plan.md §4) ──────────────
-// 多会话（2026-07-22）：无固定 id，新会话用 crypto.randomUUID()；chatList 缓存历史。
-// answer 轮塞入的先前对话条数（滑动窗，token 预算——不全量塞历史）。
+// 回答时带入的历史消息条数。
 export const CHAT_HISTORY_WINDOW = 6
 
-// 同会话同问题缓存（hash(question + entries 签名)）：entries 数量/最新 updatedAt 不变即复用上次
-// answer，免两轮付费 LLM。内存态不持久——重载空，可接受。entries 变（新记/删/改）即失效。
-export const chatAnswerCache = new Map<string, ChatAnswer>()
-
-export function chatCacheKey(question: string, entries: Entry[]): string {
-  const norm = question.trim().toLowerCase()
-  const sig = entries.length + ':' + (entries[0]?.updatedAt ?? '')
-  return `${norm}::${sig}`
+// Single-entry debounce, keyed by the previous assistant message, never a global question.
+type AnswerStamp = Pick<UiState, 'entries' | 'memories' | 'settings' | 'tags' | 'categories'> & {
+  revision: number; conversation: Conversation; question: string; ai: UiState['aiByEntry']; at: number
 }
+export const chatAnswerCache = new Map<string, AnswerStamp>()
 
 // 到期时间短格式「M/D HH:MM」（与 reminders 屏 formatDueAt 同式）——建提醒回执文案用。
 export function formatDueShort(iso: string): string {
@@ -61,31 +52,10 @@ export function stripLeadingDatePrefix(text: string): string {
   return text.replace(/^\s*\[\d{4}-\d{2}-\d{2}\]\s*/, '')
 }
 
-// M2（2026-09-28 流式验收）：chatLoading 所有权序号。每次 sendMessage 递增并记录本轮 seq；
-// 离开/切换会话（newConversation/loadConversation 异 id/deleteChatConversation 当前条）同样递增——
-// 旧轮随即放弃 chatLoading 所有权：相位推入点（recall/answer）仅在 seq 最新时生效，
-// finalize/早退路径 guard 失败时仅在自己仍是最新 seq 才复位 idle（防永久卡 'answer' 软锁输入框）。
-let chatSendSeq = 0
-
-// store.ts 读写面（let 绑定跨模块不可直接赋值）：nextChatSendSeq 等价原 ++chatSendSeq /
-// 语句位 chatSendSeq++（返值弃用），currentChatSendSeq 等价原 seq === chatSendSeq 读。
-export function nextChatSendSeq(): number {
-  return ++chatSendSeq
-}
-
-export function currentChatSendSeq(): number {
-  return chatSendSeq
-}
-
-// W0（2026-10-04）：saveMemory 串行化队列。旧实现 candidates 取 T0 快照后经 embed/裁决两次
-// await 让出事件循环——两次并行 saveMemory（sendMessage 记忆提取 fire-and-forget 与
-// MemorySheet 手动添加可并行）各持 T0 快照裁决，merge/replace 后写覆盖先写，记忆静默丢失。
-// 模块级 promise 链：每次调用把整个函数体挂到链尾串行执行；链尾 catch 吞错（console.error）
-// 防一次失败毒化后续所有排队任务。
+// saveMemory 在队列中依次读取候选并写入，避免并发判重时覆盖其他任务的修改。
+// store 在续接队列前捕获错误，单次保存失败不影响后续任务。
 let memoryQueue: Promise<unknown> = Promise.resolve()
 
-// store.ts saveMemory 读写面（let 绑定跨模块不可直接赋值）：getMemoryQueue 等价原
-// memoryQueue.then 读，setMemoryQueue 等价原 memoryQueue = task.catch(...) 续链写。
 export function getMemoryQueue(): Promise<unknown> {
   return memoryQueue
 }
@@ -94,68 +64,82 @@ export function setMemoryQueue(next: Promise<unknown>): void {
   memoryQueue = next
 }
 
-// M4：流式占位（streaming:true）是内存态语义——进程被杀后 Dexie 可能残留 streaming:true 的
-// 尸体会话（空气泡+打字光标+压住 LoadingBubble）。读出时一律抹 false：内存态不信持久层。
+// 重载后流已中断，保留已有片段并标记为可恢复的中断消息。
 export function stripStreamingFlags(conv: Conversation): Conversation {
   if (!conv.messages.some((m) => m.streaming)) return conv
-  return { ...conv, messages: conv.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m)) }
+  return { ...conv, messages: conv.messages.map((m) => (m.streaming ? { ...m, streaming: false, interrupted: 'reload' as const } : m)) }
 }
 
-// 从 conversation 取最近 N 条 {role, content, date} 作 answer LLM 对话历史（不含当前问题——
-// buildAnswerPrompt 把当前问题作为最后一轮 user 追加，故此处只给先前轮次）。跳过 error 消息。
-// date（2026-09-29 能力大补）：每条历史的本地日键（YYYY-MM-DD），prompt 渲染 [日期] 前缀，
-// LLM 可解析「昨天说的」等跨天指代。
+// 取最近 N 条完整对话，跳过失败、中断、流式占位、操作回执和空消息。
+// 每条附本地日期以解析跨天指代。当前问题由调用方另行追加。
 export function chatHistory(conv: Conversation | null, limit: number): { role: 'user' | 'assistant'; content: string; date?: string }[] {
   if (!conv) return []
   return conv.messages
-    .filter((m) => !m.error)
+    .filter((m) => !m.error && !m.interrupted && !m.streaming && !m.kind && m.content.trim())
     .slice(-limit)
-    .map((m) => ({ role: m.role, content: m.content, date: dateKey(m.createdAt) }))
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 2400), date: dateKey(m.createdAt) }))
 }
 
-// ── P-B 语义召回（2026-10-03 spec §1）────────────────────────────────────
-// 语义臂：embed 可用时按问句向量补召回——关键词 cites 在前保序，语义命中且未中关键词的
-// 条目按 sim 降序追加（总长 ≤12，ChatTrace.recalled 照旧记录合并后列表，prompt 零改动）。
-// embed 缺席/抛错/返 null → 原样返回关键词 cites（行为与纯关键词召回逐字节一致）。
+// 读取设置、生成问句向量和读取向量表共用这段等待时间，后台回填独立执行。
+const SEMANTIC_TIMEOUT_MS = 2_000
+
+// 语义召回只在指定范围内补充命中，由 mergeCites 合并排序。
+// 查询超时、取消或向量不可用时保留原关键词结果。
 export async function withSemanticArm(
   question: string,
   cites: ChatCite[],
   entries: Entry[],
   aiByEntry: Record<string, EntryAi>,
+  allowed: Entry[] = entries,
+  keywords: string[] = [],
+  signal?: AbortSignal,
 ): Promise<ChatCite[]> {
   const embed = di.llm.embed
-  if (!embed) return cites
+  if (!embed || signal?.aborted) return cites
+  const revision = getOwnerRevision()
+  const controller = new AbortController()
+  const current = () => !controller.signal.aborted && revision === getOwnerRevision()
+  // 超时只取消语义查询。即使适配器忽略 signal，也要结束等待，丢弃晚到的结果。
+  const abort = () => controller.abort()
+  const cancelled = new Promise<null>(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true })
+  })
+  const wait = <T>(task: Promise<T>) => Promise.race([task, cancelled])
+  signal?.addEventListener('abort', abort, { once: true })
+  const timer = setTimeout(abort, SEMANTIC_TIMEOUT_MS)
   try {
-    // model 与适配器同源（accept-pb 修 1）：读 di.storage.getSettings()（适配器 embed
-    // 同读 Dexie settings），不用 uiStore 内存态——两侧失步会「戳≠实际模型」致重复重嵌。
-    // 读失败回退缺省模型，不阻断召回。
-    const settings = await di.storage.getSettings().catch(() => null)
+    // 与适配器从同一份设置读取模型名。问句缓存按账号版本和模型隔离。
+    const settings = await wait(di.storage.getSettings().catch(() => null))
+    if (!current()) return cites
     const model = settings?.embeddingModel ?? DEFAULT_EMBEDDING_MODEL
-    // 问句向量：进程内 LRU(50) 同问免调（键含模型名，换模型不串）；每问至多 1 次 embed 调用。
-    let qv = queryVectorCache.get(model, question)
+    const namespace = revision + ':' + model
+    let qv = queryVectorCache.get(namespace, question)
     if (!qv) {
-      const vecs = await embed.call(di.llm, [question]).catch(() => null)
-      qv = vecs?.[0] ?? undefined
-      if (qv && qv.length > 0) queryVectorCache.set(model, question, qv)
+      const vecs = await wait(embed.call(di.llm, [question], controller.signal).catch(() => null))
+      if (!current() || !vecs?.[0]?.length) return cites
+      qv = vecs[0]
+      queryVectorCache.set(namespace, question, qv)
     }
-    if (!qv) return cites
-    // 只召回当前条目集内的向量（回收站/已删条目的残留向量自然出局）。
-    const entryIds = new Set(entries.map((e) => e.id))
-    const allRows = await listEmbeddings()
-    const rows = allRows.filter((r) => entryIds.has(r.entryId))
-    // W0 惰性 GC（2026-10-04）：embeddings 表无 delete 挂点，条目已删/已清的向量行永久残留
-    // ——召回过滤时顺带发现（allRows 比 rows 多即有残留），fire-and-forget 清掉。
-    // 不阻塞召回主路径；失败静默（console.warn），下轮召回再试。
-    if (allRows.length !== rows.length) {
-      void deleteStaleEmbeddings(entryIds).catch((e) => console.warn('[store] stale embedding GC failed', e))
+    const allRows = await wait(listEmbeddings())
+    if (!allRows || !current()) return cites
+    // GC 只按全量条目判断孤立行，不能误删超出本次检索范围的向量。
+    const entryById = new Map(entries.map((e) => [e.id, e]))
+    if (allRows.some(row => !entryById.has(row.entryId))) {
+      void deleteStaleEmbeddings(new Set(entryById.keys())).catch((e) => console.warn('[store] stale embedding GC failed', e))
     }
-    // 惰性回填：发现无向量/文本已变的 ready 条目 → 后台补嵌（每轮 ≤20），本轮不等。
-    void backfillEmbeddings(rows, entries, aiByEntry, model)
-    const sem = semanticArm(qv, rows)
+    // 排序与回填共用同一份校验结果。即使超出本轮回填上限，旧向量也不能参与排序。
+    const fresh = allRows.filter(row => {
+      const entry = entryById.get(row.entryId)
+      if (!entry || entry.deletedAt || row.model !== model) return false
+      const text = buildEmbeddingText(entry, aiByEntry[entry.id])
+      return text.trim().length > 0 && row.textHash === textHash(text)
+    })
+    void backfillEmbeddings(fresh, entries, aiByEntry, model)
+    const eligible = new Set(allowed.map(e => e.id))
+    const sem = semanticArm(qv, fresh.filter(row => eligible.has(row.entryId)))
     if (sem.length === 0) return cites
     const mergedIds = mergeCites(cites.map((c) => c.id), sem)
     const citeById = new Map(cites.map((c) => [c.id, c]))
-    const entryById = new Map(entries.map((e) => [e.id, e]))
     const merged: ChatCite[] = []
     for (const id of mergedIds) {
       const hit = citeById.get(id)
@@ -165,37 +149,36 @@ export async function withSemanticArm(
       }
       // 语义臂新命中：复用 localRecall 同一压缩逻辑造 ChatCite（形状与关键词臂一致）。
       const e = entryById.get(id)
-      if (e) merged.push(toCite(e, aiByEntry[e.id]))
+      if (e) merged.push(toCite(e, aiByEntry[e.id], keywords, question))
     }
     return merged
   } catch (e) {
     console.warn('[store] semantic arm failed, fallback to keyword recall', e)
     return cites
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
   }
 }
 
-// 惰性回填（spec §1）：语义臂激活时，无向量或文本已变（textHash/model 不等）的 ready
-// 条目 → fire-and-forget 批量补嵌，每轮最多 20 条（防首轮爆配额）。失败静默。
-// model 由调用方（withSemanticArm）传入——与本轮 embed 实际用模同源，免二次 IDB 读。
+// 按本轮模型后台补齐缺失或过期的向量，每轮最多处理 20 条 ready 记录。
 async function backfillEmbeddings(
-  existing: EntryEmbedding[],
+  fresh: EntryEmbedding[],
   entries: Entry[],
   aiByEntry: Record<string, EntryAi>,
   model: string,
 ): Promise<void> {
+  const revision = getOwnerRevision()
   const embed = di.llm.embed
   if (!embed) return
   try {
-    const byEntryId = new Map(existing.map((r) => [r.entryId, r]))
+    const freshIds = new Set(fresh.map(row => row.entryId))
     const targets: { entry: Entry; text: string; hash: string }[] = []
     for (const entry of entries) {
-      if (entry.status !== 'ready') continue // STT/分类失败的条目不嵌
+      if (entry.status !== 'ready' || entry.deletedAt || freshIds.has(entry.id)) continue
       const text = buildEmbeddingText(entry, aiByEntry[entry.id])
       if (!text.trim()) continue
-      const hash = textHash(text)
-      const row = byEntryId.get(entry.id)
-      if (row && row.textHash === hash && row.model === model) continue // 双键新鲜 → 跳过
-      targets.push({ entry, text, hash })
+      targets.push({ entry, text, hash: textHash(text) })
       if (targets.length >= 20) break
     }
     if (targets.length === 0) return
@@ -203,6 +186,7 @@ async function backfillEmbeddings(
     if (!vecs) return
     const now = new Date().toISOString()
     for (let i = 0; i < targets.length; i++) {
+      if (revision !== getOwnerRevision()) return
       const v = vecs[i]
       if (!v || v.length === 0) continue
       await saveEmbedding({
@@ -222,6 +206,7 @@ async function backfillEmbeddings(
 // 增量嵌（spec §1）：processEntry classify 成功后 fire-and-forget 嵌该条目。
 // embed 缺席/失败静默——绝不影响条目处理主流程。
 export async function embedEntryNow(entry: Entry, ai: EntryAi): Promise<void> {
+  const revision = getOwnerRevision()
   const embed = di.llm.embed
   if (!embed) return
   try {
@@ -230,7 +215,9 @@ export async function embedEntryNow(entry: Entry, ai: EntryAi): Promise<void> {
     // model 与适配器同源（accept-pb 修 1）：读 Dexie settings，不用 uiStore 内存态。
     const settings = await di.storage.getSettings().catch(() => null)
     const model = settings?.embeddingModel ?? DEFAULT_EMBEDDING_MODEL
+    if (revision !== getOwnerRevision()) return
     const vecs = await embed.call(di.llm, [text]).catch(() => null)
+    if (revision !== getOwnerRevision()) return
     const v = vecs?.[0]
     if (!v || v.length === 0) return
     await saveEmbedding({
@@ -247,10 +234,10 @@ export async function embedEntryNow(entry: Entry, ai: EntryAi): Promise<void> {
 }
 
 // ── P-B 滚动对话摘要（2026-10-03 spec §2）────────────────────────────────
-// 答案落库后 fire-and-forget：积攒 >10 条未压缩 → 把 [summarizedCount, len-6) 区间压进
-// rollingSummary（最近 6 条永保原文，与 chatHistory 窗口同边界，摘要与原文不重叠）。
-// 本轮问答不等摘要——摘要为下一轮准备。失败仅 console.warn，不影响问答。
+// 回答结束后异步更新摘要。未压缩消息超过 10 条时，保留最近 6 条，压缩此前的有效对话。
 export async function maybeRollSummary(conv: Conversation): Promise<void> {
+  const revision = getOwnerRevision()
+  if (contextForNotes(conv, useUiStore.getState().entries) !== conv) return
   if (typeof di.llm.summarizeConversation !== 'function') return
   try {
     const total = conv.messages.length
@@ -261,19 +248,18 @@ export async function maybeRollSummary(conv: Conversation): Promise<void> {
     const end = total - 6
     const chunk = conv.messages
       .slice(start, end)
-      .filter((m) => !m.error)
-      .map((m) => ({ role: m.role, content: m.content, date: dateKey(m.createdAt) }))
+      .filter((m) => !m.error && !m.interrupted && !m.streaming && !m.kind && m.content.trim())
+      .map((m) => ({ role: m.role, content: m.content.slice(0, 2400), date: dateKey(m.createdAt) }))
     if (chunk.length === 0) return
     const summary = await di.llm.summarizeConversation(conv.rollingSummary ?? null, chunk)
-    if (!summary) return
-    // 竞态：await 期间用户可能已发新消息。以最新会话为底合并摘要字段——messages 只增
-    // 不改，end 作为前缀位置仍合法（≤ 最新长度），不会盖住后到的消息。
+    if (!summary || !chatExists(conv.id, revision) || contextForNotes(conv, useUiStore.getState().entries) !== conv) return
+    // 摘要生成期间可能有新消息、重试或删除。读取最新会话，仅更新仍存在的会话的摘要。
     const cur = useUiStore.getState().conversation
     const base = cur?.id === conv.id ? cur : await di.storage.getConversation(conv.id)
-    if (!base) return
+    if (!base || !chatExists(conv.id, revision) || (base.summarizedCount ?? 0) >= end) return
     const next: Conversation = { ...base, rollingSummary: summary, summarizedCount: Math.min(end, base.messages.length) }
     if (cur?.id === conv.id) useUiStore.setState({ conversation: next })
-    await di.storage.saveConversation(next)
+    await di.storage.saveConversation(next, { updateOnly: true, messageIds: [] })
   } catch (e) {
     console.warn('[store] rolling summary failed', e)
   }

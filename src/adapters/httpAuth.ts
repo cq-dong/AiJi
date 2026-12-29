@@ -7,6 +7,7 @@ import type { AuthPort } from '@/ports'
 import { SessionExpiredError, NotNetworkError } from '@/ports'
 import type { Account, AuthSession } from '@/domain/account'
 import { localSession } from '@/app/session'
+import { requestWithSession } from './sessionRequest'
 
 const BASE = import.meta.env.VITE_AIJI_BACKEND_BASE ?? ''
 
@@ -26,7 +27,7 @@ async function parseBody(res: Response): Promise<unknown> {
 }
 
 // 单飞锁：refresh 期间并发调用共享同一 promise。
-let inflightRefresh: Promise<AuthSession> | null = null
+const inflightRefresh = new Map<string, Promise<AuthSession>>()
 
 // 后端有两类 401 都叫 AUTH_401，只能靠 message 区分：
 //  - authMiddleware：未登录 / 登录已过期（token 失效 → 应 refresh 重试）
@@ -47,44 +48,17 @@ async function isTokenExpiry401(res: Response): Promise<boolean> {
 
 // 本模块内部的鉴权 fetch（change-password / delete-account 用）：token 失效 401 → refresh
 // 重试一次。不能复用 adapters/authedHttp——它反向依赖本模块的 refresh，互成环；故本地维护同型逻辑。
-async function authedSelfFetch(path: string, init: RequestInit): Promise<Response> {
-  const session = localSession.get()
-  if (!session) throw new SessionExpiredError()
-  const doFetch = async (jwt: string): Promise<Response> => {
-    try {
+function authedSelfFetch(path: string, init: RequestInit): Promise<Response> {
+  return requestWithSession({
+    signal: init.signal,
+    refresh: (token) => httpAuth.refresh(token),
+    isTokenExpired: isTokenExpiry401,
+    request: (jwt) => {
       const headers = new Headers(init.headers)
       headers.set('Authorization', `Bearer ${jwt}`)
-      return await fetch(`${BASE}${path}`, { ...init, headers })
-    } catch (e) {
-      if ((e as { name?: string } | null)?.name === 'AbortError') throw e
-      throw new NotNetworkError('网络不可用')
-    }
-  }
-  let res = await doFetch(session.jwt)
-  if (res.status !== 401) return res
-  // 业务 401（旧密码错误等）原样返回，交给调用方透传 message——绝不 refresh/清 session。
-  if (!(await isTokenExpiry401(res))) return res
-  let next
-  try {
-    next = await httpAuth.refresh()
-    localSession.set(next)
-  } catch (e) {
-    // 确定性失效 → 清 session + 统一默认文案（'AUTH_401:' 前缀会被 localizeError
-    // 映射成登录语境的「邮箱或密码错误」）；网络/服务端抖动保留会话原样抛。
-    if (e instanceof SessionExpiredError) {
-      localSession.clear()
-      throw new SessionExpiredError()
-    }
-    throw e
-  }
-  res = await doFetch(next.jwt)
-  // 重试后仍 token 失效 → 会话确实不可用；若这次是业务 401（如刷新后发现的密码错误），
-  // 同样原样返回，保留会话。
-  if (await isTokenExpiry401(res)) {
-    localSession.clear()
-    throw new SessionExpiredError()
-  }
-  return res
+      return fetch(`${BASE}${path}`, { ...init, headers })
+    },
+  })
 }
 
 export const httpAuth: AuthPort = {
@@ -120,18 +94,19 @@ export const httpAuth: AuthPort = {
     return body as { account: Account; session: AuthSession }
   },
 
-  async refresh() {
+  async refresh(refreshToken) {
     // 单飞：并发 401 共享一次 refresh。
-    if (inflightRefresh) return inflightRefresh
-    inflightRefresh = (async () => {
-      const cur = localSession.get()
-      if (!cur?.refreshToken) throw new SessionExpiredError('AUTH_401:无 refresh token')
+    const token = refreshToken ?? localSession.get()?.refreshToken
+    if (!token) throw new SessionExpiredError('AUTH_401:无 refresh token')
+    const existing = inflightRefresh.get(token)
+    if (existing) return existing
+    const pending = (async () => {
       let res: Response
       try {
         res = await fetch(`${BASE}/api/auth/refresh`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refreshToken: cur.refreshToken }),
+          body: JSON.stringify({ refreshToken: token }),
         })
       } catch {
         throw new NotNetworkError('网络不可用')
@@ -149,9 +124,10 @@ export const httpAuth: AuthPort = {
       const data = body as { account: Account; session: AuthSession }
       return data.session
     })().finally(() => {
-      inflightRefresh = null
+      inflightRefresh.delete(token)
     })
-    return inflightRefresh
+    inflightRefresh.set(token, pending)
+    return pending
   },
 
   async changePassword(oldPassword, newPassword) {

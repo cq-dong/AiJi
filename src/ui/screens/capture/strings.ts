@@ -1,0 +1,31 @@
+export const captureFolioZh = {
+  'capture.editing': '编辑记录',
+  'capture.onePart': '1 片段',
+  'capture.titleHint': '标题（选填）',
+  'capture.insertText': '文字',
+  'capture.stack': '逐张',
+  'capture.pair': '并排',
+  'capture.undo': '撤销',
+  'capture.moveEarlier': '前移',
+  'capture.moveLater': '后移',
+  'capture.caption': '图注',
+  'capture.captionHint': '写一行图注',
+  'capture.endSelection': '结束选图',
+  'capture.hideKeyboard': '收起键盘',
+} as const
+
+export const captureFolioEn = {
+  'capture.editing': 'Edit entry',
+  'capture.onePart': '1 part',
+  'capture.titleHint': 'Title (optional)',
+  'capture.insertText': 'Text',
+  'capture.stack': 'Stack',
+  'capture.pair': 'Pair',
+  'capture.undo': 'Undo',
+  'capture.moveEarlier': 'Earlier',
+  'capture.moveLater': 'Later',
+  'capture.caption': 'Caption',
+  'capture.captionHint': 'Add a caption',
+  'capture.endSelection': 'Deselect photo',
+  'capture.hideKeyboard': 'Hide keyboard',
+} satisfies Record<keyof typeof captureFolioZh, string>

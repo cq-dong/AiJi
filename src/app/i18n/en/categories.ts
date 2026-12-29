@@ -66,6 +66,19 @@ export const categories = {
   'categories.edit.deleteConfirm.title': 'Delete "{label}"?',
   'categories.edit.deleteConfirm.hint': '{count} entries in this category will move to "Uncategorized".',
   'categories.edit.deleteConfirm.confirm': 'Delete',
+  'categories.edit.mergeLabel': 'Merge into another category',
+  'categories.edit.mergePlaceholder': 'Choose target category…',
+  'categories.edit.mergeAction': 'Merge',
+
+  // CategoryCatalogSheet
+  'categories.catalog.open': 'Add category',
+  'categories.catalog.title': 'Categories & Starter Library',
+  'categories.catalog.subtitle': 'Enable common areas on demand, or create your own',
+  'categories.catalog.customPlaceholder': 'New custom category name…',
+  'categories.catalog.create': 'Add',
+  'categories.catalog.duplicate': 'A category with this name already exists',
+  'categories.catalog.coreHeading': 'Core areas (18 starter references)',
+  'categories.catalog.extendedHeading': 'More scenarios (optional)',
 
   // FacetLens
   'categories.facet.empty.title': 'No entries with {facet} yet',

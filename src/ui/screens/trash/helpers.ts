@@ -6,7 +6,8 @@ import type { EntryAi, EntryPart } from '@/domain/types'
 // store's purge window (hydrate purges >30d soft-deleted entries).
 // (Spec text had an extra zero; 8,640,000,000 would be 100 days, broken.)
 export function daysSince(iso: string): number {
-  return Math.floor((Date.now() - new Date(iso).getTime()) / 86_400_000)
+  const elapsed = Date.now() - new Date(iso).getTime()
+  return Number.isFinite(elapsed) ? Math.max(0, Math.floor(elapsed / 86_400_000)) : 0
 }
 
 // First textual content from an entry's parts: text content, else audio/video

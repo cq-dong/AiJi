@@ -2,8 +2,8 @@
 // 契约：docs/acceptance/prd-trust-pack.md §范围① / §测试要点 t1。
 // - parseZip：STORE-only 读取器（EOCD→central→local），与 zipExport buildZip 镜像。
 // - readBackup：entries.json 缺失抛 'invalid'；ai/categories/tags 可缺省。
-// - restoreBackup：新 id 重映射 / processing→failed / slug 冲突保留 / 丢媒体 skippedParts /
-//   整条跳过 skippedEntries / 日聚合置 stale。
+// - restoreBackup：新 id 重映射 / processing→failed / slug 冲突保留 / 缺件原位标注 /
+//   纯录音条目保留 / 日聚合置 stale。
 // - exportZip v2：产物含 entries/categories/tags.json + manifest.version===2。
 // 测试内 mini STORE builder 镜像 buildZip（~40 行），不依赖 zipExport 内部未导出函数。
 import { describe, it, expect, beforeEach, vi } from 'vitest'
@@ -16,6 +16,7 @@ const storeMocks = vi.hoisted(() => ({
   saveCategory: vi.fn(),
   saveTag: vi.fn(),
   saveMedia: vi.fn(),
+  deleteMedia: vi.fn(),
   saveAggregate: vi.fn(),
   listCategories: vi.fn(),
   listTags: vi.fn(),
@@ -39,6 +40,8 @@ vi.mock('@/adapters/fileShare', () => ({
 
 import { parseZip, readBackup, restoreBackup } from '@/adapters/zipImport'
 import { exportZip } from '@/adapters/zipExport'
+import { setCurrentLang } from '@/app/currentLang'
+import { setCurrentOwner } from '@/app/currentOwner'
 import { useUiStore } from '@/app/store'
 
 // ── mini STORE builder（镜像 zipExport buildZip；method 可参数化以测守卫） ────
@@ -170,6 +173,8 @@ function backupZip(opts: {
 }
 
 beforeEach(() => {
+  setCurrentLang('zh')
+  setCurrentOwner('local')
   for (const fn of Object.values(storeMocks)) fn.mockReset()
   storeMocks.listCategories.mockResolvedValue([])
   storeMocks.listTags.mockResolvedValue([])
@@ -179,6 +184,8 @@ beforeEach(() => {
   storeMocks.saveCategory.mockResolvedValue(undefined)
   storeMocks.saveTag.mockResolvedValue(undefined)
   storeMocks.saveMedia.mockResolvedValue(undefined)
+  storeMocks.deleteMedia.mockResolvedValue(undefined)
+  useUiStore.setState({ hydrated: true, entries: [], aiByEntry: {}, categories: [], tags: [] })
   storeMocks.saveAggregate.mockResolvedValue(undefined)
   shareMocks.saved.length = 0
 })
@@ -224,7 +231,7 @@ describe('readBackup', () => {
     expect(parsed.categories).toEqual([])
     expect(parsed.tags).toEqual([])
     expect(parsed.entryCount).toBe(1)
-    expect(parsed.mediaCount).toBe(1)
+    expect(parsed.mediaCount).toBe(0) // 游离文件不能算作可还原的媒体
     expect(parsed.media.has('media/r1.webm')).toBe(true)
   })
 })
@@ -311,33 +318,46 @@ describe('restoreBackup', () => {
     expect((storeMocks.saveTag.mock.calls[0][0] as Tag).usageCount).toBe(0)
   })
 
-  it('媒体缺失 → 丢该 part（skippedParts++）；全部 part 丢光 → 整条跳过（skippedEntries++）', async () => {
-    const parsed = await readBackup(
-      backupZip({
-        entries: [
-          makeEntry({
-            id: 'keep',
-            parts: [
-              { type: 'text', content: 'x' },
-              { type: 'audio', ref: 'gone', durationSec: 1 },
-            ],
-          }),
-          makeEntry({ id: 'drop', parts: [{ type: 'video', ref: 'gone2', durationSec: 2 }] }),
-        ],
-      }),
-    )
+  it('缺件按文件去重，保留原位图注和转写，纯录音即使没有转写也能恢复', async () => {
+    const parsed = await readBackup(backupZip({
+      entries: [
+        makeEntry({ id: 'mixed', parts: [
+          { type: 'text', content: '前' },
+          { type: 'video', ref: 'photo', durationSec: 0, caption: '散步', width: 320, height: 240 },
+          { type: 'audio', ref: 'voice', durationSec: 7, transcript: '一段转写' },
+          { type: 'text', content: '后' },
+        ] }),
+        makeEntry({ id: 'voice-only', parts: [{ type: 'audio', ref: 'voice', durationSec: 7 }] }),
+      ],
+      media: { 'media/photo.jpg': new Uint8Array(), 'media/voice.poster.png': enc.encode('poster') },
+    }))
+    expect(parsed).toMatchObject({ missingMediaCount: 2, affectedEntryCount: 2, mediaCount: 0 })
     const r = await restoreBackup(parsed)
-    expect(r.entries).toBe(1)
-    expect(r.media).toBe(0)
-    // 两个媒体 part 各丢一次（keep 的 audio + drop 的 video）→ skippedParts=2；
-    // drop 唯一 part 丢光 → 整条跳过 → skippedEntries=1（E2 MINOR-2：两口径分开计数）。
-    expect(r.skippedParts).toBe(2)
-    expect(r.skippedEntries).toBe(1)
-    expect(storeMocks.saveEntry).toHaveBeenCalledTimes(1)
-    const saved = storeMocks.saveEntry.mock.calls[0][0] as Entry
-    expect(saved.parts).toHaveLength(1)
-    expect(saved.parts[0].type).toBe('text')
+    expect(r).toMatchObject({ entries: 2, media: 0, skippedParts: 3, skippedEntries: 0 })
+    const [mixed, recording] = storeMocks.saveEntry.mock.calls.map(([e]) => e as Entry)
+    expect(mixed.parts).toMatchObject([
+      { content: '前' }, { content: expect.stringContaining('散步') },
+      { content: expect.stringContaining('一段转写') }, { content: '后' },
+    ])
+    expect(recording.parts).toMatchObject([{ type: 'text', content: expect.stringContaining('7') }])
     expect(storeMocks.saveMedia).not.toHaveBeenCalled()
+  })
+
+  it('写媒体失败先中止并清理本次文件，已有记录和分类不动', async () => {
+    const parsed = await readBackup(backupZip({
+      entries: [makeEntry({ id: 'a' }), makeEntry({ id: 'b', parts: [
+        { type: 'audio', ref: 'r', durationSec: 1 },
+        { type: 'video', ref: 's', durationSec: 0 },
+      ] })],
+      categories: [makeCategory('new')],
+      media: { 'media/r.bin': enc.encode('a'), 'media/s.jpg': enc.encode('b') },
+    }))
+    storeMocks.saveMedia.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('quota'))
+    await expect(restoreBackup(parsed)).rejects.toThrow()
+    expect(storeMocks.saveEntry).not.toHaveBeenCalled()
+    expect(storeMocks.saveCategory).not.toHaveBeenCalled()
+    expect(storeMocks.deleteMedia).toHaveBeenCalledWith(storeMocks.saveMedia.mock.calls[0][0])
+    expect(storeMocks.deleteMedia).not.toHaveBeenCalledWith('r')
   })
 
   it('日聚合全部置 stale 落库；周/月不动', async () => {
@@ -401,5 +421,114 @@ describe('exportZip v2', () => {
     expect(r).toEqual({ entries: 1, media: 1, skippedParts: 0, skippedEntries: 0 })
     const saved = storeMocks.saveEntry.mock.calls[0][0] as Entry
     expect(saved.id).not.toBe('ex1')
+  })
+})
+
+describe('备份完整性', () => {
+  it('旧 v2 无 manifest 可还原，重复导入不复用记录 ID、媒体 ref 或旧 owner', async () => {
+    const parsed = await readBackup(backupZip({
+      entries: [makeEntry({ id: 'old', ownerId: 'other', parts: [{ type: 'audio', ref: 'x.opus', durationSec: 2 }] })],
+      media: { 'media/x.opus.bin': enc.encode('abc') },
+    }))
+    await restoreBackup(parsed)
+    await restoreBackup(parsed)
+    expect(new Set(storeMocks.saveEntry.mock.calls.map(([e]) => e.id)).size).toBe(2)
+    expect(new Set(storeMocks.saveMedia.mock.calls.map(([ref]) => ref)).size).toBe(2)
+    for (const [e] of storeMocks.saveEntry.mock.calls) expect(e.ownerId).toBeUndefined()
+  })
+
+  it('损坏 JSON 或条目结构不可当作空库导入', async () => {
+    for (const data of ['[', '[null]', '[{"id":"x","parts":"text"}]', '{}']) {
+      const zip = buildStoreZip([{ name: 'entries.json', data: enc.encode(data) }])
+      await expect(readBackup(new Blob([new Uint8Array(zip)]))).rejects.toThrow('invalid')
+    }
+    await expect(readBackup(backupZip({ entries: [makeEntry({ id: 'a' })], media: {
+      'ai.json': enc.encode('oops'),
+    } }))).rejects.toThrow('invalid')
+    expect(storeMocks.saveEntry).not.toHaveBeenCalled()
+  })
+
+  it('拒绝损坏的媒体、截断包、重名文件及同一 ref 多扩展名', async () => {
+    const file = { name: 'media/x.jpg', data: enc.encode('abcd') }
+    const zip = buildStoreZip([file])
+    expect(() => parseZip(zip.subarray(0, -1))).toThrow('invalid')
+    zip[30 + file.name.length] ^= 1
+    expect(() => parseZip(zip)).toThrow('invalid')
+    expect(() => parseZip(buildStoreZip([file, file]))).toThrow('invalid')
+    await expect(readBackup(backupZip({
+      entries: [makeEntry({ id: 'e', parts: [{ type: 'video', ref: 'x', durationSec: 0 }] })],
+      media: { 'media/x.jpg': enc.encode('one'), 'media/x.png': enc.encode('two') },
+    }))).rejects.toThrow('invalid')
+  })
+
+  it('新包图文交错、图注、尺寸和录音经过 ZIP 完整往返', async () => {
+    const parts: Entry['parts'] = [
+      { type: 'text', content: '前段' },
+      { type: 'video', ref: 'pic', durationSec: 0, mime: 'image/png', caption: '雨后', width: 1080, height: 810 },
+      { type: 'text', content: '后段' },
+      { type: 'audio', ref: 'voice', durationSec: 1, mime: 'audio/webm' },
+    ]
+    useUiStore.setState({ entries: [makeEntry({ id: 'mix', parts })] })
+    storeMocks.getMedia.mockImplementation(async (ref: string) => new Blob([ref]))
+    expect((await exportZip()).ok).toBe(true)
+    const blob = shareMocks.saved[0].blob
+    const md = dec.decode(parseZip(new Uint8Array(await blob.arrayBuffer())).get('entries/mix.md'))
+    expect(md).toMatch(/前段[\s\S]*media\/pic.png[\s\S]*雨后[\s\S]*后段[\s\S]*media\/voice.webm/)
+    const parsed = await readBackup(blob)
+    expect(parsed.entries[0].parts).toEqual(parts)
+    await restoreBackup(parsed)
+    expect(storeMocks.saveEntry.mock.calls[0][0].parts).toEqual(parts.map(p => p.type === 'text' ? p : { ...p, ref: expect.any(String) }))
+  })
+})
+
+describe('导入补件和旧包兼容', () => {
+  const original = makeEntry({ id: 'old', ownerId: 'local', parts: [
+    { type: 'audio', ref: 'voice', durationSec: 3, mime: 'audio/webm' },
+  ] })
+
+  it('仅从当前账号同条记录补齐，外部包不能指定任意本机文件', async () => {
+    useUiStore.setState({ entries: [original] })
+    storeMocks.getMedia.mockResolvedValue(new Blob(['audio']))
+    const parsed = await readBackup(backupZip({ entries: [
+      original, makeEntry({ id: 'alien', parts: [{ type: 'video', ref: 'private', durationSec: 0 }] }),
+    ] }))
+    expect(storeMocks.getMedia).toHaveBeenCalledExactlyOnceWith('voice')
+    expect(parsed).toMatchObject({ mediaCount: 1, recoveredMediaCount: 1, missingMediaCount: 1 })
+    expect(storeMocks.saveEntry).not.toHaveBeenCalled()
+    await restoreBackup(parsed)
+    expect(storeMocks.saveMedia).toHaveBeenCalledTimes(1)
+    expect(await storeMocks.saveMedia.mock.calls[0][1].text()).toBe('audio')
+  })
+
+  it('预览后切换账号中止恢复，原账号换回也不能继续', async () => {
+    const parsed = await readBackup(backupZip({ entries: [original] }))
+    setCurrentOwner('other')
+    setCurrentOwner('local')
+    await expect(restoreBackup(parsed)).rejects.toThrow('账号已切换')
+    expect(storeMocks.saveEntry).not.toHaveBeenCalled()
+  })
+
+  it('早期 CRC 表写出的 v2 可读，篡改后拒绝', async () => {
+    const data = enc.encode(JSON.stringify([original]))
+    const zip = buildStoreZip([{ name: 'entries.json', data }])
+    const view = new DataView(zip.buffer)
+    const central = view.getUint32(zip.length - 6, true)
+    let crc = 0xffffffff
+    for (const byte of data) {
+      let c = (crc ^ byte) & 255
+      for (let i = 0; i < 8; i++) if (c & 1) c = (c >>> 1) ^ 0xedb88320
+      crc = (crc >>> 8) ^ c
+    }
+    view.setUint32(14, ~crc, true)
+    view.setUint32(central + 16, ~crc, true)
+    expect((await readBackup(new Blob([new Uint8Array(zip)]))).entries).toEqual([original])
+    zip[central - 2] ^= 1
+    expect(() => parseZip(zip)).toThrow('invalid')
+  })
+
+  it('无结构数据的旧单条 v1 包不能显示恢复成功', async () => {
+    await expect(readBackup(backupZip({ omitEntriesJson: true, media: {
+      'entries/old.md': enc.encode('hello'), 'manifest.json': enc.encode('{"version":1}'),
+    } }))).rejects.toThrow('invalid')
   })
 })

@@ -1,7 +1,14 @@
+import Dexie from 'dexie'
 import { db } from '@/data/db'
-import { getCurrentOwner } from '@/app/currentOwner'
+import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
+import {
+  deleteMedia, detachAccountMedia, getMedia, indexLegacyMedia, legacyDraftKey, saveMedia, transferMedia,
+} from './ownerMedia'
 import { enqueue } from '@/app/syncOutbox'
-import { posterRefOf } from '@/domain/mediaRef'
+import { collectUnusedMedia, mediaRefs, stageMediaCleanup } from '@/app/syncMediaCleanup'
+import { getPresetCategory } from '@/domain/categoryCatalog'
+import { vaultKey } from '@/app/privateVault'
+import { TRASH_RETENTION_MS } from '@/domain/sync'
 import type { StoragePort } from '@/ports'
 import type { Aggregate, AggregateScopeType, Conversation, Draft, Entry, Memory, Reminder } from '@/domain/types'
 
@@ -32,17 +39,17 @@ async function ensureSeeded(): Promise<void> {
     const entriesEmpty = (await db.entries.count()) === 0
     if (entriesEmpty) {
       await db.entries.bulkPut(seedEntries.map(stampOwner))
-      await db.categories.bulkPut(seedCategories.map(stampOwner))
-      await db.tags.bulkPut(seedTags.map(stampOwner))
+      await db.categoriesScoped.bulkPut(seedCategories.map(stampOwner))
+      await db.tagsScoped.bulkPut(seedTags.map(stampOwner))
       await db.entryAi.bulkPut(seedEntryAi)
     } else {
       // 存量库（用户在过往阶段存过真实条目）：补灌 categories/tags/entryAi（若缺）。
       // 仅补当前 owner 缺的——避免给已登录网络账号灌入别人的种子类别。
       const owner = getCurrentOwner()
-      const cats = await db.categories.where('ownerId').equals(owner).toArray()
-      if (cats.length === 0) await db.categories.bulkPut(seedCategories.map(stampOwner))
-      const tags = await db.tags.where('ownerId').equals(owner).toArray()
-      if (tags.length === 0) await db.tags.bulkPut(seedTags.map(stampOwner))
+      const cats = await db.categoriesScoped.where('ownerId').equals(owner).toArray()
+      if (cats.length === 0) await db.categoriesScoped.bulkPut(seedCategories.map(stampOwner))
+      const tags = await db.tagsScoped.where('ownerId').equals(owner).toArray()
+      if (tags.length === 0) await db.tagsScoped.bulkPut(seedTags.map(stampOwner))
       if ((await db.entryAi.count()) === 0) await db.entryAi.bulkPut(seedEntryAi)
     }
     // aggregates/reminders 也按 owner 过滤（与上 categories/tags 一致）：owner A 已有数据时，
@@ -63,42 +70,159 @@ async function ensureSeeded(): Promise<void> {
 export async function importSampleData(): Promise<void> {
   const { seedAggregates, seedCategories, seedEntries, seedEntryAi, seedReminders, seedTags } = await import('@/data/seed')
   await db.entries.bulkPut(seedEntries.map(stampOwner))
-  await db.categories.bulkPut(seedCategories.map(stampOwner))
-  await db.tags.bulkPut(seedTags.map(stampOwner))
+  await db.categoriesScoped.bulkPut(seedCategories.map(stampOwner))
+  await db.tagsScoped.bulkPut(seedTags.map(stampOwner))
   await db.entryAi.bulkPut(seedEntryAi)
   await db.aggregates.bulkPut(seedAggregates.map(stampOwner))
   await db.reminders.bulkPut(seedReminders.map(stampOwner))
   seeded = true
 }
 
-// D5: 硬删路径（trash 永久删除 + 30 天 purge）清 OPFS 媒体 blob，免配额累积（iOS 尤甚）。
-// 软删（trashEntry）不调——恢复需要媒体。best-effort：OPFS 不支持/ref 不存在 → 静默。
-async function removeMediaForEntry(e: Entry): Promise<void> {
-  for (const p of e.parts) {
-    if (p.type !== 'audio' && p.type !== 'video') continue
-    try {
-      const root = await navigator.storage?.getDirectory?.()
-      if (root) {
-        await root.removeEntry(p.ref).catch(() => {})
-        // Q6：poster 帧（`${ref}.poster`）同步删——防硬删后 poster 孤儿泄漏配额。
-        // 无 poster 的老条目 removeEntry 拒绝，同 best-effort 吞掉。
-        await root.removeEntry(posterRefOf(p.ref)).catch(() => {})
-      }
-    } catch {
-      // OPFS unsupported — best-effort
+async function deleteSyncedEntry(owner: string, id: string, expected?: Pick<Entry, 'deletedAt' | 'updatedAt'>,
+  cutoff?: number): Promise<Entry | undefined> {
+  return db.transaction('rw', [db.entries, db.entryAi, db.reminders, db.syncOutbox, db.syncState], async () => {
+    const entry = await db.entries.get(id)
+    if (!entry || entry.ownerId !== owner) return
+    if (expected && (expected.deletedAt !== entry.deletedAt || expected.updatedAt !== entry.updatedAt)) {
+      throw new Error('Entry changed')
     }
+    if (cutoff !== undefined && (owner !== 'local' || !entry.deletedAt || !(Date.parse(entry.deletedAt) < cutoff))) return
+    const reminders = await db.reminders.where('entryId').equals(id).filter(r => r.ownerId === owner).toArray()
+    const pending = await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, 'entry', id]).first()
+    await stageMediaCleanup(owner, mediaRefs(entry.parts))
+    await db.entries.delete(id)
+    await db.entryAi.where('entryId').equals(id).delete()
+    await db.reminders.bulkDelete(reminders.map(r => r.id))
+    // Never send child tombstones separately: a rejected parent must leave
+    // its reminders and original media intact, even across a batch boundary.
+    for (const r of reminders) await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, 'reminder', r.id]).delete()
+    if (owner === 'local') {
+      if (pending?.seq !== undefined) await db.syncOutbox.delete(pending.seq)
+    } else {
+      await enqueue(owner, 'entry', id, { tombstone: true, removal: {
+        deleteMode: 'permanent', trashedAt: entry.deletedAt ?? entry.updatedAt, expectedUpdatedAt: entry.updatedAt,
+        baseUpdatedAt: entry.deletedAt ? pending?.baseUpdatedAt : (pending?.baseUpdatedAt ?? entry.updatedAt),
+      } })
+    }
+    return entry
+  })
+}
+
+async function recoverableLegacyDrafts() {
+  const rows = await db.table<Omit<Draft, 'id'> & { id: string | number }, string | number>('drafts').toArray()
+  const recovery = []
+  for (const row of rows) {
+    if (row.ownerId || !Array.isArray(row.parts) || !row.parts.length || !row.parts.every((part) => part && (
+      (part.type === 'text' && typeof part.content === 'string') ||
+      ((part.type === 'audio' || part.type === 'video') && typeof part.ref === 'string')
+    ))) continue
+    if (!await db.syncState.get(legacyDraftKey(row.id))) recovery.push(row)
   }
+  return recovery
 }
 
 export const dexieStorage: StoragePort = {
+  async noteTransaction(work) {
+    const revision = getOwnerRevision()
+    const check = () => {
+      if (getOwnerRevision() !== revision) throw new DOMException('Account changed', 'AbortError')
+    }
+    await ensureSeeded()
+    await indexLegacyMedia()
+    check()
+    const owner = getCurrentOwner()
+    const result = await db.transaction('rw', [
+      db.entries, db.entryAi, db.categoriesScoped, db.aggregates, db.conversations, db.syncOutbox, db.embeddings, db.syncState,
+    ], async () => {
+      check()
+      const result = await work()
+      check()
+      return result
+    })
+    if (owner === 'local') await collectUnusedMedia(owner, dexieStorage)
+    return result
+  },
+  async invalidateEmbedding(entryId) {
+    const owner = getCurrentOwner()
+    await db.transaction('rw', db.embeddings, async () => {
+      if ((await db.embeddings.get(entryId))?.ownerId === owner) await db.embeddings.delete(entryId)
+    })
+  },
+  async removeManualAnalysis(entryId, id) {
+    const owner = getCurrentOwner()
+    await db.transaction('rw', db.entries, db.entryAi, db.syncOutbox, async () => {
+      const ai = await db.entryAi.get(id)
+      if (ai?.entryId !== entryId || ai.modelUsed !== 'manual' ||
+          (await db.entries.get(entryId))?.ownerId !== owner) throw new Error('Analysis unavailable')
+      await db.entryAi.delete(id)
+      await enqueue(owner, 'entry', entryId)
+    })
+  },
+  async removeUnusedCategory(slug, label, createdAt) {
+    const owner = getCurrentOwner()
+    return db.transaction('rw', [db.entries, db.entryAi, db.categoriesScoped, db.syncOutbox, db.syncState], async () => {
+      const row = await db.categoriesScoped.get([owner, slug])
+      if (!row || row.label !== label || row.createdAt !== createdAt ||
+          row.aliases.length || row.usageCount || row.accent) return false
+      // Keep a category once it may be in use on another device.
+      if (owner !== 'local' && !await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, 'category', slug]).count()) return false
+      // Include the trash. Ignore superseded historical analyses.
+      const ids = await db.entries.where('ownerId').equals(owner).primaryKeys()
+      const matches = await db.entryAi.where('entryId').anyOf(ids).filter(ai => ai.category === slug).toArray()
+      for (const id of new Set(matches.map(ai => ai.entryId))) {
+        if ((await dexieStorage.getEntryAi(id))?.category === slug) return false
+      }
+      if (owner !== getCurrentOwner()) return false
+      await dexieStorage.deleteCategory(slug)
+      return true
+    })
+  },
+  async getAnalysisVersion(entryId, id) {
+    const owner = getCurrentOwner()
+    return db.transaction('r', db.entries, db.entryAi, async () => {
+      const ai = await db.entryAi.get(id)
+      if (ai?.entryId === entryId && (await db.entries.get(entryId))?.ownerId === owner) return ai
+      return undefined
+    })
+  },
   async listEntries() {
     await ensureSeeded()
     const owner = getCurrentOwner()
     const all = await db.entries.where('ownerId').equals(owner).toArray()
-    // Wave 4: trashed entries (deletedAt set) live in the trash view, not the main list.
-    const active = all.filter((e) => !e.deletedAt)
+    // Wave 4: trashed entries (deletedAt set) and private entries (privateAt set) stay out of the main feed.
+    const active = all.filter((e) => !e.deletedAt && !e.privateAt)
     // 跨 +08:00 / Z ISO 必须用时序比较，字符串序非时序（见 D4）。
     return active.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+  },
+  async listPrivateEntries() {
+    await ensureSeeded()
+    const owner = getCurrentOwner()
+    const all = await db.entries.where('ownerId').equals(owner).toArray()
+    const items = all.filter((e) => !e.deletedAt && !!e.privateAt)
+    return items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+  },
+  async countPrivateEntries() {
+    await ensureSeeded()
+    const owner = getCurrentOwner()
+    const all = await db.entries.where('ownerId').equals(owner).toArray()
+    return all.filter((e) => !e.deletedAt && !!e.privateAt).length
+  },
+  async setEntryPrivate(id: string, isPrivate: boolean) {
+    const owner = getCurrentOwner()
+    return db.transaction('rw', [db.entries, db.embeddings, db.syncOutbox], async () => {
+      const e = await db.entries.get(id)
+      if (!e || e.ownerId !== owner || e.deletedAt) return undefined
+      if (Boolean(e.privateAt) === isPrivate) return e
+      const updatedAt = new Date(Math.max(Date.now(), (Date.parse(e.updatedAt) || 0) + 1)).toISOString()
+      const next: Entry = { ...e, updatedAt, privateAt: isPrivate ? updatedAt : undefined }
+      await db.entries.put(next)
+      if (isPrivate) {
+        const emb = await db.embeddings.get(id)
+        if (emb?.ownerId === owner) await db.embeddings.delete(id)
+      }
+      await enqueue(owner, 'entry', id, { baseUpdatedAt: e.updatedAt })
+      return next
+    })
   },
   async getEntry(id) {
     await ensureSeeded()
@@ -110,13 +234,27 @@ export const dexieStorage: StoragePort = {
   },
   async saveEntry(entry) {
     // 强制盖章当前 owner——防调用方漏传或构造时用错 owner。
-    await db.entries.put({ ...entry, ownerId: getCurrentOwner() })
-    await enqueue(getCurrentOwner(), 'entry', entry.id)
+    const owner = getCurrentOwner()
+    if (!Dexie.currentTransaction) await indexLegacyMedia()
+    const removed = await db.transaction('rw', db.entries, db.syncOutbox, db.syncState, async () => {
+      const existing = await db.entries.get(entry.id)
+      if (existing && existing.ownerId !== owner) throw new Error('Entry belongs to another account')
+      const kept = mediaRefs(entry.parts)
+      const lost = [...mediaRefs(existing?.parts ?? [])].filter(ref => !kept.has(ref))
+      await stageMediaCleanup(owner, lost)
+      await db.entries.put({ ...entry, ownerId: owner })
+      await enqueue(owner, 'entry', entry.id, { baseUpdatedAt: existing?.updatedAt })
+      return lost.length
+    })
+    if (removed && owner === 'local' && !Dexie.currentTransaction) await collectUnusedMedia(owner, dexieStorage)
   },
   async getEntryAi(entryId) {
+    const owner = getCurrentOwner()
     await ensureSeeded()
-    // EntryAi 不分区（无 ownerId）：其可见性由所属 Entry 的 owner 把关（getEntry 已校验）。
-    const rows = await db.entryAi.where('entryId').equals(entryId).toArray()
+    const rows = await db.transaction('r', db.entries, db.entryAi, async () => {
+      if ((await db.entries.get(entryId))?.ownerId !== owner) return []
+      return db.entryAi.where('entryId').equals(entryId).toArray()
+    })
     if (rows.length === 0) return undefined
     // D1: 严格 > 在等版本上随机取（Dexie toArray 主键序）。改 >= + createdAt tie-break，
     // 始终返回最高版本 + 最新创建的 EntryAi。配合 openAiCompatLlm.classify 版本递增，重处理不再返过期 AI。
@@ -126,26 +264,51 @@ export const dexieStorage: StoragePort = {
     })
   },
   async saveEntryAi(ai) {
-    await db.entryAi.put(ai)
-    await enqueue(getCurrentOwner(), 'entry', ai.entryId)
+    const owner = getCurrentOwner()
+    await db.transaction('rw', db.entries, db.entryAi, db.syncOutbox, async () => {
+      if ((await db.entries.get(ai.entryId))?.ownerId !== owner) throw new Error('Entry unavailable')
+      const existing = await db.entryAi.get(ai.id)
+      if (existing && existing.entryId !== ai.entryId) throw new Error('Analysis belongs to another entry')
+      await db.entryAi.put(ai)
+      await enqueue(owner, 'entry', ai.entryId)
+    })
   },
   async listCategories() {
     await ensureSeeded()
     const owner = getCurrentOwner()
-    return db.categories.where('ownerId').equals(owner).toArray()
+    return db.categoriesScoped.where('ownerId').equals(owner).toArray()
+  },
+  async listSuppressedCategorySlugs() {
+    const owner = getCurrentOwner()
+    const key = `suppressedCategories:${owner}`
+    const row = await db.syncState.get(key)
+    return Array.isArray(row?.value) ? row.value.filter((item): item is string => typeof item === 'string') : []
   },
   async saveCategory(cat) {
-    await db.categories.put({ ...cat, ownerId: getCurrentOwner() })
-    await enqueue(getCurrentOwner(), 'category', cat.slug)
+    const owner = getCurrentOwner()
+    const suppressKey = `suppressedCategories:${owner}`
+    await db.transaction('rw', db.categoriesScoped, db.syncOutbox, db.syncState, async () => {
+      await db.categoriesScoped.put({ ...cat, ownerId: owner })
+      await enqueue(owner, 'category', cat.slug)
+      const suppressedRow = await db.syncState.get(suppressKey)
+      if (Array.isArray(suppressedRow?.value) && suppressedRow.value.includes(cat.slug)) {
+        const remaining = suppressedRow.value.filter((item): item is string => typeof item === 'string' && item !== cat.slug)
+        if (remaining.length > 0) await db.syncState.put({ key: suppressKey, value: remaining })
+        else await db.syncState.delete(suppressKey)
+      }
+    })
   },
   async listTags() {
     await ensureSeeded()
     const owner = getCurrentOwner()
-    return db.tags.where('ownerId').equals(owner).toArray()
+    return db.tagsScoped.where('ownerId').equals(owner).toArray()
   },
   async saveTag(tag) {
-    await db.tags.put({ ...tag, ownerId: getCurrentOwner() })
-    await enqueue(getCurrentOwner(), 'tag', tag.slug)
+    const owner = getCurrentOwner()
+    await db.transaction('rw', db.tagsScoped, db.syncOutbox, async () => {
+      await db.tagsScoped.put({ ...tag, ownerId: owner })
+      await enqueue(owner, 'tag', tag.slug)
+    })
   },
   async listAggregates() {
     await ensureSeeded()
@@ -180,46 +343,20 @@ export const dexieStorage: StoragePort = {
     // Upsert the single settings row at fixed key 1 (++id never fires — explicit key).
     await db.settings.put(s, 1)
   },
-  async saveMedia(ref, blob) {
-    // OPFS (PRD §7.2). A2 de-risk: does the browser persist media locally (iOS 尤甚)?
-    // Graceful degradation: OPFS unsupported → no-op (transcript still shows; replay lost).
-    try {
-      const root = await navigator.storage?.getDirectory?.()
-      if (!root) return
-      const handle = await root.getFileHandle(ref, { create: true })
-      const writable = await handle.createWritable()
-      await writable.write(blob)
-      await writable.close()
-    } catch (e) {
-      console.error('[dexieStorage] saveMedia failed', e)
-    }
-  },
-  async getMedia(ref) {
-    try {
-      const root = await navigator.storage?.getDirectory?.()
-      if (!root) return undefined
-      const handle = await root.getFileHandle(ref)
-      const file = await handle.getFile()
-      return file
-    } catch {
-      return undefined // not found (seed parts) or OPFS unsupported
-    }
-  },
-  async deleteMedia(ref: string): Promise<void> {
-    try {
-      const root = await navigator.storage?.getDirectory?.()
-      if (!root) return
-      await root.removeEntry(ref)
-    } catch {
-      // OPFS unsupported / ref absent — best-effort
-    }
-  },
+  saveMedia,
+  getMedia,
+  deleteMedia,
   async listReminders(): Promise<Reminder[]> {
     await ensureSeeded()
     const owner = getCurrentOwner()
-    const all = await db.reminders.where('ownerId').equals(owner).toArray()
+    const [all, entries] = await Promise.all([
+      db.reminders.where('ownerId').equals(owner).toArray(),
+      db.entries.where('ownerId').equals(owner).toArray(),
+    ])
+    const privateIds = new Set(entries.filter((e) => !e.deletedAt && !!e.privateAt).map((e) => e.id))
+    const visible = all.filter((r) => !r.entryId || !privateIds.has(r.entryId))
     // Earliest due first — pending reminders surface to top; missed naturally fall below.
-    return all.sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime())
+    return visible.sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime())
   },
   async getReminder(id: string): Promise<Reminder | undefined> {
     await ensureSeeded()
@@ -229,60 +366,134 @@ export const dexieStorage: StoragePort = {
     return r
   },
   async saveReminder(r: Reminder): Promise<void> {
-    await db.reminders.put({ ...r, ownerId: getCurrentOwner() })
-    await enqueue(getCurrentOwner(), 'reminder', r.id)
+    const owner = getCurrentOwner()
+    await db.transaction('rw', db.reminders, db.syncOutbox, async () => {
+      await db.reminders.put({ ...r, ownerId: owner })
+      await enqueue(owner, 'reminder', r.id)
+    })
   },
   async deleteReminder(id: string): Promise<void> {
     const owner = getCurrentOwner()
-    const r = await db.reminders.get(id)
-    // 仅删当前 owner 的——防跨账号 slug/id 误删（防御性，store 调用链已按 owner 过滤）。
-    if (!r || r.ownerId !== owner) return
-    await db.reminders.delete(id)
-    await enqueue(owner, 'reminder', id, { tombstone: true })
+    await db.transaction('rw', db.reminders, db.syncOutbox, async () => {
+      const r = await db.reminders.get(id)
+      // 仅删当前 owner 的——防跨账号 slug/id 误删（防御性，store 调用链已按 owner 过滤）。
+      if (!r || r.ownerId !== owner) return
+      await db.reminders.delete(id)
+      await enqueue(owner, 'reminder', id, { tombstone: true, standalone: true })
+    })
   },
   async deleteCategory(slug: string): Promise<void> {
     const owner = getCurrentOwner()
-    const c = await db.categories.get(slug)
-    if (!c || c.ownerId !== owner) return
-    await db.categories.delete(slug)
-    await enqueue(owner, 'category', slug, { tombstone: true })
+    const suppressKey = `suppressedCategories:${owner}`
+    await db.transaction('rw', db.categoriesScoped, db.syncOutbox, db.syncState, async () => {
+      const c = await db.categoriesScoped.get([owner, slug])
+      if (!c || c.ownerId !== owner) return
+      await db.categoriesScoped.delete([owner, slug])
+      await enqueue(owner, 'category', slug, { tombstone: true })
+      if (getPresetCategory(slug)) {
+        const suppressedRow = await db.syncState.get(suppressKey)
+        const list = Array.isArray(suppressedRow?.value)
+          ? suppressedRow.value.filter((item): item is string => typeof item === 'string')
+          : []
+        if (!list.includes(slug)) {
+          await db.syncState.put({ key: suppressKey, value: [...list, slug] })
+        }
+      }
+    })
   },
-  async deleteEntry(id: string): Promise<void> {
-    // D5: 先取 entry 清 OPFS 媒体，再删 Dexie 行 + 级联 AI/reminders。
-    // 账号分区：仅删当前 owner 的条目；跨账号 id 直删防护。
-    // 云端同步级联：reminders 与媒体是独立同步行，各自的 tombstone 需显式入队。
+  async deleteEntry(id, expected) {
     const owner = getCurrentOwner()
-    const e = await db.entries.get(id)
-    if (!e || e.ownerId !== owner) return
-    const cascadedReminders = await db.reminders.where('entryId').equals(id).toArray()
-    const mediaRefs = e.parts.filter((p) => p.type !== 'text').map((p) => p.ref)
-    await removeMediaForEntry(e)
-    await db.entries.delete(id)
-    await db.entryAi.where('entryId').equals(id).delete()
-    await db.reminders.where('entryId').equals(id).delete()
-    await enqueue(owner, 'entry', id, { tombstone: true })
-    for (const r of cascadedReminders) await enqueue(owner, 'reminder', r.id, { tombstone: true })
-    for (const ref of mediaRefs) await enqueue(owner, 'media', ref, { tombstone: true })
+    await indexLegacyMedia()
+    const removed = await deleteSyncedEntry(owner, id, expected)
+    if (removed && owner === 'local') await collectUnusedMedia(owner, dexieStorage)
   },
-  async saveDraft(d: Draft): Promise<void> {
-    // Wave 4: multi-row. d.id is string; put by keyPath (no explicit key).
-    // drafts 不分区（设备级草稿，不绑账号）。
-    await db.drafts.put(d)
-    await enqueue(getCurrentOwner(), 'draft', d.id)
+  async saveDraft(d, resumedUpdatedAt) {
+    const owner = getCurrentOwner()
+    await indexLegacyMedia()
+    const result = await db.transaction('rw', db.ownedDrafts, db.syncOutbox, db.syncState, async () => {
+      const prior = await db.ownedDrafts.get([owner, d.id])
+      const saved = { ...d, ownerId: owner }
+      // Check the editor's snapshot inside this write transaction. A remote
+      // replacement or removal must not be overwritten or scheduled for GC.
+      if (resumedUpdatedAt !== undefined && prior?.updatedAt !== resumedUpdatedAt) {
+        saved.id = `draft-${crypto.randomUUID()}`
+        saved.createdAt = saved.updatedAt
+        await db.ownedDrafts.add(saved)
+        await enqueue(owner, 'draft', saved.id)
+        return { saved, preserved: prior }
+      }
+      if (prior) {
+        if (Date.parse(saved.updatedAt) <= Date.parse(prior.updatedAt)) {
+          saved.updatedAt = new Date(Date.parse(prior.updatedAt) + 1).toISOString()
+        }
+        const kept = mediaRefs(d.parts)
+        await stageMediaCleanup(owner, [...mediaRefs(prior.parts)].filter(ref => !kept.has(ref)))
+      }
+      await db.ownedDrafts.put(saved)
+      await enqueue(owner, 'draft', saved.id, { baseUpdatedAt: prior?.updatedAt })
+      return { saved }
+    })
+    if (owner === 'local') await collectUnusedMedia(owner, dexieStorage)
+    return result
   },
   async listDrafts(): Promise<Draft[]> {
     await ensureSeeded()
-    const all = await db.drafts.toArray()
+    const owner = getCurrentOwner()
+    const all = await db.ownedDrafts.where('ownerId').equals(owner).toArray()
     // 最近更新在上 — 草稿视图倒序。
     return all.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
   },
   async getDraft(id: string): Promise<Draft | undefined> {
     await ensureSeeded()
-    return db.drafts.get(id)
+    return db.ownedDrafts.get([getCurrentOwner(), id])
   },
-  async deleteDraft(id: string): Promise<void> {
-    await db.drafts.delete(id)
-    await enqueue(getCurrentOwner(), 'draft', id, { tombstone: true })
+  async deleteDraft(id, expectedUpdatedAt) {
+    const owner = getCurrentOwner()
+    await indexLegacyMedia()
+    await db.transaction('rw', db.ownedDrafts, db.syncOutbox, db.syncState, async () => {
+      const draft = await db.ownedDrafts.get([owner, id])
+      if (!draft) return
+      if (expectedUpdatedAt && expectedUpdatedAt !== draft.updatedAt) throw new Error('Draft changed')
+      const pending = await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, 'draft', id]).first()
+      await stageMediaCleanup(owner, mediaRefs(draft.parts))
+      await db.ownedDrafts.delete([owner, id])
+      if (owner === 'local') {
+        if (pending?.seq !== undefined) await db.syncOutbox.delete(pending.seq)
+      } else {
+        await enqueue(owner, 'draft', id, { tombstone: true, removal: {
+          deleteMode: 'discard', expectedUpdatedAt: draft.updatedAt, baseUpdatedAt: pending?.baseUpdatedAt,
+        } })
+      }
+    })
+    if (owner === 'local') await collectUnusedMedia(owner, dexieStorage)
+  },
+  async countLegacyDrafts() {
+    const revision = getOwnerRevision()
+    if (getCurrentOwner() !== 'local') return 0
+    const rows = await db.transaction('r', db.drafts, db.syncState, recoverableLegacyDrafts)
+    return revision === getOwnerRevision() ? rows.length : 0
+  },
+  async recoverLegacyDrafts() {
+    const revision = getOwnerRevision()
+    const check = () => {
+      if (getCurrentOwner() !== 'local' || getOwnerRevision() !== revision) throw new DOMException('Account changed', 'AbortError')
+    }
+    check()
+    await indexLegacyMedia()
+    return db.transaction('rw', [db.drafts, db.ownedDrafts, db.entries, db.syncState, db.syncMedia], async () => {
+      check()
+      const rows = await recoverableLegacyDrafts()
+      const moveParts = await transferMedia(null, 'local', rows)
+      for (const row of rows) {
+        const id = crypto.randomUUID()
+        const updatedAt = Number.isFinite(Date.parse(row.updatedAt)) ? row.updatedAt : new Date().toISOString()
+        const createdAt = Number.isFinite(Date.parse(row.createdAt)) ? row.createdAt : updatedAt
+        await db.ownedDrafts.add({ ...row, id, ownerId: 'local', parts: moveParts(row.parts), createdAt, updatedAt })
+        await db.syncState.add({ key: legacyDraftKey(row.id), value: id })
+      }
+      check()
+      return rows.length
+    })
   },
   async listTrashed(): Promise<Entry[]> {
     await ensureSeeded()
@@ -292,45 +503,49 @@ export const dexieStorage: StoragePort = {
     const trashed = all.filter((e) => e.deletedAt)
     return trashed.sort((a, b) => new Date(b.deletedAt!).getTime() - new Date(a.deletedAt!).getTime())
   },
-  async trashEntry(id: string): Promise<void> {
+  async trashEntry(id: string) {
     const owner = getCurrentOwner()
-    const e = await db.entries.get(id)
-    if (!e || e.ownerId !== owner) return
-    await db.entries.put({ ...e, deletedAt: new Date().toISOString() })
-    // 软删=可恢复的更新（payload 带 deletedAt 字段），非 tombstone。
-    await enqueue(owner, 'entry', id)
+    return db.transaction('rw', db.entries, db.syncOutbox, async () => {
+      const e = await db.entries.get(id)
+      if (!e || e.ownerId !== owner) return
+      const updatedAt = new Date(Math.max(Date.now(), (Date.parse(e.updatedAt) || 0) + 1)).toISOString()
+      const next = { ...e, updatedAt, deletedAt: updatedAt }
+      await db.entries.put(next)
+      // 软删=可恢复的更新（payload 带 deletedAt 字段），非 tombstone。
+      await enqueue(owner, 'entry', id, { baseUpdatedAt: e.updatedAt })
+      return next
+    })
   },
-  async recoverEntry(id: string): Promise<void> {
+  async recoverEntry(id: string) {
     const owner = getCurrentOwner()
-    const e = await db.entries.get(id)
-    if (!e || e.ownerId !== owner || !e.deletedAt) return
-    // undefined props are dropped by structured clone → deletedAt absent on next read.
-    await db.entries.put({ ...e, deletedAt: undefined })
-    await enqueue(owner, 'entry', id)
+    return db.transaction('rw', db.entries, db.syncOutbox, async () => {
+      const e = await db.entries.get(id)
+      if (!e || e.ownerId !== owner || !e.deletedAt) return
+      const updatedAt = new Date(Math.max(Date.now(), (Date.parse(e.updatedAt) || 0) + 1)).toISOString()
+      const next = { ...e, updatedAt, deletedAt: undefined }
+      await db.entries.put(next)
+      await enqueue(owner, 'entry', id, { baseUpdatedAt: e.updatedAt })
+      return next
+    })
   },
   async purgeExpired(): Promise<number> {
-    // 30-day window: entries trashed before cutoff are hard-deleted (+ cascade AI + reminders).
-    // 仅清当前 owner 的过期回收项。
-    // 云端同步级联：同 deleteEntry，entry/reminder/media 三类 tombstone 入队。
+    // Network partitions retain the complete record until a successful pull
+    // observes the server's conditional expiry, including while sync is off.
     const owner = getCurrentOwner()
-    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000
+    if (owner !== 'local') return 0
+    await indexLegacyMedia()
+    const cutoff = Date.now() - TRASH_RETENTION_MS
     const all = await db.entries.where('ownerId').equals(owner).toArray()
     const expired = all.filter((e) => e.deletedAt && new Date(e.deletedAt).getTime() < cutoff)
+    let purged = 0
     for (const e of expired) {
-      const cascadedReminders = await db.reminders.where('entryId').equals(e.id).toArray()
-      const mediaRefs = e.parts.filter((p) => p.type !== 'text').map((p) => p.ref)
-      await removeMediaForEntry(e)
-      await db.entries.delete(e.id)
-      await db.entryAi.where('entryId').equals(e.id).delete()
-      await db.reminders.where('entryId').equals(e.id).delete()
-      await enqueue(owner, 'entry', e.id, { tombstone: true })
-      for (const r of cascadedReminders) await enqueue(owner, 'reminder', r.id, { tombstone: true })
-      for (const ref of mediaRefs) await enqueue(owner, 'media', ref, { tombstone: true })
+      const removed = await deleteSyncedEntry(owner, e.id, undefined, cutoff)
+      if (removed) purged++
     }
-    return expired.length
+    await collectUnusedMedia(owner, dexieStorage)
+    return purged
   },
-  // AI Chat · conversations (docs/design/ai-chat-impl-plan.md §3)。MVP 单会话 id=1，
-  // messages 内嵌数组——saveConversation 整体覆写（无 message 级 diff，简单优先）。
+  // 消息存储在会话内。异步写入在同一个事务里读取最新状态、合并所改消息。
   // 账号分区：conversations 加 ownerId，按当前 owner 过滤/盖章。
   async listConversations(): Promise<Conversation[]> {
     const owner = getCurrentOwner()
@@ -344,14 +559,43 @@ export const dexieStorage: StoragePort = {
     if (!c || c.ownerId !== owner) return undefined
     return c
   },
-  async saveConversation(c: Conversation): Promise<void> {
-    await db.conversations.put({ ...c, ownerId: getCurrentOwner() })
+  async saveConversation(c: Conversation, patch?: { updateOnly: true; messageIds: string[] }): Promise<void> {
+    const revision = getOwnerRevision()
+    const owner = getCurrentOwner()
+    if (c.ownerId && c.ownerId !== owner) throw new DOMException('Account changed', 'AbortError')
+    await db.transaction('rw', db.conversations, async () => {
+      const prior = await db.conversations.get(c.id)
+      if (revision !== getOwnerRevision() || (prior && prior.ownerId !== owner)) {
+        throw new DOMException('Account changed', 'AbortError')
+      }
+      if (!patch) {
+        await db.conversations.put({ ...c, ownerId: owner })
+        return
+      }
+      // Another tab may have deleted the conversation while an answer was in flight.
+      if (!prior) throw new DOMException('Conversation removed', 'NotFoundError')
+      if (!patch.messageIds.length) {
+        if ((c.summarizedCount ?? 0) > (prior.summarizedCount ?? 0)) {
+          await db.conversations.put({ ...prior, rollingSummary: c.rollingSummary, summarizedCount: c.summarizedCount })
+        }
+        return
+      }
+      const changes = new Map(c.messages.filter(m => patch.messageIds.includes(m.id)).map(m => [m.id, m]))
+      const messages = prior.messages.map(m => {
+        const next = changes.get(m.id)
+        changes.delete(m.id)
+        return next ?? m
+      })
+      messages.push(...changes.values())
+      await db.conversations.put({ ...prior, messages, updatedAt: prior.updatedAt > c.updatedAt ? prior.updatedAt : c.updatedAt })
+    })
   },
   async deleteConversation(id: string): Promise<void> {
     const owner = getCurrentOwner()
-    const c = await db.conversations.get(id)
-    if (!c || c.ownerId !== owner) return
-    await db.conversations.delete(id)
+    await db.transaction('rw', db.conversations, async () => {
+      const c = await db.conversations.get(id)
+      if (c?.ownerId === owner) await db.conversations.delete(id)
+    })
   },
   // AI 记忆（2026-07-22）：用户明确记忆/偏好，classify 与 answerChat 注入 prompt。
   // 分区语义同 reminders：list 按 getCurrentOwner 过滤、save 强制盖章、delete 先 get 验 owner。
@@ -366,7 +610,16 @@ export const dexieStorage: StoragePort = {
     return opts?.activeOnly ? sorted.filter((m) => m.enabled && !m.archivedAt) : sorted
   },
   async saveMemory(m: Memory): Promise<void> {
-    await db.memories.put({ ...m, ownerId: getCurrentOwner() })
+    const revision = getOwnerRevision()
+    const owner = getCurrentOwner()
+    if (m.ownerId && m.ownerId !== owner) throw new DOMException('Account changed', 'AbortError')
+    await db.transaction('rw', db.memories, async () => {
+      const prior = await db.memories.get(m.id)
+      if (revision !== getOwnerRevision() || (prior && prior.ownerId !== owner)) {
+        throw new DOMException('Account changed', 'AbortError')
+      }
+      await db.memories.put({ ...m, ownerId: owner })
+    })
   },
   async deleteMemory(id: string): Promise<void> {
     const owner = getCurrentOwner()
@@ -375,32 +628,118 @@ export const dexieStorage: StoragePort = {
     if (!m || m.ownerId !== owner) return
     await db.memories.delete(id)
   },
-  // 账号分区 · 收养 local 数据。login/register 成功后 accountStore 调用：
-  // 把 6 张分区表里 ownerId==='local' 的行全部改盖为 accountId，让未登录期间记的数据
-  // 归属首次登录的网络账号（单用户手机语义）。entryAi/drafts/settings 不参与（无 ownerId）。
-  // 单事务保证原子性——要么全部收养，要么不动。
+  // Move only local rows, with their outbox changes in the same transaction.
   async adoptLocal(accountId: string): Promise<void> {
-    await db.transaction('rw', [db.entries, db.categories, db.tags, db.aggregates, db.reminders, db.conversations, db.memories], async () => {
-      await db.entries.where('ownerId').equals('local').modify({ ownerId: accountId })
-      await db.categories.where('ownerId').equals('local').modify({ ownerId: accountId })
-      await db.tags.where('ownerId').equals('local').modify({ ownerId: accountId })
+    const caller = getCurrentOwner()
+    const revision = getOwnerRevision()
+    const check = () => {
+      if (revision !== getOwnerRevision() || (caller !== 'local' && caller !== accountId)) {
+        throw new DOMException('Account changed', 'AbortError')
+      }
+    }
+    if (accountId === 'local') return
+    check()
+    await indexLegacyMedia()
+    await db.transaction('rw', [db.entries, db.categoriesScoped, db.tagsScoped, db.ownedDrafts,
+      db.aggregates, db.reminders, db.conversations, db.memories, db.embeddings, db.syncOutbox,
+      db.syncState, db.syncMedia], async () => {
+      check()
+      const moved = async (kind: 'entry' | 'category' | 'tag' | 'reminder' | 'draft', id: string, targetId = id) => {
+        await db.syncOutbox.where('[ownerId+kind+id]').equals(['local', kind, id]).delete()
+        await enqueue(accountId, kind, targetId)
+      }
+      const entries = await db.entries.where('ownerId').equals('local').toArray()
+      const drafts = await db.ownedDrafts.where('ownerId').equals('local').toArray()
+      const moveParts = await transferMedia('local', accountId, [...entries, ...drafts])
+      for (const row of entries) {
+        await db.entries.put({ ...row, ownerId: accountId, parts: moveParts(row.parts) })
+        await moved('entry', row.id)
+      }
+      for (const row of await db.reminders.where('ownerId').equals('local').toArray()) {
+        await db.reminders.put({ ...row, ownerId: accountId })
+        await moved('reminder', row.id)
+      }
+      for (const row of await db.categoriesScoped.where('ownerId').equals('local').toArray()) {
+        const existing = await db.categoriesScoped.get([accountId, row.slug])
+        const next = existing ? {
+          ...existing,
+          aliases: [...new Set([...existing.aliases, ...row.aliases, ...(row.label === existing.label ? [] : [row.label])])],
+          usageCount: existing.usageCount + row.usageCount,
+        } : row
+        await db.categoriesScoped.put({ ...next, ownerId: accountId })
+        await db.categoriesScoped.delete(['local', row.slug])
+        await moved('category', row.slug)
+      }
+      for (const row of await db.tagsScoped.where('ownerId').equals('local').toArray()) {
+        const existing = await db.tagsScoped.get([accountId, row.slug])
+        const next = existing ? { ...existing, usageCount: existing.usageCount + row.usageCount } : row
+        await db.tagsScoped.put({ ...next, ownerId: accountId })
+        await db.tagsScoped.delete(['local', row.slug])
+        await moved('tag', row.slug)
+      }
+      for (const row of drafts) {
+        const id = await db.ownedDrafts.get([accountId, row.id]) ? crypto.randomUUID() : row.id
+        await db.ownedDrafts.put({ ...row, id, ownerId: accountId, parts: moveParts(row.parts) })
+        await db.ownedDrafts.delete(['local', row.id])
+        await moved('draft', row.id, id)
+      }
       await db.aggregates.where('ownerId').equals('local').modify({ ownerId: accountId })
-      await db.reminders.where('ownerId').equals('local').modify({ ownerId: accountId })
       await db.conversations.where('ownerId').equals('local').modify({ ownerId: accountId })
       await db.memories.where('ownerId').equals('local').modify({ ownerId: accountId })
+      await db.embeddings.where('ownerId').equals('local').modify({ ownerId: accountId })
+      const localSuppressed = await db.syncState.get('suppressedCategories:local')
+      if (Array.isArray(localSuppressed?.value) && localSuppressed.value.length > 0) {
+        const accountKey = `suppressedCategories:${accountId}`
+        const existingSuppressed = await db.syncState.get(accountKey)
+        const merged = [
+          ...new Set([
+            ...(Array.isArray(existingSuppressed?.value) ? existingSuppressed.value : []),
+            ...localSuppressed.value,
+          ].filter((item): item is string => typeof item === 'string')),
+        ]
+        await db.syncState.put({ key: accountKey, value: merged })
+        await db.syncState.delete('suppressedCategories:local')
+      }
+      const localVault = await db.syncState.get(vaultKey('local'))
+      if (localVault && !(await db.syncState.get(vaultKey(accountId)))) {
+        await db.syncState.put({ key: vaultKey(accountId), value: localVault.value })
+        await db.syncState.delete(vaultKey('local'))
+      }
+      check()
     })
-    // 收养的行需同步：全量入队该账号的 entries/categories/tags/reminders。
-    // 幂等——flush 时现组 payload，LWW 服务端去重。
-    // trashed 条目（deletedAt 非空）入队非 tombstone——payload 带 deletedAt 字段即可（软删可恢复）。
-    const [ents, cats, tgs, rems] = await Promise.all([
-      db.entries.where('ownerId').equals(accountId).toArray(),
-      db.categories.where('ownerId').equals(accountId).toArray(),
-      db.tags.where('ownerId').equals(accountId).toArray(),
-      db.reminders.where('ownerId').equals(accountId).toArray(),
-    ])
-    for (const e of ents) await enqueue(accountId, 'entry', e.id)
-    for (const c of cats) await enqueue(accountId, 'category', c.slug)
-    for (const t of tgs) await enqueue(accountId, 'tag', t.slug)
-    for (const r of rems) await enqueue(accountId, 'reminder', r.id)
+  },
+  async removeAccountData(accountId: string): Promise<void> {
+    if (!accountId || accountId === 'local') throw new Error('Network account required')
+    await indexLegacyMedia()
+    const cleanup = await db.transaction('rw', [db.entries, db.entryAi, db.categoriesScoped, db.tagsScoped,
+      db.categories, db.tags, db.ownedDrafts, db.drafts, db.aggregates, db.reminders,
+      db.conversations, db.memories, db.embeddings, db.syncOutbox, db.syncMedia, db.syncState], async () => {
+      const entryIds = await db.entries.where('ownerId').equals(accountId).primaryKeys()
+      if (entryIds.length) await db.entryAi.where('entryId').anyOf(entryIds).delete()
+      await db.entries.where('ownerId').equals(accountId).delete()
+      await db.categoriesScoped.where('ownerId').equals(accountId).delete()
+      await db.tagsScoped.where('ownerId').equals(accountId).delete()
+      await db.categories.where('ownerId').equals(accountId).delete()
+      await db.tags.where('ownerId').equals(accountId).delete()
+      await db.ownedDrafts.where('ownerId').equals(accountId).delete()
+      await db.drafts.filter((draft) => draft.ownerId === accountId).delete()
+      await db.aggregates.where('ownerId').equals(accountId).delete()
+      await db.reminders.where('ownerId').equals(accountId).delete()
+      await db.conversations.where('ownerId').equals(accountId).delete()
+      await db.memories.where('ownerId').equals(accountId).delete()
+      await db.embeddings.where('ownerId').equals(accountId).delete()
+      await db.syncOutbox.where('ownerId').equals(accountId).delete()
+      await db.syncMedia.filter((row) => row.ownerId === accountId).delete()
+      await db.syncState.bulkDelete(['lastPullSeq:', 'partitionV11:lastPullSeq:', 'migrated:'].map((prefix) => prefix + accountId))
+      await db.syncState.delete(`suppressedCategories:${accountId}`)
+      await db.syncState.delete(vaultKey(accountId))
+      for (const prefix of ['mediaUpload:', 'mediaDownload:', 'mediaCleanup:', 'trashVersion:', 'syncConflict:', 'partitionV11:mediaUpload:']) {
+        await db.syncState.where('key').startsWith(`${prefix}${accountId}:`).delete()
+      }
+      await db.syncState.where('key').startsWith('partitionV11:outbox:').filter((row) =>
+        (row.value as { ownerId?: string } | undefined)?.ownerId === accountId).delete()
+      return detachAccountMedia(accountId)
+    })
+    await cleanup()
   },
 }

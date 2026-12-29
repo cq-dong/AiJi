@@ -7,9 +7,9 @@
 // session 检查 → FormData POST（Authorization: Bearer <jwt>）→ 401 refresh 重试一次 →
 // 成功 bumpStt 配额 → 返回 trim 后的 text。
 import type { SttPort } from '@/ports'
-import { SessionExpiredError, NotNetworkError } from '@/ports'
+import { NotNetworkError } from '@/ports'
 import { di } from '@/app/di'
-import { localSession } from '@/app/session'
+import { captureAuthScope, assertIdentityCurrent, requestWithSession } from './sessionRequest'
 import { useAccountStore } from '@/app/accountStore'
 import { useQuotaStore } from '@/app/quotaStore'
 
@@ -19,10 +19,10 @@ export const builtinStt: SttPort = {
   async transcribe(ref) {
     const a = useAccountStore.getState().account
     if (!a || a.type !== 'network') throw new NotNetworkError()
+    const scope = captureAuthScope()
     const blob = await di.storage.getMedia(ref)
+    assertIdentityCurrent(scope)
     if (!blob) throw new Error('音频 blob 未找到: ' + ref)
-    const session = localSession.get()
-    if (!session) throw new SessionExpiredError()
 
     const doFetch = (jwt: string) => {
       const form = new FormData()
@@ -34,28 +34,22 @@ export const builtinStt: SttPort = {
       })
     }
 
-    let res = await doFetch(session.jwt)
-    if (res.status === 401) {
-      let newSession
-      try {
-        newSession = await di.auth.refresh()
-        localSession.set(newSession)
-      } catch {
-        localSession.clear()
-        throw new SessionExpiredError()
-      }
-      res = await doFetch(newSession.jwt)
-    }
+    const res = await requestWithSession({ scope, request: doFetch, refresh: (token) => di.auth.refresh(token) })
     if (!res.ok) {
-      const t = await res.text().catch(() => '')
-      throw new Error(`builtinStt HTTP ${res.status}: ${t.slice(0, 200)}`)
+      const error = await res.json().catch(() => null) as { error?: unknown; message?: unknown } | null
+      assertIdentityCurrent(scope)
+      const code = typeof error?.error === 'string' ? error.error : `STT_${res.status}`
+      throw new Error(`${code}:${typeof error?.message === 'string' ? error.message : 'STT request failed'}`)
     }
     // 乐观递增：前端不知实际时长，按保守 5 秒计（后端按 wav 字节估的真实 duration 扣权威值，
     // 下次 quotaStore.refresh 修正显示）。
-    useQuotaStore.getState().consume('stt', 5)
     // 服务端契约 c.json({text})——必须按 JSON 解析；按纯文本读会把 '{"text":"..."}' 写进条目正文。
-    const data = (await res.json().catch(() => null)) as { text?: string } | null
+    const data = (await res.json().catch(() => null)) as { text?: string; durationSec?: number } | null
+    assertIdentityCurrent(scope)
     if (!data || typeof data.text !== 'string') throw new Error('builtinStt 响应格式异常')
+    const duration = typeof data.durationSec === 'number' && Number.isSafeInteger(data.durationSec) && data.durationSec > 0
+      ? data.durationSec : 5 // Compatible with older servers; next quota refresh is authoritative.
+    useQuotaStore.getState().consume('stt', duration)
     return data.text.trim()
   },
 }

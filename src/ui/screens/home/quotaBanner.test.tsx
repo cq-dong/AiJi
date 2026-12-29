@@ -71,7 +71,7 @@ async function renderHome(storageQuota: { usage: number; quota: number } | null)
     aiByEntry: {},
     categories: [],
     online: true,
-    justSaved: null,
+    justSaved: false,
     storageQuota,
   })
   await act(async () => {

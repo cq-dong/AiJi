@@ -29,6 +29,8 @@ const accountMocks = vi.hoisted(() => ({
 vi.mock('@/app/di', () => ({
   di: {
     storage: {
+      noteTransaction: async (work: () => Promise<unknown>) => work(),
+      getEntryAi: vi.fn().mockResolvedValue(undefined),
       getSettings: () => mocks.getSettings(),
       saveSettings: (s: Settings) => mocks.saveSettings(s),
       getEntry: (id: string) => mocks.getEntry(id),
@@ -144,6 +146,49 @@ beforeEach(() => {
 // ── processEntry STT gating ─────────────────────────────────────────────────
 
 describe('processEntry — STT gate by keySource', () => {
+  it.each(['builtin', 'byok'] as const)('%s: photos never reach speech recognition, even on retry', async (keySource) => {
+    mocks.getSettings.mockResolvedValue({ ...baseSettings, keySource })
+    accountMocks.session = session
+    mocks.secretsGet.mockResolvedValue('speech-key')
+    mocks.getEntry.mockResolvedValue({
+      ...audioEntry,
+      parts: [
+        { type: 'video', mediaType: 'image', ref: 'camera', durationSec: 0 },
+        { type: 'video', ref: 'legacy-photo', durationSec: 0 },
+        { type: 'video', ref: 'imported-photo', mime: 'image/png', durationSec: 1 },
+      ],
+    } satisfies Entry)
+    await useUiStore.getState().processEntry('e1', true)
+    await useUiStore.getState().processEntry('e1', false)
+    expect(mocks.transcribe).not.toHaveBeenCalled()
+    expect(mocks.classify).toHaveBeenCalledTimes(2)
+  })
+
+  it('a mixed entry transcribes only its audio and actual video', async () => {
+    mocks.getSettings.mockResolvedValue({ ...baseSettings, keySource: 'builtin' })
+    accountMocks.session = session
+    let active = 0
+    let peak = 0
+    mocks.transcribe.mockImplementation(async () => {
+      peak = Math.max(peak, ++active)
+      await Promise.resolve()
+      active--
+      return 'transcript text'
+    })
+    mocks.getEntry.mockResolvedValue({
+      ...audioEntry,
+      parts: [
+        { type: 'video', mediaType: 'image', ref: 'camera', durationSec: 0 },
+        ...audioEntry.parts,
+        { type: 'video', ref: 'movie', durationSec: 8 },
+        { type: 'video', ref: 'movie-unknown-duration', mediaType: 'video', durationSec: 0 },
+      ],
+    } satisfies Entry)
+    await useUiStore.getState().processEntry('e1', true)
+    expect(mocks.transcribe.mock.calls).toEqual([['r1'], ['movie'], ['movie-unknown-duration']])
+    expect(peak).toBe(1)
+  })
+
   it('byok + stt:key exists → di.stt.transcribe called', async () => {
     mocks.getSettings.mockResolvedValue({ ...baseSettings, keySource: 'byok' })
     mocks.secretsGet.mockResolvedValue('user-stt-key')

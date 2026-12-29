@@ -38,14 +38,14 @@ ffmpeg-static，Node ≥22。独立 `package.json` / `node_modules` / `tsconfig.
 ```
 /                     前端 PWA（src/ 分层见 CLAUDE.md §3）
   src/ui/screens/     各屏实现（home/capture/detail/categories/summary/search/
-                      chat/settings/onboarding/drafts/trash/reminders/login/feedback）
+                      chat/settings/onboarding/drafts/trash/private/reminders/login/feedback）
   src/app/            router/store/query/di/i18n/session/accountStore/quotaStore
   src/domain/         types/account/plan/quota/dateRange（零 I/O）
   src/ports/          5 端口接口
   src/adapters/       PWA + Capacitor 适配（dexieStorage/webCapture/builtinLlm/...）
   src/data/           db.ts(Dexie schema) + seed.ts(样例)
 server/               后端 API（独立包）
-  src/routes/         auth/stt/vlm/llm/geocode/quota/plan/health
+  src/routes/         auth/stt/vlm/llm/geocode/quota/plan/health/sync
   src/lib/            jwt/password/refresh/rateLimit/quota/http
   src/middleware/     auth/cors
   src/db/index.ts     SQLite 连接
@@ -89,7 +89,11 @@ cd android && JAVA_HOME=/tmp/jdk21/jdk-21.0.12.1+1/Contents/Home \
   `server/src/index.ts` 挂载。
 - `server/src/lib/*.ts`：业务工具（JWT 签发/校验、密码哈希、刷新令牌、限流、配额、
   HTTP 错误响应）。
+- 内置 STT 单文件上限 25 MiB、解码时长上限 30 分钟；转码和上游调用应响应请求取消并有时限。配额退款走原扣费日的预扣凭证；LLM 流式响应开始后沿用按次计费。
 - `server/src/middleware/auth.ts`：JWT 校验中间件，受保护路由 `use(auth)`。
+- 图文请求共用 `POST /api/llm/chat`，旧客户端的 `POST /api/vlm/chat` 复用同一处理器。请求体总计不超过 20 MiB，除图片数据外不超过 1 MiB。图片仅接受 user 消息中的内联 data URL。
+- 流式问答默认透传 SSE。客户端同时传 `stream: true` 与 `compactStream: true` 时，仅下发正文、结束原因和上游实际返回的 `[DONE]`。上游明确返回临时 5xx 且未指定 Retry-After 时最多重试一次，两次共用原额度预扣和超时。已开始的流不自动重放。
+- 云同步由 `server/src/routes/sync.ts` 处理。新端使用 `POST /api/sync/push-guarded`，旧端的 `POST /api/sync/push` 也校验删除条件。先部署服务端，旧服务不理解条件操作，禁止把条件删除回退到旧地址。过期清理须比对服务端 seq、deletedAt、updatedAt 和 30 天期限。正式条目、回收站、草稿共用媒体不能提前释放。失去最后引用的媒体立即退出用户配额，保留 30 天供离线设备补报引用，清理失败可重试。另有 `GET /api/sync/pull`、`GET /api/sync/status` 和 `GET|PUT /api/sync/media/:ref`。
 - `server/src/db/index.ts`：better-sqlite3 单例 + schema 初始化。
 - `server/db/schema.sql`：DDL 事实源；改表结构先改这里。
 - `server/.env`：环境变量（gitignored），`server/.env.example` 为模板。
@@ -104,7 +108,7 @@ cd android && JAVA_HOME=/tmp/jdk21/jdk-21.0.12.1+1/Contents/Home \
 ## 6. i18n 体系（CLAUDE.md 未覆盖）
 
 - `src/app/i18n/{zh,en}/`：按屏拆分翻译文件（home/capture/detail/categories/
-  summary/search/chat/settings/onboarding/drafts/trash/reminders/login/feedback/common）。
+  summary/search/chat/settings/onboarding/drafts/trash/private/reminders/login/feedback/common）。
 - `src/app/i18n/useT.ts`：翻译 hook，`const t = useT()` → `t('key')`。
 - `src/app/i18n/index.ts`：聚合导出 + 语言切换。
 - **铁律**：新增 UI 文案必须同时加 zh + en 两个文件，缺一会导致运行时缺词。
@@ -149,6 +153,7 @@ cd android && JAVA_HOME=/tmp/jdk21/jdk-21.0.12.1+1/Contents/Home \
 ## 10. Agent CLI 同步清单（改完自查）
 
 - [ ] 新增/修改了**产品铁律或承重工程约定** → 写进 `CLAUDE.md`，检查本文件引用。
+- [ ] 改本地账号分区时 → 按 CLAUDE.md §2 的 Dexie v11 约定校验历史库升级、回滚和旧草稿恢复。
 - [ ] 新增/修改了**agent 协作流程 / 命令 / 后端 / i18n / git** → 写进本文件，检查
       `CLAUDE.md` §8 是否需对齐。
 - [ ] 新增了**屏 / 路由** → 更新 CLAUDE.md §3 目录布局 + §7 布局契约 + 本文件 §3。

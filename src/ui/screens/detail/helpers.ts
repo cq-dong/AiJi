@@ -1,4 +1,5 @@
 import { t } from '@/app/i18n'
+import { isPhotoPart } from '@/domain/mediaRef'
 import type { Category, EntryPart, Tag } from '@/domain/types'
 
 export type ChipTone = 'default' | 'idea' | 'project' | 'pending' | 'fail'
@@ -52,7 +53,7 @@ export function formatTitle(iso: string): string {
     d: d.getDate(),
     hh: pad(d.getHours()),
     mm: pad(d.getMinutes()),
-  })
+  }).replace(/ (\d{2}:\d{2})$/, ' · $1')
 }
 
 export function relativeTime(iso: string): string {
@@ -77,6 +78,6 @@ export function partTypeLabel(part: EntryPart): string {
     case 'video':
       // CLAUDE.md: 照片是 durationSec=0 的 video part（mediaType='image'）。
       // 区分照片与真视频，否则单拍照片在详情页被错标「视频」（D14）。
-      return part.mediaType === 'image' || part.durationSec === 0 ? t('detail.partType.image') : t('detail.partType.video')
+      return isPhotoPart(part) ? t('detail.partType.image') : t('detail.partType.video')
   }
 }

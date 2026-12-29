@@ -1,33 +1,36 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { Category, EntryAi, Facets, Tag } from '@/domain/types'
-import { Button, Card, Chip, Skeleton, Spinner } from '@/ui/components'
+import { Button, Skeleton, Spinner } from '@/ui/components'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
 import {
+  ChevronDown,
+  Sparkles,
   Image as ImageIcon,
   Pencil,
   RefreshCw,
   Trash2,
   Video as VideoIcon,
 } from 'lucide-react'
-import { categoryLabel, categoryTone, relativeTime, tagLabel } from './helpers'
+import { categoryLabel, relativeTime, tagLabel } from './helpers'
+import './detail.css'
 
 export type AiState = 'ready' | 'processing' | 'failed'
 
 // footer 操作钮：图标+文字的 quiet ghost 风格（编辑/重处理），删除单独 catFail。
 const actionCls =
-  'inline-flex min-h-9 items-center gap-1 rounded-chip px-2.5 text-[12px] font-medium cursor-pointer transition-all duration-base ease-out active:scale-95 active:bg-page focus-visible:ring-2 focus-visible:ring-pri/40 outline-none'
+  'detail-quiet-action'
 
 // 多模态理解子卡：图片/视频内容与摘要分区展示（此前直接拼接在摘要段尾，结构含糊）。
 // icon + 小标签 + 理解文本，bg-page 浅底与主卡区分层级。
 function MediaBlock({ icon, label, text }: { icon: ReactNode; label: string; text: string }) {
   return (
-    <div className="rounded-chip border border-brd/60 bg-page/70 px-3 py-2.5">
-      <p className="flex items-center gap-1.5 text-[11px] font-semibold text-t2">
+    <div className="detail-media-note">
+      <p className="detail-media-note__label">
         {icon}
         {label}
       </p>
-      <p className="mt-1 whitespace-pre-line text-[12px] leading-[1.7] text-t2">{text}</p>
+      <p className="detail-media-note__text">{text}</p>
     </div>
   )
 }
@@ -44,11 +47,9 @@ function FacetChips({ facets }: { facets: Facets }) {
   facets.person?.forEach((p) => chips.push(t('detail.facet.person', { value: p })))
   if (chips.length === 0) return null
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <div className="detail-tags">
       {chips.map((c) => (
-        <Chip key={c} tone="default">
-          {c}
-        </Chip>
+        <span key={c}>{c}</span>
       ))}
     </div>
   )
@@ -77,15 +78,15 @@ function ReadyBody({
   return (
     <div className="flex flex-col">
       {ai.titleSuggestion && (
-        <p className="text-[16px] font-bold leading-snug text-ink">{ai.titleSuggestion}</p>
+        <h3 className="detail-ai-title">{ai.titleSuggestion}</h3>
       )}
       {ai.summary && (
-        <p className="mt-1.5 whitespace-pre-line text-[13px] leading-[1.8] text-t2">
+        <p className="detail-ai-summary">
           {ai.summary}
         </p>
       )}
       {(images || videos) && (
-        <div className="mt-3 flex flex-col gap-2">
+        <div className="detail-media-notes">
           {images && (
             <MediaBlock
               icon={<ImageIcon size={12} strokeWidth={2.2} className="text-pri" />}
@@ -103,21 +104,17 @@ function ReadyBody({
         </div>
       )}
 
-      <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
-        <Chip tone={categoryTone(ai.category, categories)}>
+      <div className="detail-tags">
+        <span className="detail-tags__category">
           {categoryLabel(ai.category, categories)}
-        </Chip>
+        </span>
         {ai.tags.map((slug) => (
-          <Chip key={slug} tone="default">
-            #{tagLabel(slug, tags)}
-          </Chip>
+          <span key={slug}>#{tagLabel(slug, tags)}</span>
         ))}
       </div>
-      <div className="mt-2">
-        <FacetChips facets={ai.facets} />
-      </div>
+      <FacetChips facets={ai.facets} />
 
-      <div className="mt-4 flex items-center gap-1 border-t border-brd/60 pt-2">
+      <div className="detail-ai-actions">
         <button type="button" onClick={onEdit} className={`${actionCls} text-t2`}>
           <Pencil size={13} strokeWidth={2.2} />
           {t('common.edit')}
@@ -126,7 +123,7 @@ function ReadyBody({
           <RefreshCw size={13} strokeWidth={2.2} />
           {t('detail.reprocess')}
         </button>
-        <button type="button" onClick={onDelete} className={`${actionCls} ml-auto text-catFail`}>
+        <button type="button" onClick={onDelete} className={`${actionCls} detail-quiet-action--danger`}>
           <Trash2 size={13} strokeWidth={2.2} />
           {t('common.delete')}
         </button>
@@ -138,16 +135,16 @@ function ReadyBody({
 function ProcessingBody() {
   const t = useT()
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3 text-[14px] leading-[1.8]">
       <div className="flex items-center gap-2">
         <Spinner size={14} />
         <p className="text-[14px] font-medium text-pri">{t('detail.aiProcessing')}</p>
       </div>
       <p className="text-[11px] text-t3">{t('detail.processingHint')}</p>
-      <div className="flex flex-col gap-2">
-        <Skeleton className="h-3 w-[200px]" rounded="rounded" />
-        <Skeleton className="h-3 w-[260px]" rounded="rounded" />
-        <Skeleton className="h-3 w-[180px]" rounded="rounded" />
+      <div className="flex flex-col gap-2" aria-hidden="true">
+        <Skeleton className="h-3 w-3/4" rounded="rounded" />
+        <Skeleton className="h-3 w-full" rounded="rounded" />
+        <Skeleton className="h-3 w-1/2" rounded="rounded" />
       </div>
       <p className="text-[11px] text-t3">{t('detail.processingHint2')}</p>
     </div>
@@ -158,17 +155,18 @@ function FailedBody({ error, onReprocess, onManualEdit }: { error?: string; onRe
   const t = useT()
   // D25: 显示具体失败原因，让用户能判断是该配 BYOK key、补转写文本，还是单纯网络抖动重试。
   // .includes 检查的是原始 error 文本（适配器落库的原始码/消息），不本地化；仅输出 hint 本地化。
-  const hint = error
-    ? error.includes('未配置') || error.includes('BYOK')
-      ? t('detail.fail.noKey')
-      : error.includes('无文本') || error.includes('空') || error.includes('empty')
-        ? t('detail.fail.emptyText')
-        : t('detail.fail.reason', { error })
-    : t('detail.fail.network')
+  const hint = (() => {
+    if (!error) return t('detail.fail.network')
+    // Older errors also contain "无文本", but a photo does not need a transcript.
+    if (error.includes('IMAGE_INPUT_FAILED') || error.includes('VLM 不可用')) return t('detail.fail.image')
+    if (error.includes('未配置') || error.includes('BYOK')) return t('detail.fail.noKey')
+    if (error.includes('无文本') || error.includes('空') || error.includes('empty')) return t('detail.fail.emptyText')
+    return t('detail.fail.reason', { error })
+  })()
   return (
     <div className="flex flex-col gap-3">
       <p className="text-[14px] font-bold text-catFail">{t('detail.failed')}</p>
-      <p className="text-[11px] text-t2">{hint}</p>
+      <p className="break-words text-[13px] leading-[1.8] text-t2">{hint}</p>
       <div className="flex items-center gap-2">
         <Button type="button" variant="primary" className="bg-catFail" onClick={onReprocess}>
           {t('common.retry')}
@@ -189,7 +187,9 @@ export function AiPanel({
   onEdit,
   onManualEdit,
   onDelete,
+  children,
 }: {
+  children?: ReactNode
   state: AiState
   ai?: EntryAi
   processError?: string
@@ -202,33 +202,41 @@ export function AiPanel({
   const categories = useUiStore((s) => s.categories)
   const tags = useUiStore((s) => s.tags)
   const t = useT()
+  const [expanded, setExpanded] = useState(false)
+  const ready = state === 'ready' && ai
   return (
-    <Card className="flex flex-col gap-3 shadow-card">
-      <div className="flex items-baseline justify-between gap-2">
-        <h2 className="flex items-center gap-2 text-[13px] font-bold text-ink">
-          <span className="inline-block size-2 rounded-full bg-gradient-to-br from-pri to-pri/50 ring-2 ring-pri/15" aria-hidden="true" />
-          {t('detail.aiPanelTitle')}
-        </h2>
-        {/* 模型元信息从正文头部挪到标题行右侧——正文留给内容本身。 */}
-        {state === 'ready' && ai && (
-          <p className="shrink-0 text-[10px] tabular-nums text-t3">
-            {ai.modelUsed} · {relativeTime(ai.createdAt)}
-          </p>
+    <section className="detail-ai-section" aria-labelledby="detail-ai-heading">
+      <h2 id="detail-ai-heading">
+        <button
+          type="button"
+          className="detail-ai-toggle"
+          aria-label={t('detail.folio.ai')}
+          aria-controls="detail-ai-content"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <Sparkles size={16} />
+          {t('detail.folio.ai')}
+          <span className="detail-ai-preview">
+            {ready && !expanded && ai.tags.slice(0, 2).map((slug) => <span key={slug}>#{tagLabel(slug, tags)}</span>)}
+            {state === 'processing' && !expanded && t('detail.aiProcessing')}
+            {state === 'failed' && !expanded && <span className="text-catFail">{t('detail.failed')}</span>}
+          </span>
+          <ChevronDown size={16} />
+        </button>
+      </h2>
+      <div id="detail-ai-content" hidden={!expanded}>
+        {expanded && ready && (
+          <>
+            <p className="detail-ai-section__meta">{ai.modelUsed} · {relativeTime(ai.createdAt)}</p>
+            <ReadyBody ai={ai} categories={categories} tags={tags} onReprocess={onReprocess} onEdit={onEdit} onDelete={onDelete} />
+          </>
         )}
+        {state === 'ready' && !ai && <p className="text-[12px] text-t3">{t('detail.noAiResult')}</p>}
+        {expanded && state === 'processing' && <ProcessingBody />}
+        {state === 'failed' && <FailedBody error={processError} onReprocess={onReprocess} onManualEdit={onManualEdit} />}
+        {expanded && children}
       </div>
-      {state === 'ready' && ai && (
-        <ReadyBody
-          ai={ai}
-          categories={categories}
-          tags={tags}
-          onReprocess={onReprocess}
-          onEdit={onEdit}
-          onDelete={onDelete}
-        />
-      )}
-      {state === 'ready' && !ai && <p className="text-[12px] text-t3">{t('detail.noAiResult')}</p>}
-      {state === 'processing' && <ProcessingBody />}
-      {state === 'failed' && <FailedBody error={processError} onReprocess={onReprocess} onManualEdit={onManualEdit} />}
-    </Card>
+    </section>
   )
 }

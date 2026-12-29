@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useRef } from 'react'
 import { X } from 'lucide-react'
 import { useT } from '@/app/i18n/useT'
 import { cn } from '@/ui/components'
@@ -22,14 +22,11 @@ function SearchIcon({ className }: { className?: string }) {
 export function SearchBar({ value, onChange, onSubmit }: SearchBarProps) {
   const t = useT()
   const ref = useRef<HTMLInputElement>(null)
-  useEffect(() => {
-    ref.current?.focus()
-  }, [])
 
   return (
     <div
       className={cn(
-        'flex h-11 items-center gap-2 rounded-full border border-brd/80 bg-card px-4 shadow-card transition-all duration-base',
+        'flex h-11 min-w-0 flex-1 items-center gap-2 rounded-full border border-brd/80 bg-card px-4 shadow-card transition-all duration-base',
         'focus-within:border-pri/50 focus-within:shadow-glowPriSm focus-within:ring-2 focus-within:ring-pri/20',
       )}
     >
@@ -37,11 +34,15 @@ export function SearchBar({ value, onChange, onSubmit }: SearchBarProps) {
       <input
         ref={ref}
         type="text"
+        aria-label={t('search.placeholder')}
         enterKeyHint="search"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') onSubmit?.()
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            onSubmit?.()
+            e.currentTarget.blur()
+          }
         }}
         placeholder={t('search.placeholder')}
         className="min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-t3"
@@ -50,7 +51,7 @@ export function SearchBar({ value, onChange, onSubmit }: SearchBarProps) {
         <button
           type="button"
           aria-label={t('search.clearAria')}
-          onClick={() => onChange('')}
+          onClick={() => { onChange(''); ref.current?.focus() }}
           className="-mr-2 flex size-8 shrink-0 items-center justify-center rounded-full bg-page text-t3 transition-all duration-base ease-out hover:text-t2 active:scale-90 focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
         >
           <X size={15} strokeWidth={2.2} />

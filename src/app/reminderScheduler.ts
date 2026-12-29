@@ -1,3 +1,4 @@
+import { scheduleAt } from '@/app/scheduleAt'
 import type { Reminder } from '@/domain/types'
 import { playReminderBeep } from '@/adapters/reminderSound'
 import { di } from './di'
@@ -12,7 +13,7 @@ import type { UiState } from '@/app/store'
 // E2（2026-10-05 store 拆分一阶）：本簇自 store.ts 逐字迁入，函数体零改动；运行时对
 // useUiStore 的依赖经 initReminderScheduler 晚绑定注入（句柄沿用 useUiStore 命名保逐字一致），
 // UiState 走 import type（verbatimModuleSyntax 编译期抹除）→ 零运行时环。
-const scheduledTimeouts = new Map<string, ReturnType<typeof setTimeout>>()
+const scheduledTimeouts = new Map<string, () => void>()
 // Q4：仅在首次 confirmReminder 时请求权限一次（permission !== 'default' 后不再弹）。
 let permissionRequested = false
 
@@ -32,7 +33,7 @@ export function initReminderScheduler(store: SchedulerStore): void {
 export function clearScheduledTimeout(id: string): void {
   const h = scheduledTimeouts.get(id)
   if (h !== undefined) {
-    clearTimeout(h)
+    h()
     scheduledTimeouts.delete(id)
   }
   // D4: 同步取消系统级本地通知预约（原生 cancel pending notification；web 清 adapter timeout）
@@ -84,11 +85,11 @@ export function scheduleReminders(): void {
       // D4: 预约系统级本地通知（原生铃声+弹窗 / web 浏览器 Notification）——后台/被杀仍触发
       void di.localNotifications.schedule(r).catch((e) => console.error('[store] localNotifications.schedule failed', e))
       // 前台状态更新：setTimeout 到点标 fired；fire 前 re-check（可能已被 dismiss/snooze）
-      const h = setTimeout(() => {
+      const h = scheduleAt(due, () => {
         const cur = useUiStore.getState().reminders.find((x) => x.id === r.id)
         if (cur && (cur.status === 'pending' || cur.status === 'snoozed')) fireReminder(cur)
         else scheduledTimeouts.delete(r.id)
-      }, diff)
+      })
       scheduledTimeouts.set(r.id, h)
     }
   }

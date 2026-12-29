@@ -86,6 +86,28 @@ describe('initBackButton · 平台守卫', () => {
 })
 
 describe('backButton cb · 栈优先（LIFO）', () => {
+  it('keeps a blocked dismissal on top across repeated back presses', () => {
+    initBackButton()
+    let saving = true
+    const close = vi.fn()
+    push(() => {
+      if (saving) return false
+      close()
+    })
+    setPath('/detail/note')
+    const backSpy = vi.spyOn(window.history, 'back').mockImplementation(() => {})
+    fireBack()
+    fireBack()
+    expect(close).not.toHaveBeenCalled()
+    expect(backSpy).not.toHaveBeenCalled()
+    saving = false
+    fireBack()
+    expect(close).toHaveBeenCalledOnce()
+    fireBack()
+    expect(backSpy).toHaveBeenCalledOnce()
+    backSpy.mockRestore()
+  })
+
   it('栈非空 → 一次 back 只弹栈顶（后注册者先弹）', () => {
     initBackButton()
     const calls: string[] = []

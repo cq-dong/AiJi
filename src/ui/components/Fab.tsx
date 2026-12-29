@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Camera, GalleryThumbnails, Mic, Type } from 'lucide-react'
+import { Camera, GalleryThumbnails, Mic, SquarePen, Type } from 'lucide-react'
 import { useT } from '@/app/i18n/useT'
 import { haptic } from '@/ui/lib/haptics'
 import type { I18nKey } from '@/app/i18n'
@@ -10,8 +10,8 @@ const LONG_PRESS_MS = 500
 const MOVE_TOLERANCE_PX = 10 // 超阈取消长按 = 进入拖拽判定（与 tap / long-press 三态互斥）
 const FAB_SIZE = 56 // h-14 w-14
 const FAB_HALF = FAB_SIZE / 2
-const NAV_H = 79 // NavBottom 高（夹取下界，防 FAB 拖进底栏）
-const TOPBAR_H = 40 // 顶栏高（夹取上界，防 FAB 拖进搜索/AI 区）
+const NAV_H = 58 // NavBottom 高（夹取下界，防 FAB 拖进底栏）
+const TOPBAR_H = 48 // 顶栏高（夹取上界，防 FAB 拖进搜索/AI 区）
 const MENU_W = 168
 const MENU_GAP = 8
 const POS_KEY = 'aiji:fab-pos' // 拖拽位置持久化（FAB 中心，frame 坐标系）
@@ -48,21 +48,23 @@ function clampPos(p: Pos, frame: DOMRect, safeTop: number, safeBottom: number): 
   }
 }
 
-// 默认位：视觉等同原 right-5(20px) + bottom 93(+safeBottom)，再过一遍夹取。
+// 默认位：视觉等同 right-4(16px) + bottom 72(+safeBottom)，贴近 58px 底栏上方。
 function defaultPos(frame: DOMRect, safeTop: number, safeBottom: number): Pos {
   return clampPos(
-    { x: frame.width - 20 - FAB_HALF, y: frame.height - (93 + safeBottom) - FAB_HALF },
+    { x: frame.width - 16 - FAB_HALF, y: frame.height - (72 + safeBottom) - FAB_HALF },
     frame,
     safeTop,
     safeBottom,
   )
 }
 
-export function Fab() {
+// The timeline and settings dock this control above content to keep it unobstructed.
+export function Fab({ docked = false }: { docked?: boolean }) {
   const navigate = useNavigate()
   const t = useT()
   const [menuOpen, setMenuOpen] = useState(false)
   const [pos, setPos] = useState<Pos | null>(null)
+  const [frameSize, setFrameSize] = useState<{ width: number; height: number } | null>(null)
   const [dragging, setDragging] = useState(false)
   const btnRef = useRef<HTMLButtonElement | null>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -75,11 +77,13 @@ export function Fab() {
   // 初始化定位（useLayoutEffect 防闪）：读保存位置或默认，按当前 frame 夹取。
   // 视口变化（旋转 / resize / desktop 缩放）→ 重新夹取，防 FAB 飘出屏。
   useLayoutEffect(() => {
+    if (docked) return
     const frame = btnRef.current?.closest('.aji-frame') as HTMLElement | null
     if (!frame) return
     const apply = () => {
       const r = frame.getBoundingClientRect()
       if (r.width === 0) return
+      setFrameSize({ width: r.width, height: r.height })
       const sTop = readVar(frame, '--safe-top')
       const sBot = readVar(frame, '--safe-bottom')
       let saved: Pos | null = null
@@ -98,9 +102,7 @@ export function Fab() {
       window.removeEventListener('resize', apply)
       window.removeEventListener('orientationchange', apply)
     }
-  }, [])
-
-  useEffect(() => () => clearTimer(), [])
+  }, [docked])
 
   const clearTimer = () => {
     if (timerRef.current !== null) {
@@ -109,8 +111,11 @@ export function Fab() {
     }
   }
 
+  useEffect(() => () => clearTimer(), [])
+
   const onPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    suppressClickRef.current = false
     startClientRef.current = { x: e.clientX, y: e.clientY }
     draggingRef.current = false
     clearTimer()
@@ -118,7 +123,9 @@ export function Fab() {
       if (draggingRef.current) return // 已转拖拽，不触发菜单（三态互斥）
       suppressClickRef.current = true
       haptic('medium')
-      setMenuOpen(true)
+      // Touch browsers dispatch a synthetic click at release. Open after
+      // pointerup so that click cannot land on a newly mounted backdrop.
+      if (e.pointerType === 'mouse') setMenuOpen(true)
     }, LONG_PRESS_MS)
   }
 
@@ -132,6 +139,7 @@ export function Fab() {
       if (dx * dx + dy * dy <= MOVE_TOLERANCE_PX * MOVE_TOLERANCE_PX) return
       if (menuOpen) return
       clearTimer()
+      if (docked) return
       draggingRef.current = true
       setDragging(true)
       haptic('light')
@@ -155,6 +163,10 @@ export function Fab() {
 
   const onPointerUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
     clearTimer()
+    if (suppressClickRef.current && e.type !== 'pointercancel' && e.pointerType !== 'mouse') {
+      e.preventDefault()
+      setMenuOpen(true)
+    }
     const wasDragging = draggingRef.current
     draggingRef.current = false
     setDragging(false)
@@ -188,7 +200,8 @@ export function Fab() {
       suppressClickRef.current = false
       return
     }
-    navigate('/capture')
+    // 浮动麦克风主按钮一键直达语音速记；顶栏停靠的钢笔按钮进入文字/图文编辑。
+    navigate(docked ? '/capture' : '/capture?mode=voice')
   }
 
   const pick = (mode: (typeof ACTIONS)[number]['mode']) => {
@@ -199,10 +212,12 @@ export function Fab() {
 
   // 菜单锚点：跟随 FAB 中心，按所在象限自动翻转（上/下、左/右），夹取防溢出。
   const menuAnchor = (() => {
-    if (!pos) return null
-    const frame = btnRef.current?.closest('.aji-frame') as HTMLElement | null
-    const r = frame?.getBoundingClientRect()
-    if (!r) return null
+    if (docked) return {
+      left: 'calc(100% - 180px)', top: 'calc(var(--safe-top, 0px) + 56px)',
+      upward: false, origin: 'top right',
+    }
+    if (!pos || !frameSize) return null
+    const r = frameSize
     const upward = pos.y > r.height / 2
     const rightSide = pos.x > r.width / 2
     let left = rightSide ? pos.x + FAB_HALF - MENU_W : pos.x - FAB_HALF
@@ -229,32 +244,32 @@ export function Fab() {
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
         onPointerLeave={clearTimer}
-        aria-label={t('comp.fab.startCapture')}
+        aria-label={docked ? t('comp.fab.startCapture') : t('comp.fab.quickVoice')}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         // pos 未就绪（首帧 measure 前）沿用原 right/bottom，防初始化闪移；就绪后切 left/top。
         // transition 仅含 box-shadow/filter/transform：拖拽时 left/top 即时跟随手指（无滞后），
         // scale/shadow 仍平滑。touch-none 阻止拖拽触发页面滚动/PTR。
-        style={
+        style={docked ? undefined :
           pos
             ? { left: pos.x - FAB_HALF, top: pos.y - FAB_HALF }
-            : { right: 20, bottom: 'calc(93px + var(--safe-bottom, 0px))' }
+            : { right: 16, bottom: 'calc(72px + var(--safe-bottom, 0px))' }
         }
-        className={[
-          'absolute z-30 flex h-14 w-14 touch-none items-center justify-center rounded-fab bg-gradient-to-b from-pri to-pri/85 text-card shadow-glowPri transition-[box-shadow,filter,transform] duration-base ease-out hover:brightness-[1.06]',
+        className={docked ? 'grid size-10 shrink-0 touch-none place-items-center rounded-full text-pri transition-colors hover:bg-priS active:bg-priS' : [
+          'absolute z-30 flex h-14 w-14 touch-none items-center justify-center rounded-fab bg-pri text-card shadow-glowPri transition-[box-shadow,filter,transform] duration-base ease-out hover:brightness-[1.06]',
           dragging
             ? 'scale-105 cursor-grabbing shadow-pop'
             : 'cursor-grab active:scale-90 active:shadow-glowPriSm',
         ].join(' ')}
       >
-        <Mic size={26} strokeWidth={2.2} />
+        {docked ? <SquarePen size={19} strokeWidth={1.85} /> : <Mic size={25} strokeWidth={2.2} />}
       </button>
 
       <AnimatePresence>
         {menuOpen && menuAnchor && (
           <>
             {/* 透明遮罩：点任意处收菜单（不遮暗——快捷菜单是轻量层） */}
-            <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} aria-hidden="true" />
+            <div className="fixed inset-0 z-40" onPointerDown={() => setMenuOpen(false)} aria-hidden="true" />
             <div
               className="absolute z-50"
               style={{

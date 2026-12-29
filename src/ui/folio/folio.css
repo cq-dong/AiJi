@@ -1,0 +1,71 @@
+.folio-spread {
+  display:flex;
+  align-items:flex-start;
+  flex-wrap:wrap;
+  gap:10px 6px;
+  width:100%;
+  min-width:0;
+  text-indent:0;
+}
+.folio-spread .folio-figure {
+  margin:0;
+  min-width:0;
+  flex:none;
+  padding:0;
+  border:0;
+  background:transparent;
+  scroll-margin-block: 100px;
+}
+.folio-frame {
+  position:relative;
+  display:grid;
+  width:100%;
+  min-height:48px;
+  grid-template: minmax(0,1fr) / minmax(0,1fr);
+  background:rgb(var(--c-page));
+  border-radius:10px;
+  overflow:hidden;
+}
+.folio-frame::after {
+  position:absolute;
+  inset:0;
+  border-radius:inherit;
+  content:"";
+  pointer-events:none;
+  box-shadow:inset 0 0 0 1px rgb(var(--c-ink)/.055);
+}
+.folio-figure[data-selected] .folio-frame,
+.folio-frame:has(button:focus-visible) { outline:2px solid rgb(var(--c-pri)); outline-offset:1px }
+.folio-open { width:100%; height:100%; padding:0; display:block; cursor:zoom-in; touch-action:manipulation }
+.folio-compose .folio-open { cursor:pointer }
+.folio-frame img { width:100%; height:100%; max-height:none; object-fit:contain; display:block; user-select:none }
+.folio-figure figcaption {
+  margin:8px 2px 0;
+  color:rgb(var(--c-t2));
+  font:400 13px/1.65 system-ui, sans-serif;
+  letter-spacing:.01em;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  text-align:center;
+}
+.folio-timeline .folio-frame { height:clamp(96px,28vw,156px); border-radius:7px }
+.folio-timeline[data-count="2"] .folio-frame { height:clamp(108px,33vw,174px) }
+.folio-timeline img { object-fit:cover }
+.folio-more { position:absolute; right:7px; bottom:7px; background:#0e1929b8; color:white; border-radius:7px; padding:2px 7px; font:500 12px/18px system-ui }
+.folio-unavailable, .folio-loading {display:flex; width:100%; height:100%; justify-content:center; align-items:center; flex-direction:column; font:400 13px/1.5 system-ui,sans-serif; color:rgb(var(--c-t2)); background:rgb(var(--c-page)); min-height:44px}
+.folio-frame:has(.folio-unavailable) {aspect-ratio:auto!important; min-height:116px}
+.folio-unavailable :is(span,button) {min-height:44px; min-width:44px; display:flex; align-items:center; justify-content:center; gap:6px; padding:4px; color:inherit}
+.folio-unavailable button:not(.folio-missing-label) {color:rgb(var(--c-pri))}
+.folio-viewer { position:fixed; inset:0; padding:var(--safe-top) 0 var(--safe-bottom); display:grid; grid-template-rows:58px minmax(0,1fr) auto; z-index:1000; background:#09101b; color:#f9fbff; overscroll-behavior:contain }
+.folio-viewer :is(header, footer) {display:grid; grid-template-columns:48px minmax(0,1fr) 48px; align-items:center; text-align:center; gap:12px; padding:5px 12px; font-size:14px; line-height:1.6; font-variant-numeric:tabular-nums}
+.folio-viewer footer {min-height:70px}
+.folio-viewer footer p {max-height:22dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere}
+.folio-viewer button {min-width:44px; height:48px; display:flex; align-items:center; justify-content:center; touch-action:manipulation}
+.folio-viewer button:disabled {opacity:.26}
+.folio-stage {width:100%; height:100%; overflow:auto; overscroll-behavior:contain; scrollbar-width:none}
+.folio-enlarge {height:100%; display:flex; justify-content:center; align-items:center}
+.folio-enlarge img {height:100%;width:100%;object-fit:contain; max-width:none; user-select:none}
+.folio-enlarge.is-zoomed {height:auto}
+.folio-enlarge.is-zoomed img {height:auto}
+.folio-viewer :is(.folio-loading,.folio-unavailable) {color:#e2e7ed; background:transparent}
+.folio-viewer .folio-unavailable button {color:#b5d0ff}

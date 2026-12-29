@@ -1,7 +1,19 @@
+import { timelineEn } from '@/ui/screens/home/strings'
+import { detailFolioEn } from '@/ui/screens/detail/strings'
+import { captureFolioEn } from '@/ui/screens/capture/strings'
+import { folioEn } from '@/ui/folio/strings'
+import { privateEn } from '@/ui/screens/private/strings'
+import { actionEn } from '@/ui/screens/chat/actionStrings'
+import { modelEn } from '@/ui/screens/settings/modelStrings'
+import { planEn } from '@/ui/screens/settings/planStrings'
+import { highlightEn } from '@/ui/screens/detail/highlightStrings'
+import { shellEn } from '@/ui/screens/chat/chatShellStrings'
+import { bubbleEn } from '@/ui/screens/chat/bubbleStrings'
 import type { I18nKey } from '../zh'
 import { common } from './common'
 import { home } from './home'
 import { capture } from './capture'
+import { quote } from './quote'
 import { detail } from './detail'
 import { categories } from './categories'
 import { summary } from './summary'
@@ -16,8 +28,8 @@ import { reminders } from './reminders'
 import { feedback } from './feedback'
 
 const merged = {
-  ...common, ...home, ...capture, ...detail, ...categories, ...summary, ...search,
-  ...settings, ...onboarding, ...chat, ...login, ...drafts, ...trash, ...reminders, ...feedback,
+  ...privateEn, ...timelineEn, ...detailFolioEn, ...captureFolioEn, ...folioEn, ...common, ...highlightEn, ...shellEn, ...bubbleEn, ...actionEn, ...home, ...capture, ...detail, ...quote, ...categories, ...summary, ...search,
+  ...settings, ...modelEn, ...planEn, ...onboarding, ...chat, ...login, ...drafts, ...trash, ...reminders, ...feedback,
 }
 
 // 类型强制：en 的 key 集合必须 == zh。缺 key / 多 key / key 打错都 typecheck 挂。

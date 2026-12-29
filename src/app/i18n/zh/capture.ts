@@ -9,6 +9,7 @@ export const capture = {
   'capture.noSttKey': '未配置语音 Key，转写将失败',
   'capture.clearConfirm': '清空当前草稿？',
   'capture.cleared': '已清空',
+  'capture.saveFailed': '保存失败，内容仍在，轻点保存重试。',
   'capture.draftSaved': '已存草稿',
   'capture.quotaExhausted': '今日内置额度已用完，明早 8 点重置',
   'capture.quotaUseOwnKey': '或切用自己的 Key',

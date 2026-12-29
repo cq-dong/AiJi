@@ -1,7 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { AnimatePresence, motion, useAnimationControls } from 'framer-motion'
-import { Button, Card, Spinner } from '@/ui/components'
+import { AnimatePresence, motion, useAnimationControls, useReducedMotion } from 'framer-motion'
+import { Eye, EyeOff } from 'lucide-react'
+import { Button, Spinner, cn } from '@/ui/components'
+import { PrintBrand } from '@/ui/screens/onboarding/PrintBrand'
 import { useAccountStore } from '@/app/accountStore'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
@@ -10,36 +12,67 @@ import { deviceOnboarded } from '@/app/onboardedFlag'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
-// 密码可见切换（眼睛）。24px 触达区，svg 16px 与输入框 13px 正文协调。
+const field = 'h-[clamp(44px,6vh,48px)] w-full scroll-my-4 rounded-btn border border-brd bg-card px-3.5 text-base placeholder:text-[14px] placeholder:text-t2 transition-colors focus:border-pri focus:outline-none focus:ring-2 focus:ring-inset focus:ring-pri/15'
+
 function EyeToggle({ visible, onToggle, label }: { visible: boolean; onToggle: () => void; label: string }) {
+  const Icon = visible ? Eye : EyeOff
   return (
     <button
       type="button"
       onClick={onToggle}
       aria-label={label}
       aria-pressed={visible}
-      className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-btn text-t3 transition-colors active:bg-priS"
+      className="absolute right-0.5 top-1/2 grid size-11 -translate-y-1/2 place-items-center rounded-btn text-t2 active:text-pri"
     >
-      {visible ? (
-        // 睁眼（当前可见，点击隐藏）
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
-          <circle cx="12" cy="12" r="3" />
-        </svg>
-      ) : (
-        // 闭眼（当前隐藏，点击显示）
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
-          <line x1="1" y1="1" x2="23" y2="23" />
-        </svg>
-      )}
+      <Icon size={18} strokeWidth={1.7} aria-hidden />
     </button>
   )
+}
+
+// BareLayout 通过 main 的 padding 消化原生 IME，浏览器则可能只缩小 visualViewport。
+// 观察可用内容高度，仅在输入框被遮挡时滚动，并尽量留出下一行操作的位置。
+function useLoginViewport() {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const root = ref.current
+    const main = root?.closest('main')
+    if (!root || !main) return
+
+    const viewport = window.visualViewport
+    const reveal = () => {
+      const input = document.activeElement
+      if (!(input instanceof HTMLInputElement) || !root.contains(input)) return
+      const rect = main.getBoundingClientRect()
+      const top = Math.max(rect.top, viewport?.offsetTop ?? 0)
+      const bottom = Math.min(
+        rect.bottom - parseFloat(getComputedStyle(main).paddingBottom),
+        viewport ? viewport.offsetTop + viewport.height : window.innerHeight,
+      )
+      const fieldRect = input.getBoundingClientRect()
+      if (fieldRect.bottom > bottom) {
+        const space = Math.min(72, Math.max(0, bottom - top - fieldRect.height))
+        main.scrollTop += fieldRect.bottom - bottom + space
+      } else if (fieldRect.top < top) {
+        main.scrollTop += fieldRect.top - top - 12
+      }
+    }
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(reveal) : null
+    observer?.observe(main)
+    root.addEventListener('focusin', reveal)
+    viewport?.addEventListener('resize', reveal)
+    return () => {
+      observer?.disconnect()
+      root.removeEventListener('focusin', reveal)
+      viewport?.removeEventListener('resize', reveal)
+    }
+  }, [])
+  return ref
 }
 
 export default function Login() {
   const navigate = useNavigate()
   const t = useT()
+  const viewportRef = useLoginViewport()
   const [nickname, setNickname] = useState('')
   const [mode, setMode] = useState<'register' | 'login'>('register')
   const [email, setEmail] = useState('')
@@ -52,6 +85,11 @@ export default function Login() {
   const [showConfirmPw, setShowConfirmPw] = useState(false)
   // Batch 7（调研 #13）：提交失败整卡抖动（macOS 登录窗同律）——controls 驱动不重挂载、不丢焦点。
   const shake = useAnimationControls()
+  const reduce = useReducedMotion()
+
+  // 两种语言都在最后一个逗号后折行，短句留在灯塔左侧的天空。
+  const subtitle = t('login.subtitle')
+  const split = Math.max(subtitle.lastIndexOf('，'), subtitle.lastIndexOf(',')) + 1
 
   const onGuestStart = () => {
     useAccountStore.getState().registerGuest(nickname)
@@ -62,7 +100,7 @@ export default function Login() {
 
   const fail = (msg: string) => {
     setError(msg)
-    void shake.start({ x: [0, -9, 9, -6, 6, -3, 3, 0], transition: { duration: 0.4, ease: 'easeInOut' } })
+    if (!reduce) void shake.start({ x: [0, -9, 9, -6, 6, -3, 3, 0], transition: { duration: 0.4, ease: 'easeInOut' } })
   }
 
   async function onNetworkSubmit() {
@@ -88,100 +126,126 @@ export default function Login() {
   }
 
   return (
-    <div className="flex min-h-full flex-col px-4 pb-4 pt-6">
-      {/* 品牌头 */}
-      <div className="flex flex-col items-center pt-10 text-center">
-        <div className="flex h-20 w-20 items-center justify-center rounded-card bg-gradient-to-b from-priS to-priS/50 text-[44px] font-bold text-pri shadow-glowPriSm ring-1 ring-pri/10 animate-scale-in">
-          {t('login.brandGlyph')}
-        </div>
-        <h1 className="mt-4 text-[28px] font-bold text-ink">AiJi</h1>
-        <p className="mt-1 text-[13px] text-t3">{t('login.subtitle')}</p>
-      </div>
-
-      {/* 游客注册 */}
-      <Card className="mt-5 shadow-card">
-        <p className="text-[14px] font-bold text-ink">{t('login.guestTitle')}</p>
-        <p className="mt-1 text-[11px] leading-relaxed text-t3">{t('login.guestHint')}</p>
-        <input
-          type="text"
-          value={nickname}
-          onChange={(e) => setNickname(e.target.value)}
-          placeholder={t('login.nicknamePlaceholder')}
-          aria-label={t('login.aria.nickname')}
-          className="mt-3 h-11 w-full rounded-btn border border-brd/80 bg-card px-3 text-[13px] text-ink shadow-sm placeholder:text-t3 transition-all duration-base ease-out focus:border-pri/50 focus:shadow-glowPriSm focus:outline-none focus-visible:ring-2 focus-visible:ring-pri/20 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-        />
-        <Button
-          variant="primary"
-          size="lg"
-          className="mt-3 w-full"
-          onClick={onGuestStart}
-        >
-          {t('login.guestCta')}
-        </Button>
-      </Card>
-
-      {/* 网络账号（次要，视觉从属）。motion 壳接提交失败抖动。 */}
-      <motion.div animate={shake}>
-        <Card className="mt-3 shadow-card">
-          <div className="grid grid-cols-2 gap-1 rounded-[12px] border border-brd/60 bg-page p-1 shadow-inner">
-            <button type="button" onClick={() => { setMode('register'); setError(null) }}
-              className={`rounded-[8px] py-2 text-[13px] font-medium transition-all duration-base ease-out ${mode === 'register' ? 'bg-card text-pri shadow-sm font-semibold' : 'text-t3 active:scale-95'}`}>{t('login.tabRegister')}</button>
-            <button type="button" onClick={() => { setMode('login'); setError(null) }}
-              className={`rounded-[8px] py-2 text-[13px] font-medium transition-all duration-base ease-out ${mode === 'login' ? 'bg-card text-pri shadow-sm font-semibold' : 'text-t3 active:scale-95'}`}>{t('login.tabLogin')}</button>
-          </div>
-          <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder={t('login.emailPlaceholder')}
-            aria-label={t('login.aria.email')} aria-invalid={!!error}
-            className="mt-3 h-11 w-full rounded-btn border border-brd/80 bg-card px-3 text-[13px] text-ink placeholder:text-t3 transition-all focus:border-pri/50 focus:shadow-glowPriSm focus:outline-none focus-visible:ring-2 focus-visible:ring-pri/20" />
-          <div className="relative mt-2">
-            <input type={showPw ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} placeholder={t('login.passwordPlaceholder')}
-              aria-label={t('login.aria.password')} aria-invalid={!!error}
-              className="h-11 w-full rounded-btn border border-brd/80 bg-card px-3 pr-11 text-[13px] text-ink placeholder:text-t3 transition-all focus:border-pri/50 focus:shadow-glowPriSm focus:outline-none focus-visible:ring-2 focus-visible:ring-pri/20" />
-            <EyeToggle visible={showPw} onToggle={() => setShowPw(v => !v)} label={showPw ? t('login.aria.hidePassword') : t('login.aria.showPassword')} />
-          </div>
-          {/* 确认密码：注册/登录切换时高度+淡入展开（原来硬切 pop-in） */}
-          <AnimatePresence initial={false}>
-            {mode === 'register' && (
-              <motion.div
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={{ duration: 0.2, ease: 'easeOut' }}
-                className="overflow-hidden"
-              >
-                <div className="relative mt-2">
-                  <input type={showConfirmPw ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder={t('login.confirmPasswordPlaceholder')}
-                    aria-label={t('login.aria.confirmPassword')}
-                    className="h-11 w-full rounded-btn border border-brd/80 bg-card px-3 pr-11 text-[13px] text-ink placeholder:text-t3 transition-all focus:border-pri/50 focus:shadow-glowPriSm focus:outline-none focus-visible:ring-2 focus-visible:ring-pri/20" />
-                  <EyeToggle visible={showConfirmPw} onToggle={() => setShowConfirmPw(v => !v)} label={showConfirmPw ? t('login.aria.hidePassword') : t('login.aria.showPassword')} />
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
-          <AnimatePresence initial={false}>
-            {error && (
-              <motion.p
-                initial={{ opacity: 0, y: -4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, transition: { duration: 0.12 } }}
-                transition={{ duration: 0.18, ease: 'easeOut' }}
-                className="mt-2 rounded-btn bg-catFail/10 px-3 py-2 text-[12px] text-catFail"
-                role="alert"
-              >
-                {error}
-              </motion.p>
-            )}
-          </AnimatePresence>
-          <Button variant="primary" size="lg" className="mt-3 w-full" onClick={onNetworkSubmit} disabled={loading}>
-            {loading ? <Spinner size={16} /> : mode === 'register' ? t('login.tabRegister') : t('login.tabLogin')}
+    <div ref={viewportRef} className="mx-auto flex min-h-full max-w-[480px] flex-col px-4 pb-4 pt-2 text-ink">
+      <section className="overflow-hidden rounded-card bg-card">
+        {/* 日间保留右侧灯塔，深色取夜景下方灯火。 */}
+        <header className="flex aspect-[8/3] min-h-[112px] w-full flex-col gap-1.5 bg-[url('/print/coast.webp')] bg-cover bg-[position:48%_center] px-[6%] pt-[4.5%] dark:bg-[url('/print/night.webp')] dark:bg-[position:center_85%]">
+          <PrintBrand glyph={t('login.brandGlyph')} compact />
+          <p className="max-w-[63%] text-[clamp(12px,3.35vw,15px)] leading-normal">
+            {subtitle.slice(0, split)}
+            <span className="block">{subtitle.slice(split)}</span>
+          </p>
+        </header>
+        <div className="rounded-b-card border-x border-b border-brd p-[clamp(14px,4.5vw,20px)]">
+          <h2 className="font-print text-[22px] leading-snug">{t('login.guestTitle')}</h2>
+          <p className="mt-1 text-balance text-[13px] leading-relaxed text-t2">{t('login.guestHint')}</p>
+          <input
+            type="text"
+            value={nickname}
+            onChange={(e) => setNickname(e.target.value)}
+            placeholder={t('login.nicknamePlaceholder')}
+            aria-label={t('login.aria.nickname')}
+            className={cn(field, 'mt-3 bg-page')}
+          />
+          <Button
+            variant="primary"
+            size="lg"
+            className="mt-3 h-[clamp(44px,6vh,48px)] w-full text-[16px] font-semibold !shadow-none focus-visible:outline focus-visible:outline-offset-2 focus-visible:outline-pri"
+            onClick={onGuestStart}
+          >
+            {t('login.guestCta')}
           </Button>
-        </Card>
+        </div>
+      </section>
+
+      {/* 网络账号保持展开，提交失败时仅抖动该区域。 */}
+      <motion.div className="mt-3" animate={shake}>
+        <div className="mb-3 grid grid-cols-2 border-b border-brd">
+          {(['register', 'login'] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              aria-pressed={mode === tab}
+              onClick={() => { setMode(tab); setError(null) }}
+              className="-mb-px h-11 border-b-2 border-transparent text-[15px] text-t2 aria-pressed:border-pri aria-pressed:font-semibold aria-pressed:text-pri"
+            >
+              {tab === 'register' ? t('login.tabRegister') : t('login.tabLogin')}
+            </button>
+          ))}
+        </div>
+        <input
+          type="email"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          placeholder={t('login.emailPlaceholder')}
+          aria-label={t('login.aria.email')}
+          aria-invalid={!!error}
+          className={field}
+        />
+        <div className="relative mt-2">
+          <input
+            type={showPw ? 'text' : 'password'}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder={t('login.passwordPlaceholder')}
+            aria-label={t('login.aria.password')}
+            aria-invalid={!!error}
+            className={cn(field, 'pr-12')}
+          />
+          <EyeToggle visible={showPw} onToggle={() => setShowPw(v => !v)} label={showPw ? t('login.aria.hidePassword') : t('login.aria.showPassword')} />
+        </div>
+        <AnimatePresence initial={false}>
+          {mode === 'register' && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: reduce ? 0 : 0.2, ease: 'easeOut' }}
+              className="overflow-hidden"
+            >
+              <div className="relative mt-2">
+                <input
+                  type={showConfirmPw ? 'text' : 'password'}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder={t('login.confirmPasswordPlaceholder')}
+                  aria-label={t('login.aria.confirmPassword')}
+                  className={cn(field, 'pr-12')}
+                />
+                <EyeToggle visible={showConfirmPw} onToggle={() => setShowConfirmPw(v => !v)} label={showConfirmPw ? t('login.aria.hidePassword') : t('login.aria.showPassword')} />
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+        <AnimatePresence initial={false}>
+          {error && (
+            <motion.p
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, transition: { duration: reduce ? 0 : 0.12 } }}
+              transition={{ duration: reduce ? 0 : 0.18, ease: 'easeOut' }}
+              className="mt-2 text-[13px] text-catFail dark:text-red-300"
+              role="alert"
+            >
+              {error}
+            </motion.p>
+          )}
+        </AnimatePresence>
+        <Button
+          variant="secondary"
+          size="lg"
+          className="mt-3 h-[clamp(44px,6vh,48px)] w-full border-pri/40 text-[15px] font-semibold text-pri shadow-none"
+          onClick={onNetworkSubmit}
+          disabled={loading}
+        >
+          {loading ? <Spinner size={16} /> : mode === 'register' ? t('login.tabRegister') : t('login.tabLogin')}
+        </Button>
       </motion.div>
 
-      {/* 底部说明 */}
-      <p className="mt-auto pt-8 text-center text-[11px] text-t3">{t('login.footerNote')}</p>
-
-      {/* D12: 免责声明（双保险——AccountGate 强制先登录，首启首屏为 /login） */}
-      <p className="mt-3 text-center text-[11px] leading-relaxed text-t3">{t('login.disclaimer')}</p>
+      <footer className="mt-auto pt-5 text-t2">
+        <p className="text-balance text-center text-[12px]">{t('login.footerNote')}</p>
+        <p className="mt-3 text-balance text-center text-[11px] leading-4">{t('login.disclaimer')}</p>
+      </footer>
     </div>
   )
 }

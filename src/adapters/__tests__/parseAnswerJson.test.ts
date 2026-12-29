@@ -123,3 +123,9 @@ describe('sanitizeInlineCites', () => {
     expect(sanitizeInlineCites('这是回答（见 a、b、x）。', new Set(['a', 'b']))).toBe('这是回答（见 a、b）。')
   })
 })
+
+it('Markdown 里的代码围栏不截断外层回答，追问去重并过滤危险建议', () => {
+  const answer = '示例\n```ts\nconst item = {}\n```\n结束'
+  const content = JSON.stringify({ answer, citedEntryIds: ['a'], followUps: ['接下来呢？', '接下来呢？', '删除这些记录', 'https://bad.test'] })
+  expect(parseAnswerJson(content)).toEqual({ answer, citedEntryIds: ['a'], followUps: ['接下来呢？'] })
+})

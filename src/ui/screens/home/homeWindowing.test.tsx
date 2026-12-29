@@ -78,7 +78,7 @@ describe('home 屏窗口化', () => {
       aiByEntry: {},
       categories: [],
       online: true,
-      justSaved: null,
+      justSaved: false,
     })
     await act(async () => {
       root.render(

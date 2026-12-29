@@ -1,188 +1,310 @@
-// PRD trust pack t1（2026-10-05）：导出 .zip 备份的导入还原（PRD F5/§5/§7.2）。
-// 契约：docs/acceptance/prd-trust-pack.md §范围①b。
-// - parseZip：STORE-only 读取器（EOCD→central directory→local header），与 zipExport
-//   的 buildZip 镜像，零依赖；method≠0 抛 'invalid'（我们不产压缩包，收到即非本应用备份）。
-// - readBackup：读 entries.json（缺 → 抛 'invalid'：「不是有效的 AiJi 备份或版本过旧」）
-//   + ai.json / categories.json / tags.json（均可缺省）+ media/* 留内存，先给确认 sheet 计数。
-// - restoreBackup：新增式恢复——全部新 id，永不覆盖；processing 尸体 → failed；
-//   类别/标签按 slug upsert（冲突整条保留现有）；媒体按 media/<oldRef>. 前缀匹配，
-//   命中落新 ref、未命中丢 part；日聚合置 stale 待自然重算。
-//   返回计数两口径分开（E2 MINOR-2）：skippedParts=丢掉的媒体 part 数；
-//   skippedEntries=part 丢光整条跳过的条目数。
-// 落库全走 di.storage 单条 save*，ownerId 由 stampOwner 自动盖当前账号，导入方无需传。
+// v2 ZIP 先校验、预览，再新增式恢复。文件名、旧 owner 和旧 ID 均不能成为写入目标。
+import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
 import { di } from '@/app/di'
+import { t } from '@/app/i18n'
+import { useUiStore } from '@/app/store'
+import { db } from '@/data/db'
+import { isPhotoPart } from '@/domain/mediaRef'
 import type { Category, Entry, EntryAi, EntryPart, Tag } from '@/domain/types'
-
-// 备份里 status==='processing' 必是导出当时的处理中尸体（或中断残留）——还原后标失败可重试。
-const RESTORE_PROCESS_ERROR = '备份还原时原处理未完成，可重试'
+import { dexieStorage } from './dexieStorage'
+import { crc32, readOwnedZipMedia } from './zipExport'
 
 export interface ParsedBackup {
   entries: Entry[]
   aiByEntry: Record<string, EntryAi>
   categories: Category[]
   tags: Tag[]
-  // zip 内完整路径（'media/<ref>.<ext>'）→ 字节。恢复时按前缀匹配，扩展名不重建
-  // （防 extFromType 漂移导致导出/导入扩展名推断不一致）。
   media: Map<string, Uint8Array>
   entryCount: number
   mediaCount: number
+  missingMediaCount: number
+  affectedEntryCount: number
+  recoveredMediaCount: number
+  ownerRevision: number
 }
 
-// STORE-only zip 读取：EOCD（尾部扫签名）→ central directory → 各条 local header 取数据。
+function check(valid: unknown): asserts valid {
+  if (!valid) throw new Error('invalid')
+}
+
+// 早期版本的 CRC 表在低位为 0 时漏了右移，只兼容整包一致的旧算法。
+function legacyTable() {
+  const table = new Uint32Array(256)
+  for (let i = 0; i < table.length; i++) {
+    let c = i
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c
+    table[i] = c
+  }
+  return table
+}
+
+const decoder = new TextDecoder('utf-8', { fatal: true })
+
+// 对照中央目录与本地文件头。只接受 AiJi 使用的单卷 STORE 格式。
 export function parseZip(buf: Uint8Array): Map<string, Uint8Array> {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
-  // EOCD signature 0x06054b50，定长 22 字节（本应用不写 zip comment，但扫描兼容带 comment 的包）。
-  let eocd = -1
-  for (let i = buf.length - 22; i >= 0; i--) {
-    if (dv.getUint32(i, true) === 0x06054b50) {
-      eocd = i
-      break
-    }
-  }
-  if (eocd < 0) throw new Error('invalid')
-  const count = dv.getUint16(eocd + 10, true)
-  let pos = dv.getUint32(eocd + 16, true)
-  const dec = new TextDecoder()
+  const u16 = (offset: number) => dv.getUint16(offset, true)
+  const u32 = (offset: number) => dv.getUint32(offset, true)
+  let end = buf.length - 22
+  const min = Math.max(0, end - 0xffff)
+  while (end >= min && (u32(end) !== 0x06054b50 || end + 22 + u16(end + 20) !== buf.length)) end--
+  check(end >= min && !u32(end + 4))
+  const count = u16(end + 10)
+  const central = u32(end + 16)
+  check(count === u16(end + 8) && central + u32(end + 12) === end)
+  let pos = central
   const out = new Map<string, Uint8Array>()
+  let legacy: Uint32Array | undefined
+  let standard = false
   for (let n = 0; n < count; n++) {
-    if (pos + 46 > buf.length || dv.getUint32(pos, true) !== 0x02014b50) throw new Error('invalid')
-    const method = dv.getUint16(pos + 10, true)
-    if (method !== 0) throw new Error('invalid') // STORE only
-    const size = dv.getUint32(pos + 24, true) // uncompressed size（STORE 下 = compressed size）
-    const nameLen = dv.getUint16(pos + 28, true)
-    const extraLen = dv.getUint16(pos + 30, true)
-    const commentLen = dv.getUint16(pos + 32, true)
-    const localOff = dv.getUint32(pos + 42, true)
-    const name = dec.decode(buf.subarray(pos + 46, pos + 46 + nameLen))
-    // local header 的 name/extra 长度可能与 central 不同——以 local 为准定位数据起点。
-    if (localOff + 30 > buf.length || dv.getUint32(localOff, true) !== 0x04034b50) throw new Error('invalid')
-    const lNameLen = dv.getUint16(localOff + 26, true)
-    const lExtraLen = dv.getUint16(localOff + 28, true)
-    const dataStart = localOff + 30 + lNameLen + lExtraLen
-    if (dataStart + size > buf.length) throw new Error('invalid')
-    out.set(name, buf.subarray(dataStart, dataStart + size))
-    pos += 46 + nameLen + extraLen + commentLen
+    check(pos + 46 <= end && u32(pos) === 0x02014b50)
+    const flags = u16(pos + 8)
+    const expected = u32(pos + 16)
+    const size = u32(pos + 24)
+    const nameLen = u16(pos + 28)
+    const local = u32(pos + 42)
+    const next = pos + 46 + nameLen + u16(pos + 30) + u16(pos + 32)
+    check(next <= end && nameLen && !(flags & ~0x0800) && u16(pos + 10) === 0)
+    check(u32(pos + 20) === size && u16(pos + 34) === 0)
+    const name = decoder.decode(buf.subarray(pos + 46, pos + 46 + nameLen))
+    check(!out.has(name) && !name.includes('\\') && !name.includes('\0') &&
+      !name.startsWith('/') && !name.split('/').includes('..'))
+    check(local + 30 <= central && u32(local) === 0x04034b50)
+    check(u16(local + 6) === flags && u16(local + 8) === 0 && u32(local + 14) === expected)
+    check(u32(local + 18) === size && u32(local + 22) === size && u16(local + 26) === nameLen)
+    const start = local + 30 + nameLen + u16(local + 28)
+    check(start + size <= central && decoder.decode(buf.subarray(local + 30, local + 30 + nameLen)) === name)
+    const data = buf.subarray(start, start + size)
+    if (!legacy && crc32(data) === expected) {
+      if (size) standard = true
+    } else {
+      check(!standard)
+      legacy ??= legacyTable()
+      check(crc32(data, legacy) === expected)
+    }
+    out.set(name, data)
+    pos = next
   }
+  check(pos === end)
   return out
 }
 
 function parseJson<T>(raw: Uint8Array | undefined, fallback: T): T {
   if (!raw) return fallback
   try {
-    return JSON.parse(new TextDecoder().decode(raw)) as T
+    return JSON.parse(decoder.decode(raw)) as T
   } catch {
-    return fallback
+    throw new Error('invalid')
   }
 }
 
-// 读备份包 → 结构化内容 + 计数（确认 sheet 先展示，用户确认后才 restoreBackup）。
+function validName(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && !/[\\/\0]/.test(value) && value !== '..' && value !== '.'
+}
+
+function checkEntries(entries: Entry[]) {
+  check(Array.isArray(entries) && entries.length)
+  const ids = new Set<string>()
+  for (const e of entries) {
+    check(e && validName(e.id) && !ids.has(e.id) && Array.isArray(e.parts))
+    check(typeof e.createdAt === 'string' && Number.isFinite(Date.parse(e.createdAt)) &&
+      typeof e.updatedAt === 'string' && Number.isFinite(Date.parse(e.updatedAt)))
+    check(['idle', 'processing', 'ready', 'failed', 'offline-pending'].includes(e.status))
+    check(e.title === undefined || typeof e.title === 'string')
+    ids.add(e.id)
+    for (const p of e.parts) {
+      check(p && ['text', 'video', 'audio'].includes(p.type))
+      if (p.type === 'text') {
+        check(typeof p.content === 'string')
+      } else {
+        check(validName(p.ref) && Number.isFinite(p.durationSec) && p.durationSec >= 0)
+        check(p.mime === undefined || typeof p.mime === 'string')
+        check(p.transcript === undefined || typeof p.transcript === 'string')
+        if (p.type === 'video') {
+          check(p.caption === undefined || typeof p.caption === 'string')
+          for (const v of [p.width, p.height]) check(v === undefined || (Number.isFinite(v) && v >= 0))
+        }
+      }
+    }
+  }
+}
+
+function checkOwner(revision: number) {
+  if (revision !== getOwnerRevision()) throw new Error(t('settings.zipOwnerChanged'))
+}
+
+// 按最后一个扩展名精确匹配，避免 x 误取 x.poster.jpg，兼容 e1.opus.bin。
+function indexMedia(media: Map<string, Uint8Array>) {
+  const byRef = new Map<string, Uint8Array>()
+  for (const [name, data] of media) {
+    const dot = name.lastIndexOf('.')
+    if (dot <= 'media/'.length || dot === name.length - 1) continue
+    const ref = name.slice('media/'.length, dot)
+    check(validName(ref) && !byRef.has(ref))
+    byRef.set(ref, data)
+  }
+  return byRef
+}
+
 export async function readBackup(file: Blob): Promise<ParsedBackup> {
-  const buf = new Uint8Array(await file.arrayBuffer())
-  const files = parseZip(buf)
-  const entriesRaw = files.get('entries.json')
-  // entries.json 是 v2 备份的机器可还原真源；缺 = v1 旧包（只有 markdown，有损）或非 AiJi 包。
-  if (!entriesRaw) throw new Error('invalid')
-  const entries = parseJson<Entry[]>(entriesRaw, [])
-  if (!Array.isArray(entries)) throw new Error('invalid')
+  const ownerRevision = getOwnerRevision()
+  const files = parseZip(new Uint8Array(await file.arrayBuffer()))
+  // 旧版单条/类别 v1 只有有损 Markdown，没有可安全重建条目的结构化数据。
+  check(files.has('entries.json'))
+  const entries = parseJson<Entry[]>(files.get('entries.json'), [])
+  checkEntries(entries)
+  if (files.has('manifest.json')) {
+    const manifest = parseJson<{ version?: number; entryCount?: number }>(files.get('manifest.json'), {})
+    check(manifest?.version === 2 && (manifest.entryCount === undefined || manifest.entryCount === entries.length))
+  }
   const aiByEntry = parseJson<Record<string, EntryAi>>(files.get('ai.json'), {})
   const categories = parseJson<Category[]>(files.get('categories.json'), [])
   const tags = parseJson<Tag[]>(files.get('tags.json'), [])
+  check(aiByEntry && typeof aiByEntry === 'object' && !Array.isArray(aiByEntry))
+  for (const [id, ai] of Object.entries(aiByEntry)) {
+    check(ai && ai.entryId === id && typeof ai.category === 'string' && Array.isArray(ai.tags) &&
+      ai.tags.every(s => typeof s === 'string') && ai.facets && typeof ai.facets === 'object')
+  }
+  check(Array.isArray(categories) && Array.isArray(tags))
+  for (const item of [...categories, ...tags]) {
+    check(item && typeof item.slug === 'string' && item.slug && typeof item.label === 'string')
+  }
+  for (const c of categories) check(Array.isArray(c.aliases) && c.aliases.every(s => typeof s === 'string'))
+
   const media = new Map<string, Uint8Array>()
   for (const [name, data] of files) {
-    if (name.startsWith('media/')) media.set(name, data)
+    if (name.startsWith('media/') && data.length) media.set(name, data)
   }
-  return { entries, aiByEntry, categories, tags, media, entryCount: entries.length, mediaCount: media.size }
+  const byRef = indexMedia(media)
+  const required = new Set<string>()
+  const trusted = new Set<string>()
+  // 不能用外部 ZIP 中的 ref 任意读取共享 OPFS。只补当前账号同一条记录引用的同一原件。
+  const current = new Map(useUiStore.getState().entries.filter(e => e.ownerId === getCurrentOwner()).map(e => [e.id, e]))
+  for (const entry of entries) {
+    for (const part of entry.parts) {
+      if (part.type === 'text') continue
+      required.add(part.ref)
+      if (!byRef.has(part.ref) && current.get(entry.id)?.parts.some(p => p.type === part.type && p.ref === part.ref)) {
+        trusted.add(part.ref)
+      }
+    }
+  }
+  let recoveredMediaCount = 0
+  for (const ref of trusted) {
+    const original = await readOwnedZipMedia(ref, ownerRevision)
+    if (!original) continue
+    media.set(`media/${ref}.bin`, original.data)
+    byRef.set(ref, original.data)
+    recoveredMediaCount++
+  }
+  checkOwner(ownerRevision)
+  const missingMediaCount = [...required].filter(ref => !byRef.has(ref)).length
+  const affectedEntryCount = entries.filter(e => e.parts.some(p => p.type !== 'text' && !byRef.has(p.ref))).length
+  return {
+    entries, aiByEntry, categories, tags, media, ownerRevision, entryCount: entries.length,
+    mediaCount: required.size - missingMediaCount, missingMediaCount, affectedEntryCount, recoveredMediaCount,
+  }
 }
 
-// 媒体 part 按 'media/<oldRef>.' 前缀匹配 zip 内文件（扩展名不重建）。
-function findMedia(media: Map<string, Uint8Array>, ref: string): Uint8Array | undefined {
-  const prefix = `media/${ref}.`
-  for (const [name, data] of media) {
-    if (name.startsWith(prefix)) return data
+// 缺原件的位置保留文字说明，避免空壳或无效 ref 被同步引擎永久排队上传。
+function missingPart(part: Exclude<EntryPart, { type: 'text' }>): EntryPart {
+  const photo = part.type === 'video' && isPhotoPart(part)
+  const label = t(photo ? 'settings.zipPhoto' : part.type === 'audio' ? 'settings.zipAudio' : 'settings.zipVideo')
+  const lines = [t('settings.zipMissingPart', { label })]
+  if (part.durationSec) lines.push(t('settings.zipDuration', { seconds: part.durationSec }))
+  if (part.type === 'video') {
+    if (part.width && part.height) lines.push(`${part.width} × ${part.height}`)
+    if (part.caption) lines.push(part.caption)
   }
-  return undefined
+  if (part.transcript) lines.push(part.transcript)
+  return { type: 'text', content: lines.join('\n') }
 }
 
-// 新增式还原：全部新 id（crypto.randomUUID），永不覆盖现有数据。返回计数供 toast。
-// skippedParts / skippedEntries 两口径分开（E2 MINOR-2），toast 单位不再混「条」。
-export async function restoreBackup(
-  parsed: ParsedBackup,
-): Promise<{ entries: number; media: number; skippedParts: number; skippedEntries: number }> {
-  // 1. 类别/标签按 slug upsert：slug 已存在整条保留现有（用户可能已策展改名/合并）；
-  //    新增插入 usageCount=0（备份里的计数对本机无意义）。
-  const [existingCats, existingTags] = await Promise.all([di.storage.listCategories(), di.storage.listTags()])
-  const catSlugs = new Set(existingCats.map((c) => c.slug))
-  const tagSlugs = new Set(existingTags.map((t) => t.slug))
-  for (const c of parsed.categories) {
-    if (catSlugs.has(c.slug)) continue
-    const { ownerId: _drop, ...rest } = c
-    await di.storage.saveCategory({ ...rest, usageCount: 0 })
-    catSlugs.add(c.slug)
+async function persist(parsed: ParsedBackup, entries: Entry[]) {
+  const { storage } = di
+  const cats = new Set((await storage.listCategories()).map(c => c.slug))
+  const tags = new Set((await storage.listTags()).map(tag => tag.slug))
+  for (const { ownerId: _o, ...c } of parsed.categories) {
+    if (cats.has(c.slug)) continue
+    checkOwner(parsed.ownerRevision)
+    await storage.saveCategory({ ...c, usageCount: 0 })
+    cats.add(c.slug)
   }
-  for (const tg of parsed.tags) {
-    if (tagSlugs.has(tg.slug)) continue
-    const { ownerId: _drop, ...rest } = tg
-    await di.storage.saveTag({ ...rest, usageCount: 0 })
-    tagSlugs.add(tg.slug)
+  for (const { ownerId: _o, ...tag } of parsed.tags) {
+    if (tags.has(tag.slug)) continue
+    checkOwner(parsed.ownerRevision)
+    await storage.saveTag({ ...tag, usageCount: 0 })
+    tags.add(tag.slug)
   }
-
-  // 2. 条目逐条还原。
-  let restored = 0
-  let mediaRestored = 0
-  let skippedParts = 0
-  let skippedEntries = 0
-  for (const e of parsed.entries) {
-    const parts: EntryPart[] = []
-    for (const p of e.parts) {
-      if (p.type === 'text') {
-        parts.push({ ...p })
-        continue
-      }
-      const data = findMedia(parsed.media, p.ref)
-      if (!data) {
-        skippedParts++
-        continue
-      }
-      const newRef = crypto.randomUUID()
-      // data 是整个 zip buffer 上的 subarray 视图——new Uint8Array(view) 拷贝出独立
-      // ArrayBuffer 区间（视图直接作 BlobPart 类型不符；用 data.buffer 更会把整个 zip
-      // 当成媒体内容写进去）。
-      await di.storage.saveMedia(newRef, new Blob([new Uint8Array(data)]))
-      mediaRestored++
-      parts.push({ ...p, ref: newRef })
+  for (const { ownerId: _o, deletedAt: _d, ...e } of entries) {
+    const ai = Object.hasOwn(parsed.aiByEntry, e.id) ? parsed.aiByEntry[e.id] : undefined
+    const id = crypto.randomUUID()
+    const aiId = ai ? crypto.randomUUID() : undefined
+    checkOwner(parsed.ownerRevision)
+    await storage.saveEntry({
+      ...e, id, aiId, status: e.status === 'processing' ? 'failed' : e.status,
+      processError: e.status === 'processing' ? t('settings.zipProcessingInterrupted') : e.processError,
+    })
+    if (ai && aiId) {
+      checkOwner(parsed.ownerRevision)
+      await storage.saveEntryAi({ ...ai, id: aiId, entryId: id })
     }
-    // 原有 part 全部丢光 → 整条跳过（空壳条目无意义），单独计 skippedEntries。
-    if (e.parts.length > 0 && parts.length === 0) {
-      skippedEntries++
-      continue
-    }
-
-    const newId = crypto.randomUUID()
-    const oldAi = parsed.aiByEntry[e.id]
-    const newAiId = oldAi ? crypto.randomUUID() : undefined
-    const { ownerId: _o, deletedAt: _d, ...rest } = e
-    const entry: Entry = {
-      ...rest,
-      id: newId,
-      parts,
-      status: e.status === 'processing' ? 'failed' : e.status,
-      processError: e.status === 'processing' ? RESTORE_PROCESS_ERROR : e.processError,
-      aiId: newAiId,
-    }
-    await di.storage.saveEntry(entry)
-    if (oldAi && newAiId) {
-      await di.storage.saveEntryAi({ ...oldAi, id: newAiId, entryId: newId })
-    }
-    restored++
   }
-
-  // 3. 日聚合全部置 stale（摘要页开时自然重算，导入条目进入 digest）；周/月不动。
-  const aggregates = await di.storage.listAggregates()
-  for (const ag of aggregates) {
+  for (const ag of await storage.listAggregates()) {
     if (ag.scope.type === 'day' && !ag.stale) {
-      await di.storage.saveAggregate({ ...ag, stale: true })
+      checkOwner(parsed.ownerRevision)
+      await storage.saveAggregate({ ...ag, stale: true })
     }
   }
+  checkOwner(parsed.ownerRevision)
+}
 
-  return { entries: restored, media: mediaRestored, skippedParts, skippedEntries }
+export async function restoreBackup(parsed: ParsedBackup) {
+  checkOwner(parsed.ownerRevision)
+  const byRef = indexMedia(parsed.media)
+  const entries: Entry[] = []
+  const staged: string[] = []
+  let skippedParts = 0
+  try {
+    // 先把原件写到新 ref，再提交记录。不同条目不能复用 ref，硬删除会级联删文件。
+    for (const entry of parsed.entries) {
+      const parts: EntryPart[] = []
+      for (const p of entry.parts) {
+        if (p.type === 'text') {
+          parts.push({ ...p })
+          continue
+        }
+        const bytes = byRef.get(p.ref)
+        if (!bytes?.length) {
+          skippedParts++
+          parts.push(missingPart(p))
+          continue
+        }
+        checkOwner(parsed.ownerRevision)
+        const ref = crypto.randomUUID()
+        staged.push(ref)
+        try {
+          await di.storage.saveMedia(ref, new Blob([new Uint8Array(bytes)], { type: p.mime }))
+        } catch {
+          throw new Error(t('settings.zipWriteFailed'))
+        }
+        parts.push({ ...p, ref })
+      }
+      entries.push({ ...entry, parts })
+    }
+    checkOwner(parsed.ownerRevision)
+    // 普通 noteTransaction 不含 tagsScoped。备份需把标签、分类、记录、AI、摘要和 outbox 一起提交。
+    const commit = async () => { await persist(parsed, entries) }
+    if (di.storage === dexieStorage) {
+      await db.transaction('rw', [
+        db.entries, db.entryAi, db.categoriesScoped, db.tagsScoped, db.aggregates, db.syncOutbox, db.syncState,
+      ], commit)
+    } else {
+      await commit()
+    }
+  } catch (error) {
+    for (const ref of staged) await di.storage.deleteMedia(ref).catch(() => {})
+    throw error
+  }
+  return { entries: entries.length, media: staged.length, skippedParts, skippedEntries: 0 }
 }

@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useEffect, useId, useRef, useState } from 'react'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { Capacitor } from '@capacitor/core'
 import { AnimatePresence } from 'framer-motion'
-import { Button, Card, EmptyState, ReminderCreator, Sheet, Toast, cn } from '@/ui/components'
+import { Button, EmptyState, ReminderCreator, Sheet, Skeleton, Toast, useBackDismiss } from '@/ui/components'
 import { useUiStore } from '@/app/store'
+import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
 import { di } from '@/app/di'
 import { t } from '@/app/i18n'
 import { useT } from '@/app/i18n/useT'
@@ -11,10 +12,62 @@ import { enrichLocation } from '@/adapters/geocoding'
 import { exportEntryZip, shareEntry, canShareEntry } from '@/adapters/zipExport'
 import { canShareFiles, type SaveResult } from '@/adapters/fileShare'
 import type { EntryAi, EntryPart, EntryStatus, Reminder } from '@/domain/types'
+import { isPhotoPart } from '@/domain/mediaRef'
+import { EditableParts, GrowingField, RecordView } from './FolioParts'
 import { AudioPlayer, VideoThumb, LocationBadge } from './PartView'
 import { AiPanel, type AiState } from './AiPanel'
-import { formatTitle, formatDateTime, formatDuration, partTypeLabel, tagLabel } from './helpers'
-import { ChevronLeft, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react'
+import { QuoteCard } from '@/ui/quoteCard'
+import { useEditorViewport } from './useEditorViewport'
+import { useDetailDialog } from './useDetailDialog'
+import { readCitation, useCitationHighlight, type Citation } from './useCitationHighlight'
+import { applyPartEdits, latestEditDraft, partEditValues, readEditDraft, useEditRecovery, type EditScope, type PartsEditValue } from './editDrafts'
+import { categoryLabel, formatTitle, formatDateTime, formatDuration, partTypeLabel, tagLabel } from './helpers'
+import { ArrowLeft, Columns2, Download, List, Lock, MoreHorizontal, Pencil, Rows2, Share2, SquareArrowOutUpRight, Trash2, Unlock, X } from 'lucide-react'
+import './detail.css'
+
+// Parts predate stable ids. Content signatures keep an inline editor attached to
+// its part when an earlier row is removed, including after an unchanged reload.
+function partSignature(part: EntryPart): string {
+  return part.type === 'text'
+    ? JSON.stringify([part.type, part.content, part.mediaType])
+    : JSON.stringify([part.type, part.ref, part.durationSec, part.transcript, part.mime, part.mediaType,
+        // Keep the previous fingerprint for entries without a caption so
+        // existing session drafts can still be resumed after an upgrade.
+        ...(part.type === 'video' && part.caption !== undefined ? [part.caption] : [])])
+}
+
+class PartChangedError extends Error {}
+
+function editableAiSignature(ai: EntryAi): string {
+  return JSON.stringify([ai.titleSuggestion, ai.summary, ai.category, ai.tags])
+}
+
+function editablePartsSignature(parts: EntryPart[], title?: string): string {
+  return JSON.stringify([title ?? '', parts.map(partSignature)])
+}
+
+// Background status/location writes can bump updatedAt during reload. Use a
+// fingerprint of the editable fields and part identities, without storing refs
+// or a duplicate copy of the original content in sessionStorage.
+function partsRecoveryVersion(parts: EntryPart[], title?: string): string {
+  const signature = editablePartsSignature(parts, title)
+  let left = 0x811c9dc5
+  let right = 0x9e3779b9
+  for (let i = 0; i < signature.length; i++) {
+    const code = signature.charCodeAt(i)
+    left = Math.imul(left ^ code, 0x01000193)
+    right = Math.imul(right ^ code, 0x85ebca6b)
+  }
+  return `content:${signature.length}:${left >>> 0}:${right >>> 0}`
+}
+
+function RecoveryNotice({ recovered, error }: { recovered: boolean; error: 'read' | 'write' | null }) {
+  const t = useT()
+  return <>
+    {recovered && <p role="status" className="text-[12px] text-pri">{t('detail.editDraftRecovered')}</p>}
+    {error && <p role="alert" className="text-[12px] text-catFail">{t(error === 'read' ? 'detail.editDraftReadFailed' : 'detail.editDraftStorageFailed')}</p>}
+  </>
+}
 
 function statusToAiState(s: EntryStatus): AiState {
   if (s === 'processing') return 'processing'
@@ -23,84 +76,54 @@ function statusToAiState(s: EntryStatus): AiState {
   return 'processing'
 }
 
-function TopBar({ title, onBack, onMore }: { title: string; onBack: () => void; onMore?: () => void }) {
+function TopBar({ title, onBack, onMore, onEdit, stacked, onStack, highlight, source, onRead, busy }: {
+  title: string
+  onBack: () => void
+  onMore?: () => void
+  onEdit?: () => void
+  stacked?: boolean
+  onStack?: () => void
+  highlight?: ReturnType<typeof useCitationHighlight>
+  source?: boolean
+  onRead?: () => void
+  busy?: boolean
+}) {
   const t = useT()
   return (
-    <div className="flex h-11 items-center">
-      <button
-        type="button"
-        onClick={onBack}
-        aria-label={t('common.back')}
-        className="-ml-2 flex size-11 items-center justify-center rounded-full text-ink transition-all duration-base ease-out hover:bg-page active:scale-90 focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-      >
-        <ChevronLeft size={26} strokeWidth={2} />
-      </button>
-      <h1 className="flex-1 text-center text-[17px] font-bold text-ink">{title}</h1>
-      {onMore ? (
-        <button
-          type="button"
-          onClick={onMore}
-          aria-label={t('detail.aria.more')}
-          className="-mr-2 flex size-11 items-center justify-center rounded-full text-t2 transition-all duration-base ease-out hover:bg-page active:scale-90 focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-        >
-          <MoreHorizontal size={22} strokeWidth={2} />
+    <header className="detail-toolbar">
+      <div className="detail-toolbar__row">
+        <button type="button" onClick={onBack} aria-label={t('common.back')} className="detail-back">
+          <ArrowLeft size={20} /> <span>{title}</span>
         </button>
-      ) : (
-        <span className="size-11" />
+        {source && <button type="button" onClick={onRead} disabled={busy} aria-label={t('detail.viewRecord')} className="detail-read">{t('detail.folio.read')}</button>}
+        {onStack && (
+          <button type="button" onClick={onStack} aria-label={t(stacked ? 'detail.folio.pair' : 'detail.folio.stack')} className="detail-icon-button">
+            {stacked ? <Columns2 size={20} /> : <Rows2 size={20} />}
+          </button>
+        )}
+        {onEdit && (
+          <button type="button" disabled={busy} onClick={onEdit} aria-label={t('detail.manualEdit')} className="detail-icon-button">
+            <Pencil size={19} />
+          </button>
+        )}
+        {onMore && (
+          <button type="button" disabled={busy} onClick={onMore} aria-label={t('detail.aria.more')} className="detail-icon-button">
+            <MoreHorizontal size={21} />
+          </button>
+        )}
+      </div>
+      {highlight && (
+        <div className="detail-reference">
+          {highlight.missing
+            ? <span role="status">{t('detail.folio.missing')}</span>
+            : highlight.group && <span>{t(highlight.group === 'images' ? 'detail.folio.images' : 'detail.folio.videos')}</span>}
+          <button type="button" className="detail-clear-highlight" onClick={highlight.clear}>
+            {t(highlight.missing ? 'common.close' : 'detail.clearHighlight')}
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
       )}
-    </div>
-  )
-}
-
-// 记录视图：片段自然合并的阅读流。连续文本合并成块，音视频保留播放器，不显示每片时间戳/模态标签。
-function RecordView({ parts }: { parts: EntryPart[] }) {
-  type Group = { type: 'text'; contents: string[] } | { type: 'media'; part: EntryPart }
-  const groups: Group[] = []
-  for (const p of parts) {
-    if (p.type === 'text') {
-      const last = groups[groups.length - 1]
-      if (last && last.type === 'text') last.contents.push(p.content)
-      else groups.push({ type: 'text', contents: [p.content] })
-    } else {
-      groups.push({ type: 'media', part: p })
-    }
-  }
-  return (
-    <div className="flex flex-col gap-4">
-      {groups.map((g, i) => {
-        if (g.type === 'text') {
-          return (
-            <div key={i} className="flex flex-col gap-2">
-              {g.contents.map((c, j) => (
-                <p key={j} className="whitespace-pre-wrap break-words text-[15px] leading-relaxed text-ink">{c}</p>
-              ))}
-            </div>
-          )
-        }
-        const p = g.part
-        if (p.type === 'audio') {
-          return (
-            <div key={i} className="flex flex-col gap-2">
-              <AudioPlayer mediaRef={p.ref} durationSec={p.durationSec} />
-              {p.transcript && (
-                <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-t2">{p.transcript}</p>
-              )}
-            </div>
-          )
-        }
-        if (p.type === 'video') {
-          return (
-            <div key={i} className="flex flex-col gap-2">
-              <VideoThumb mediaRef={p.ref} durationSec={p.durationSec} />
-              {p.transcript && (
-                <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-t2">{p.transcript}</p>
-              )}
-            </div>
-          )
-        }
-        return null
-      })}
-    </div>
+    </header>
   )
 }
 
@@ -110,53 +133,133 @@ function SourcePartView({
   iso,
   onRemove,
   onEditText,
+  busy,
+  onEditingChange,
+  scope,
+  version,
+  editValue,
+  index,
+  onBeginEdit,
+  onWarning,
 }: {
   part: EntryPart
   iso: string
-  onRemove: () => void
-  onEditText: (content: string) => void
+  onRemove: () => Promise<void>
+  onEditText: (content: string) => Promise<void>
+  busy: boolean
+  onEditingChange: (editing: boolean) => void
+  scope: EditScope
+  version: string
+  editValue: PartsEditValue
+  index: number
+  onBeginEdit: () => boolean
+  onWarning: (message: string) => void
 }) {
   const t = useT()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(part.type === 'text' ? part.content : '')
+  const recovery = useEditRecovery(scope, 'source', version, editValue)
+  const [saving, setSaving] = useState(false)
+  const [removing, setRemoving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const pending = useRef(false)
+  const editButton = useRef<HTMLButtonElement>(null)
+  const restoreEditFocus = useRef(false)
+  useEffect(() => {
+    if (!editing && restoreEditFocus.current) {
+      restoreEditFocus.current = false
+      editButton.current?.focus()
+    }
+  }, [editing])
+  const handleSave = async () => {
+    const text = draft.trim()
+    if (!text || pending.current || busy) return
+    pending.current = true
+    setSaving(true)
+    setError(null)
+    const savedToken = recovery.checkpoint()
+    try {
+      await onEditText(text)
+      if (!recovery.clearSaved(savedToken)) onWarning(t('detail.editDraftCleanupFailed'))
+      restoreEditFocus.current = true
+      setEditing(false)
+      onEditingChange(false)
+    } catch (cause) {
+      setError(cause instanceof PartChangedError ? t('detail.partChanged') : t('detail.saveFailed'))
+    } finally {
+      pending.current = false
+      setSaving(false)
+    }
+  }
+  const handleRemove = async () => {
+    if (pending.current || busy) return
+    pending.current = true
+    setRemoving(true)
+    setError(null)
+    try {
+      await onRemove()
+    } catch {
+      setError(t('detail.deletePartFailed'))
+    } finally {
+      pending.current = false
+      setRemoving(false)
+    }
+  }
   const helper = `${formatDateTime(iso)} · ${partTypeLabel(part)}${
-    part.type !== 'text' ? ' ' + formatDuration(part.durationSec) : ''
+    part.type !== 'text' && !(part.type === 'video' && isPhotoPart(part)) ? ' ' + formatDuration(part.durationSec) : ''
   }`
-  const inputCls =
-    'w-full rounded-btn border border-brd bg-card px-3 py-2 text-[13px] text-ink outline-none focus:border-pri focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card'
   return (
-    <Card className="relative flex flex-col gap-2">
-      <div className="flex items-center justify-between gap-2 pr-9">
-        <p className="text-[11px] text-t3">{helper}</p>
+    <article className="detail-source-part">
+      <div className="detail-source-part__header">
+        <p className="detail-source-part__meta">{helper}</p>
+        <div className="detail-source-part__actions">
+          {!editing && part.type === 'text' && (
+            <button
+              type="button"
+              ref={editButton}
+              data-edit-part
+              disabled={busy}
+              onClick={() => { if (!onBeginEdit()) return; recovery.begin(version); setDraft(part.content); setError(null); setEditing(true); onEditingChange(true) }}
+              aria-label={t('detail.aria.editText')}
+              className="detail-icon-button disabled:opacity-40"
+            >
+              <Pencil size={15} strokeWidth={1.8} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleRemove()}
+            disabled={busy || saving || removing || editing}
+            aria-label={t('detail.aria.deletePart')}
+            className="detail-icon-button disabled:opacity-40"
+          >
+            <Trash2 size={15} strokeWidth={1.8} />
+          </button>
+        </div>
       </div>
-      <button
-        type="button"
-        onClick={onRemove}
-        aria-label={t('detail.aria.deletePart')}
-        className="absolute right-1 top-1 flex size-9 items-center justify-center rounded-full text-t3 cursor-pointer transition duration-base ease-out active:scale-[0.97] active:bg-pri/10 focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card outline-none"
-      >
-        <Trash2 size={14} strokeWidth={2.2} />
-      </button>
       {part.type === 'text' && (
         editing ? (
           <div className="flex flex-col gap-2">
-            <textarea
+            <GrowingField
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              rows={4}
+              aria-label={t('detail.aria.editText')}
+              disabled={saving}
+              onChange={(e) => {
+                const text = e.target.value
+                setDraft(text)
+                recovery.change({ ...editValue, parts: editValue.parts.map((value, at) => at === index ? { ...value, text } : value) })
+              }}
               autoFocus
-              className={inputCls}
+              className="detail-field"
             />
+            <RecoveryNotice recovered={false} error={recovery.storageError} />
             <div className="flex items-center gap-2">
               <Button
                 type="button"
                 size="sm"
                 variant="primary"
-                onClick={() => {
-                  const text = draft.trim()
-                  if (text) onEditText(text)
-                  setEditing(false)
-                }}
+                onClick={() => void handleSave()}
+                disabled={busy || saving || !draft.trim()}
               >
                 {t('common.confirm')}
               </Button>
@@ -165,9 +268,14 @@ function SourcePartView({
                 size="sm"
                 variant="ghost"
                 className="text-t3"
+                disabled={saving}
                 onClick={() => {
+                  if (!recovery.discard()) { setError(t('detail.editDraftDiscardFailed')); return }
                   setDraft(part.content)
+                  setError(null)
+                  restoreEditFocus.current = true
                   setEditing(false)
+                  onEditingChange(false)
                 }}
               >
                 {t('common.cancel')}
@@ -175,36 +283,28 @@ function SourcePartView({
             </div>
           </div>
         ) : (
-          <div className="relative pr-9">
-            <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink">{part.content}</p>
-            <button
-              type="button"
-              onClick={() => { setDraft(part.content); setEditing(true) }}
-              aria-label={t('detail.aria.editText')}
-              className="absolute right-0 top-0 flex size-9 items-center justify-center rounded-full text-t3 cursor-pointer transition duration-base ease-out active:scale-[0.97] active:bg-pri/10 focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card outline-none"
-            >
-              <Pencil size={13} strokeWidth={2.2} />
-            </button>
-          </div>
+          <p className="detail-source-part__text">{part.content}</p>
         )
       )}
       {part.type === 'audio' && (
         <>
           {part.transcript && (
-            <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink">{part.transcript}</p>
+            <p className="detail-source-part__text">{part.transcript}</p>
           )}
           <AudioPlayer mediaRef={part.ref} durationSec={part.durationSec} />
         </>
       )}
       {part.type === 'video' && (
         <>
-          <VideoThumb mediaRef={part.ref} durationSec={part.durationSec} />
+          <VideoThumb mediaRef={part.ref} durationSec={part.durationSec} photo={isPhotoPart(part)} />
+          {isPhotoPart(part) && part.caption && <p className="detail-caption">{part.caption}</p>}
           {part.transcript && (
-            <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-t2">{part.transcript}</p>
+            <p className="detail-transcript">{part.transcript}</p>
           )}
         </>
       )}
-    </Card>
+      {error && <p role="alert" className="detail-source-part__error">{error}</p>}
+    </article>
   )
 }
 
@@ -214,25 +314,41 @@ function SourcePartView({
 // AI 面板编辑：改 title / summary / category / tags → updateEntryAi(entryId, patch)。
 function AiEditSheet({
   ai,
+  scope,
   onSave,
   onClose,
+  onWarning,
 }: {
   ai: EntryAi
+  scope: EditScope
   onSave: (patch: Partial<EntryAi>) => Promise<void> | void
   onClose: () => void
+  onWarning: (message: string) => void
 }) {
   const t = useT()
   const categories = useUiStore((s) => s.categories)
   const tags = useUiStore((s) => s.tags)
-  const [title, setTitle] = useState(ai.titleSuggestion ?? '')
-  const [summary, setSummary] = useState(ai.summary ?? '')
-  const [category, setCategory] = useState(ai.category)
   // 标签按 label 编辑（逗号分隔），保存时映射回 slug：已知 label→slug，未知 label slugify。
-  const [tagsText, setTagsText] = useState(() => ai.tags.map((slug) => tagLabel(slug, tags)).join('，'))
+  const version = `${ai.version}:${ai.createdAt}`
+  const recovery = useEditRecovery(scope, 'ai', version, { title: ai.titleSuggestion ?? '', summary: ai.summary ?? '', category: ai.category, tagsText: ai.tags.map((slug) => tagLabel(slug, tags)).join('，') })
+  const { title, summary, category, tagsText } = recovery.value
   const [saving, setSaving] = useState(false)
+  const savePending = useRef(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [baseline] = useState(() => editableAiSignature(ai))
+  const conflict = editableAiSignature(ai) !== baseline || recovery.baseVersion !== version
+  const fieldId = useId()
 
   const handleSave = async () => {
+    if (savePending.current) return
+    if (conflict) {
+      setSaveError(t('detail.editConflict'))
+      return
+    }
+    savePending.current = true
     setSaving(true)
+    setSaveError(null)
+    const savedToken = recovery.checkpoint()
     try {
       const slugs = tagsText
         .split(/[，,]/)
@@ -248,10 +364,18 @@ function AiEditSheet({
         category,
         tags: slugs,
       })
+      if (!recovery.clearSaved(savedToken)) onWarning(t('detail.editDraftCleanupFailed'))
       onClose()
+    } catch {
+      setSaveError(t('detail.saveFailed'))
     } finally {
+      savePending.current = false
       setSaving(false)
     }
+  }
+  const handleDiscard = () => {
+    if (!recovery.discard()) { setSaveError(t('detail.editDraftDiscardFailed')); return }
+    onClose()
   }
 
   const inputCls = 'w-full rounded-btn border border-brd bg-card px-3 py-2 text-[13px] text-ink outline-none focus:border-pri focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card'
@@ -260,28 +384,32 @@ function AiEditSheet({
     <Sheet
       title={t('detail.editAiTitle')}
       onClose={onClose}
+      dismissible={!saving}
       footer={
         <>
-          <Button type="button" variant="secondary" className="flex-1" onClick={onClose}>
+          <Button type="button" variant="secondary" className="flex-1" onClick={handleDiscard} disabled={saving}>
             {t('common.cancel')}
           </Button>
           <Button type="button" variant="primary" className="flex-1" onClick={handleSave} disabled={saving}>
-            {t('common.save')}
+            {saving ? t('detail.saving') : t('common.save')}
           </Button>
         </>
       }
     >
+      <RecoveryNotice recovered={recovery.recovered} error={recovery.storageError} />
+      <p className="text-[11px] text-t3">{t('detail.editDraftNotice')}</p>
+      {conflict && <p role="alert" className="text-[12px] text-catFail">{t('detail.editConflict')}</p>}
       <div className="flex flex-col gap-1.5">
-        <label className="text-[11px] text-t2">{t('detail.title')}</label>
-        <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} className={inputCls} placeholder={t('detail.noTitle')} />
+        <label htmlFor={`${fieldId}-title`} className="text-[11px] text-t2">{t('detail.aiSuggestedTitle')}</label>
+        <input id={`${fieldId}-title`} type="text" value={title} disabled={saving} onChange={(e) => recovery.change({ ...recovery.value, title: e.target.value })} className={inputCls} placeholder={t('detail.noTitle')} />
       </div>
       <div className="flex flex-col gap-1.5">
-        <label className="text-[11px] text-t2">{t('detail.summary')}</label>
-        <textarea value={summary} onChange={(e) => setSummary(e.target.value)} rows={3} className={inputCls} placeholder={t('detail.noSummary')} />
+        <label htmlFor={`${fieldId}-summary`} className="text-[11px] text-t2">{t('detail.summary')}</label>
+        <textarea id={`${fieldId}-summary`} value={summary} disabled={saving} onChange={(e) => recovery.change({ ...recovery.value, summary: e.target.value })} rows={3} className={inputCls} placeholder={t('detail.noSummary')} />
       </div>
       <div className="flex flex-col gap-1.5">
-        <label className="text-[11px] text-t2">{t('detail.category')}</label>
-        <select value={category} onChange={(e) => setCategory(e.target.value)} className={inputCls}>
+        <label htmlFor={`${fieldId}-category`} className="text-[11px] text-t2">{t('detail.category')}</label>
+        <select id={`${fieldId}-category`} value={category} disabled={saving} onChange={(e) => recovery.change({ ...recovery.value, category: e.target.value })} className={inputCls}>
           <option value="">{t('detail.uncategorized')}</option>
           {categories.map((c) => (
             <option key={c.slug} value={c.slug}>
@@ -291,123 +419,160 @@ function AiEditSheet({
         </select>
       </div>
       <div className="flex flex-col gap-1.5">
-        <label className="text-[11px] text-t2">{t('detail.tags')}</label>
-        <input type="text" value={tagsText} onChange={(e) => setTagsText(e.target.value)} className={inputCls} placeholder={t('detail.tagsPlaceholder')} />
+        <label htmlFor={`${fieldId}-tags`} className="text-[11px] text-t2">{t('detail.tags')}</label>
+        <input id={`${fieldId}-tags`} type="text" value={tagsText} disabled={saving} onChange={(e) => recovery.change({ ...recovery.value, tagsText: e.target.value })} className={inputCls} placeholder={t('detail.tagsPlaceholder')} />
       </div>
+      {saveError && <p role="alert" className="text-[12px] text-catFail">{saveError}</p>}
     </Sheet>
   )
 }
 
-// 手动编辑条目 parts：文本可改 content；音视频只能改 transcript（原始媒体不可编辑）→ updateEntry(id, { parts })。
-function PartsEditSheet({
+// Edit the original title, text, photo layout and transcripts together.
+function PartsEditor({
+  title,
   parts,
+  scope,
+  version,
+  recoveryKind,
   onSave,
   onClose,
+  onWarning,
 }: {
+  title?: string
   parts: EntryPart[]
-  onSave: (parts: EntryPart[]) => Promise<void> | void
+  scope: EditScope
+  version: string
+  recoveryKind: 'parts' | 'source'
+  onSave: (parts: EntryPart[], title?: string) => Promise<void> | void
   onClose: () => void
+  onWarning: (message: string) => void
 }) {
   const t = useT()
-  const [draft, setDraft] = useState<EntryPart[]>(() => parts.map((p) => ({ ...p })))
+  const recovery = useEditRecovery(scope, recoveryKind, version, { title: title ?? '', parts: partEditValues(parts) })
+  const { title: draftTitle, parts: draft } = recovery.value
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [baseline] = useState(() => editablePartsSignature(parts, title))
+  const conflict = editablePartsSignature(parts, title) !== baseline || version !== recovery.baseVersion
+    || parts.length !== draft.length || parts.some((part, index) => part.type !== draft[index]?.type)
   const [saving, setSaving] = useState(false)
+  const savePending = useRef(false)
 
-  const update = (i: number, fn: (p: EntryPart) => EntryPart) =>
-    setDraft((d) => d.map((p, idx) => (idx === i ? fn(p) : p)))
+  const close = () => {
+    if (savePending.current) return false
+    onClose()
+  }
+  useBackDismiss(close)
+  const dialog = useDetailDialog(close)
+  const viewport = useEditorViewport()
 
   const handleSave = async () => {
+    if (savePending.current) return
+    if (conflict) {
+      setSaveError(t('detail.editConflict'))
+      return
+    }
+    savePending.current = true
     setSaving(true)
+    setSaveError(null)
+    const savedToken = recovery.checkpoint()
     try {
-      await onSave(draft)
+      const next = applyPartEdits(parts, recovery.value)
+      await onSave(next, draftTitle.trim() || undefined)
+      if (!recovery.clearSaved(savedToken)) onWarning(t('detail.editDraftCleanupFailed'))
       onClose()
+    } catch {
+      setSaveError(t('detail.saveFailed'))
     } finally {
+      savePending.current = false
       setSaving(false)
     }
   }
-
-  const inputCls = 'w-full rounded-btn border border-brd bg-card px-3 py-2 text-[13px] text-ink outline-none focus:border-pri focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card'
+  const handleDiscard = () => {
+    if (!recovery.discard()) { setSaveError(t('detail.editDraftDiscardFailed')); return }
+    onClose()
+  }
 
   return (
-    <Sheet
-      title={t('detail.manualEdit')}
-      onClose={onClose}
-      footer={
-        <>
-          <Button type="button" variant="secondary" className="flex-1" onClick={onClose}>
-            {t('common.cancel')}
-          </Button>
-          <Button type="button" variant="primary" className="flex-1" onClick={handleSave} disabled={saving}>
-            {t('common.save')}
-          </Button>
-        </>
-      }
-    >
-      {draft.map((p, i) => (
-        <div key={i} className="flex flex-col gap-1.5">
-          <span className="text-[11px] text-t3">
-            {partTypeLabel(p)}
-            {p.type !== 'text' ? ` · ${formatDuration(p.durationSec)}` : ''}
-          </span>
-          {p.type === 'text' && (
-            <textarea
-              value={p.content}
-              onChange={(e) => update(i, (x) => (x.type === 'text' ? { ...x, content: e.target.value } : x))}
-              rows={4}
-              className={inputCls}
-            />
-          )}
-          {(p.type === 'audio' || p.type === 'video') && (
-            <>
-              <span className="text-[11px] text-t3">{t('detail.transcript')}</span>
-              <textarea
-                value={p.transcript ?? ''}
-                onChange={(e) =>
-                  update(i, (x) =>
-                    x.type === 'audio' || x.type === 'video' ? { ...x, transcript: e.target.value } : x,
-                  )
-                }
-                rows={3}
-                className={inputCls}
-                placeholder={t('detail.noTranscript')}
-              />
-              <span className="text-[10px] text-t3">{t('detail.rawMediaNotEditable')}</span>
-            </>
-          )}
-        </div>
-      ))}
-    </Sheet>
+    <div ref={dialog} tabIndex={-1} className="folio-page detail-editor" role="dialog" aria-modal="true" aria-label={t('detail.manualEdit')}>
+      <header className="detail-editor__bar">
+        <button type="button" className="detail-icon-button" aria-label={t('common.close')} onClick={close} disabled={saving}><X size={20} /></button>
+        <button type="button" className="detail-editor__cancel" onClick={handleDiscard} disabled={saving}>{t('common.cancel')}</button>
+        <button type="button" className="detail-editor__save" onClick={handleSave} disabled={saving || conflict}>
+          {saving ? t('detail.saving') : t('common.save')}
+        </button>
+      </header>
+      <div className="detail-editor__message">
+        <RecoveryNotice recovered={recovery.recovered} error={recovery.storageError} />
+        {conflict && <p role="alert" className="text-catFail">{t('detail.editConflict')}</p>}
+        {saveError && <p role="alert" className="text-catFail">{saveError}</p>}
+      </div>
+      <div ref={viewport} className="detail-editor__scroll">
+        <input
+          className="detail-field detail-original__title font-print"
+          type="text"
+          aria-label={t('detail.title')}
+          placeholder={t('detail.folio.title')}
+          value={draftTitle}
+          disabled={saving}
+          maxLength={60}
+          onChange={(e) => recovery.change({ ...recovery.value, title: e.target.value })}
+        />
+        <EditableParts parts={parts} draft={recovery.value} change={recovery.change} conflict={conflict} disabled={saving} />
+        <p className="detail-editor__hint">{t('detail.editDraftNotice')}</p>
+      </div>
+    </div>
   )
 }
 
 function ConfirmDeleteDialog({
   onConfirm,
   onClose,
+  isPrivate = false,
 }: {
   onConfirm: () => Promise<void> | void
   onClose: () => void
+  isPrivate?: boolean
 }) {
   const t = useT()
   const [deleting, setDeleting] = useState(false)
+  const deletePending = useRef(false)
+  const [deleteError, setDeleteError] = useState(false)
+  const close = () => {
+    if (deletePending.current) return false
+    onClose()
+  }
+  useBackDismiss(close)
+  const dialog = useDetailDialog(close)
   const handleDelete = async () => {
+    if (deletePending.current) return
+    deletePending.current = true
     setDeleting(true)
+    setDeleteError(false)
     try {
       await onConfirm()
+    } catch {
+      setDeleteError(true)
     } finally {
+      deletePending.current = false
       setDeleting(false)
     }
   }
+  const title = t(isPrivate ? 'private.deleteConfirmTitle' : 'detail.moveToTrash')
+  const desc = t(isPrivate ? 'private.deleteConfirmHint' : 'detail.trashConfirmDesc')
+  const confirmLabel = t(isPrivate ? 'private.deleteConfirmAction' : 'detail.moveToTrash')
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-6" role="dialog" aria-modal="true">
-      <button type="button" aria-label={t('common.cancel')} tabIndex={-1} onClick={onClose} className="absolute inset-0 bg-black/45 backdrop-blur-[2px] animate-fade-in" />
+    <div ref={dialog} tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label={title}>
+      <button type="button" aria-label={t('common.cancel')} tabIndex={-1} onClick={close} disabled={deleting} className="absolute inset-0 bg-black/45 backdrop-blur-[2px] animate-fade-in" />
       <div className="relative flex w-full max-w-[300px] flex-col gap-3 rounded-card border border-brd/60 bg-card p-5 animate-scale-in shadow-pop">
-        <h3 className="text-[15px] font-bold text-ink">{t('detail.moveToTrash')}</h3>
-        <p className="text-[12px] leading-relaxed text-t2">{t('detail.trashConfirmDesc')}</p>
+        <h3 className="text-[15px] font-bold text-ink">{title}</h3>
+        <p className="text-[12px] leading-relaxed text-t2">{desc}</p>
+        {deleteError && <p role="alert" className="text-[12px] text-catFail">{t('detail.deleteFailed')}</p>}
         <div className="flex items-center gap-2 pt-1">
-          <Button type="button" variant="secondary" className="flex-1" onClick={onClose}>
+          <Button type="button" variant="secondary" className="flex-1" onClick={close} disabled={deleting} data-dialog-initial-focus>
             {t('common.cancel')}
           </Button>
           <Button type="button" variant="primary" className="flex-1 bg-catFail" onClick={handleDelete} disabled={deleting}>
-            {t('detail.moveToTrash')}
+            {deleting ? t('detail.deleting') : confirmLabel}
           </Button>
         </div>
       </div>
@@ -443,6 +608,8 @@ function ExportConfirmSheet({
 }) {
   const t = useT()
   const isNative = Capacitor.isNativePlatform()
+  const dialog = useDetailDialog(onClose)
+  useBackDismiss(onClose)
   const locationHint = canShareFiles()
     ? t('detail.locShare')
     : isNative
@@ -450,6 +617,8 @@ function ExportConfirmSheet({
       : t('detail.locBrowser')
   return (
     <div
+      ref={dialog}
+      tabIndex={-1}
       className="fixed inset-0 z-[55] flex items-end justify-center bg-black/45 backdrop-blur-[2px] animate-fade-in"
       onClick={onClose}
       role="dialog"
@@ -471,20 +640,20 @@ function ExportConfirmSheet({
             <X size={18} strokeWidth={2} />
           </button>
         </div>
-        <div className="mt-3.5 space-y-1.5">
-          <div className="flex items-center justify-between rounded-card border border-brd/80 bg-card px-3.5 py-2.5 shadow-sm">
+        <div className="detail-export-list">
+          <div className="detail-export-row">
             <span className="text-[13px] text-t2">{t('detail.exportScope')}</span>
             <span className="text-[13px] font-semibold text-ink">{t('detail.thisEntry')}</span>
           </div>
-          <div className="flex items-center justify-between rounded-card border border-brd/80 bg-card px-3.5 py-2.5 shadow-sm">
+          <div className="detail-export-row">
             <span className="text-[13px] text-t2">{t('detail.mediaCount')}</span>
             <span className="text-[13px] font-semibold tabular-nums text-ink">{t('detail.mediaCountValue', { count: mediaCount })}</span>
           </div>
-          <div className="flex items-center justify-between rounded-card border border-brd/80 bg-card px-3.5 py-2.5 shadow-sm">
+          <div className="detail-export-row">
             <span className="text-[13px] text-t2">{t('detail.fileName')}</span>
             <span className="text-[12px] font-medium text-ink">{filename}</span>
           </div>
-          <div className="flex items-center justify-between rounded-card border border-brd/80 bg-card px-3.5 py-2.5 shadow-sm">
+          <div className="detail-export-row">
             <span className="text-[13px] text-t2">{t('detail.saveLocation')}</span>
             <span className="text-[12px] font-medium text-t2">{locationHint}</span>
           </div>
@@ -513,22 +682,21 @@ function ExistingReminderCard({
 }) {
   const t = useT()
   return (
-    <div className="flex flex-col gap-2 rounded-card border border-pri/15 bg-gradient-to-b from-priS to-priS/60 p-4 shadow-card">
-      <div className="flex items-center gap-2">
-        <span className="size-2 rounded-full bg-pri shadow-glowPriSm" />
-        <p className="text-[12px] font-bold text-pri">{t('detail.reminderSet')}</p>
+    <div className="detail-reminder">
+      <div className="detail-reminder__header">
+        <p className="detail-reminder__title">{t('detail.reminderSet')}</p>
         <button
           type="button"
           onClick={onEdit}
           aria-label={t('detail.aria.editReminder')}
-          className="ml-auto flex items-center gap-1 rounded-chip border border-brd/80 bg-card px-2 py-1 text-[11px] font-medium text-pri shadow-sm transition-all duration-base ease-out hover:border-t3/40 active:scale-95 focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+          className="detail-reminder-edit"
         >
-          <Pencil size={11} strokeWidth={2.2} />
+          <Pencil size={12} strokeWidth={1.8} />
           {t('common.edit')}
         </button>
       </div>
-      <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink">{reminder.label}</p>
-      <p className="text-[11px] text-t2">{formatDateTime(reminder.dueAt)}</p>
+      <p className="detail-reminder__label">{reminder.label}</p>
+      <p className="detail-reminder__time">{formatDateTime(reminder.dueAt)}</p>
     </div>
   )
 }
@@ -537,11 +705,21 @@ function ExistingReminderCard({
 function MoreSheet({
   entryId,
   mediaCount,
+  isPrivate,
   onClose,
   onExportResult,
+  onSource,
+  onQuote,
+  onTogglePrivate,
+  onDelete,
 }: {
   entryId: string
   mediaCount: number
+  isPrivate?: boolean
+  onSource?: () => void
+  onQuote: () => void
+  onTogglePrivate: () => void
+  onDelete: () => void
   onClose: () => void
   onExportResult: (msg: string, ok: boolean) => void
 }) {
@@ -568,35 +746,44 @@ function MoreSheet({
   }
 
   const handleShare = async () => {
-    const result = await shareEntry(entryId)
-    if (result.method === 'share') setShareFeedback(t('detail.shared'))
-    else if (result.method === 'clipboard') setShareFeedback(t('detail.copiedToClipboard'))
-    else setShareFeedback(t('detail.shareFail'))
+    try {
+      const result = await shareEntry(entryId)
+      if (result.method === 'share') setShareFeedback(t('detail.shared'))
+      else if (result.method === 'clipboard') setShareFeedback(t('detail.copiedToClipboard'))
+      else setShareFeedback(t('detail.shareFail'))
+    } catch {
+      setShareFeedback(t('detail.shareFail'))
+    }
   }
 
   const shareLabel = canShareEntry() ? t('detail.shareWith') : t('common.share')
 
   return (
     <>
-      <Sheet title={t('detail.moreActions')} onClose={onClose}>
-        <button
-          type="button"
-          onClick={() => setConfirmExport(true)}
-          disabled={exporting}
-          className="flex w-full items-center justify-between rounded-btn border border-brd bg-card px-4 py-3 text-[14px] font-medium text-ink transition duration-base ease-out active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:opacity-50"
-        >
-          <span>{t('detail.export')}</span>
-          {exporting && <span className="text-[12px] text-t3">{t('detail.exporting')}</span>}
-        </button>
-        <div className="flex flex-col gap-1.5">
-          <button
-            type="button"
-            onClick={handleShare}
-            className="flex w-full items-center justify-between rounded-btn border border-brd bg-card px-4 py-3 text-[14px] font-medium text-ink transition duration-base ease-out active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-          >
-            <span>{shareLabel}</span>
+      <Sheet title={t('detail.moreActions')} onClose={onClose} dismissible={!exporting}>
+        <div className="detail-more">
+          {onSource && (
+            <button type="button" aria-label={t('detail.viewSource')} onClick={onSource} disabled={exporting}>
+              <List size={18} />{t('detail.folio.source')}
+            </button>
+          )}
+          <button type="button" onClick={onQuote} disabled={exporting}>
+            <SquareArrowOutUpRight size={18} />{t('quote.open')}
           </button>
-          {shareFeedback && <p className="text-[11px] text-t3">{shareFeedback}</p>}
+          <button type="button" onClick={handleShare} disabled={exporting}>
+            <Share2 size={18} />{shareLabel}
+          </button>
+          {shareFeedback && <p role="status" className="text-[12px] text-t3">{shareFeedback}</p>}
+          <button type="button" onClick={onTogglePrivate} disabled={exporting}>
+            {isPrivate ? <Unlock size={18} /> : <Lock size={18} />}
+            {t(isPrivate ? 'private.moveOut' : 'private.moveTo')}
+          </button>
+          <button type="button" onClick={() => setConfirmExport(true)} disabled={exporting}>
+            <Download size={18} />{t(exporting ? 'detail.exporting' : 'detail.export')}
+          </button>
+          <button type="button" className="text-catFail" onClick={onDelete} disabled={exporting}>
+            <Trash2 size={18} />{t('common.delete')}
+          </button>
         </div>
       </Sheet>
       {confirmExport && (
@@ -612,12 +799,12 @@ function MoreSheet({
 }
 
 // PRD trust pack t1（2026-10-05）：AI 上送行（隐私标识，PRD F5/§6 JTBD）。
-// 仅渲染已记录事实（modelUsed），不推断、不新增数据模型；含音视频 part 时追加 STT/VLM 后缀。
+// 仅渲染已记录事实（modelUsed），不推断、不新增数据模型；含音视频 part 时追加 媒体处理说明。
 // 命名导出供 settings/__tests__/detailUploadLine.test.tsx 两态渲染断言。
 export function AiUploadLine({ model, hasMedia }: { model: string; hasMedia: boolean }) {
   const t = useT()
   return (
-    <p className="-mt-1 px-1 text-[11px] leading-snug text-t3">
+    <p className="mt-3 text-[11px] leading-[1.7] text-t3">
       {t('detail.uploadLine', { model })}
       {hasMedia ? t('detail.uploadMediaSuffix') : ''}
     </p>
@@ -626,100 +813,272 @@ export function AiUploadLine({ model, hasMedia }: { model: string; hasMedia: boo
 
 export default function Detail() {
   const { id } = useParams()
+  const { key = 'default', state, search } = useLocation()
+  // Account transitions clear the UI store synchronously. Subscribe to its
+  // owner revision so same-id records cannot inherit another account's editors.
+  const ownerRevision = useUiStore(() => getOwnerRevision())
+  // Bind a citation to the navigation that brought it here, outside the
+  // owner-keyed editor tree. Switching accounts must not reapply stale state.
+  const [visit, setVisit] = useState({ key, ownerRevision })
+  if (key !== visit.key) setVisit({ key, ownerRevision })
+  const citation = visit.ownerRevision === ownerRevision
+    ? readCitation(key, search, state?.highlight)
+    : undefined
+  return <DetailContent key={`${ownerRevision}:${id}`} id={id} citation={citation} />
+}
+
+// A deep link can hydrate the entry before its analysis. This hook belongs
+// to the owner/entry keyed tree and only reads while the store has no AI.
+function useStoredAi(id?: string) {
+  const [result, setResult] = useState<{ ai?: EntryAi; error?: boolean }>()
+  if (!id && result) setResult(undefined)
+  useEffect(() => {
+    if (!id || result) return
+    let cancelled = false
+    const revision = getOwnerRevision()
+    void (async () => {
+      try {
+        const ai = await di.storage.getEntryAi(id)
+        if (!cancelled && getOwnerRevision() === revision) setResult({ ai })
+      } catch {
+        if (!cancelled && getOwnerRevision() === revision) setResult({ error: true })
+      }
+    })()
+    return () => { cancelled = true }
+  }, [id, result])
+  return { ...result, loading: !!id && !result, retry: () => setResult(undefined) }
+}
+
+function DetailContent({ id, citation }: { id: string | undefined; citation?: Citation }) {
   const navigate = useNavigate()
   const t = useT()
-  // 深链兜底：直接访问 /detail/{id}（刷新）时 store 可能还没 hydrate 完，
-  // aiByEntry[id] 可能缺。异步从 di.storage.getEntryAi 载入到本地 state，
-  // 渲染时优先用 store 的、回落到异步载入的。
-  const [asyncAi, setAsyncAi] = useState<EntryAi | undefined>(undefined)
-  const [aiLoading, setAiLoading] = useState(false)
+  const [editScope] = useState<EditScope>(() => ({ ownerId: getCurrentOwner(), entryId: id ?? '' }))
+  const [initialRecovery] = useState(() => id ? latestEditDraft(editScope) : { error: false, kind: undefined })
+  const [recoveryReadFailed, setRecoveryReadFailed] = useState(initialRecovery.error)
+  const active = useRef(true)
+  useEffect(() => {
+    active.current = true
+    return () => { active.current = false }
+  }, [])
   const [reprocessing, setReprocessing] = useState(false)
+  const [reprocessError, setReprocessError] = useState(false)
+  const reprocessRequest = useRef<object | null>(null)
+  const partMutation = useRef(false)
+  const [partsSaving, setPartsSaving] = useState(false)
+  const [sourceEdit, setSourceEdit] = useState<{ parts: EntryPart[]; key: string } | null>(null)
+  const sourceGrid = useRef<HTMLDivElement>(null)
+  const sourceFocusIndex = useRef<number | null>(null)
+  useEffect(() => {
+    if (!sourceEdit && sourceFocusIndex.current !== null) {
+      const buttons = sourceGrid.current?.querySelectorAll<HTMLButtonElement>('[data-edit-part]')
+      if (buttons?.length) buttons[Math.min(sourceFocusIndex.current, buttons.length - 1)]?.focus({ preventScroll: true })
+      sourceFocusIndex.current = null
+    }
+  }, [sourceEdit])
   // 编辑/删除 sheet 本地开关。编辑 AI 面板走 updateEntryAi；手动编辑 parts 走 updateEntry；删除走 deleteEntry + 返回首页。
-  const [editingAi, setEditingAi] = useState(false)
-  const [editingParts, setEditingParts] = useState(false)
+  const [editingAi, setEditingAi] = useState(initialRecovery.kind === 'ai')
+  const [editingParts, setEditingParts] = useState(initialRecovery.kind === 'parts' || initialRecovery.kind === 'source')
+  const [partsEditKind, setPartsEditKind] = useState<'parts' | 'source'>(initialRecovery.kind === 'source' ? 'source' : 'parts')
   const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [sharing, setSharing] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
+  const [setupVaultForMove, setSetupVaultForMove] = useState(false)
+  const [newVaultPass, setNewVaultPass] = useState('')
+  const [confirmVaultPass, setConfirmVaultPass] = useState('')
+  const [vaultError, setVaultError] = useState<string | null>(null)
+  const [lockedPrivateEntryId, setLockedPrivateEntryId] = useState<string | null>(null)
   // 详情视图：record=片段自然合并的阅读流（默认）；source=片段式原态，可编辑/删除单片段。
   const [viewMode, setViewMode] = useState<'record' | 'source'>('record')
+  const [stacked, setStacked] = useState(false)
+  const article = useRef<HTMLElement>(null)
+  const categories = useUiStore((s) => s.categories)
   // D4: 已设提醒编辑模式——点「编辑」把对应 Reminder 喂给 ReminderCreator(existing)。
   const [editingReminder, setEditingReminder] = useState<Reminder | undefined>(undefined)
   // D10: 导出反馈 toast（MoreSheet 完成后回调，toast 寿命长于 sheet）。
   const [exportToast, setExportToast] = useState<{ msg: string; ok: boolean } | null>(null)
+  const showStorageWarning = (message: string) => setExportToast({ msg: message, ok: false })
+  const openPartsEditor = () => {
+    // The editor mounts its own players. Don't leave a hidden one playing.
+    article.current?.querySelectorAll<HTMLMediaElement>('audio, video').forEach((player) => {
+      if (!player.paused) player.pause()
+    })
+    setRecoveryReadFailed(false)
+    setPartsEditKind('parts')
+    setEditingParts(true)
+  }
+  const openAiEditor = () => { setRecoveryReadFailed(false); setEditingAi(true) }
 
   const entries = useUiStore((s) => s.entries)
+  const privateEntries = useUiStore((s) => s.privateEntries)
+  const privateUnlocked = useUiStore((s) => s.privateUnlocked)
+  const privateHasPasscode = useUiStore((s) => s.privateHasPasscode)
+  const hydrated = useUiStore((s) => s.hydrated)
   const aiByEntry = useUiStore((s) => s.aiByEntry)
   const reminders = useUiStore((s) => s.reminders)
-  const found = id ? entries.find((e) => e.id === id) : undefined
+  const publicFound = id ? entries.find((e) => e.id === id && (e.ownerId === undefined || e.ownerId === editScope.ownerId)) : undefined
+  const privateFound = id && privateUnlocked
+    ? privateEntries.find((e) => e.id === id && (e.ownerId === undefined || e.ownerId === editScope.ownerId))
+    : undefined
+  const found = publicFound ?? privateFound
+  const isPrivateEntry = !!privateFound?.privateAt
+  const lockedPrivateProbe = !!id && !found && !privateUnlocked && lockedPrivateEntryId === id
+
+  useEffect(() => {
+    if (!id || !hydrated || found || privateUnlocked) return
+    let cancelled = false
+    void di.storage.getEntry?.(id).then((item) => {
+      if (!cancelled) setLockedPrivateEntryId(item?.privateAt && !item.deletedAt ? id : null)
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [id, hydrated, found, privateUnlocked])
+  const highlight = useCitationHighlight(
+    viewMode === 'record' && !editingParts && !editingAi ? found?.parts : undefined,
+    citation,
+    article,
+  )
+  const foundId = found?.id
+  const foundLocation = found?.location
   const aiFromStore = id ? aiByEntry[id] : undefined
 
-  // 若 store 的 aiByEntry[id] 缺，但 entry 存在，异步从 Dexie 载入 AI（深链兜底）。
-  useEffect(() => {
-    setAsyncAi(undefined)
-    if (!id || !found) return
-    if (aiFromStore) return
-    let cancelled = false
-    setAiLoading(true)
-    void (async () => {
-      const ai = await di.storage.getEntryAi(id)
-      if (cancelled) return
-      setAsyncAi(ai)
-      setAiLoading(false)
-    })()
-    return () => { cancelled = true }
-  }, [id, found, aiFromStore])
+  const { ai: storedAi, loading: aiLoading, error: aiLoadError, retry: retryAiRead } = useStoredAi(aiFromStore ? undefined : foundId)
 
-  // processEntry 完成后 store bump entry.updatedAt（成功→ready / 失败→failed 均如此），
-  // 据此清掉乐观「处理中」旗标，让 state 回落到 entry.status 的真值。
-  useEffect(() => {
-    setReprocessing(false)
-  }, [found?.updatedAt])
+  // A timestamp also changes for address enrichment and manual edits. Only the
+  // request's own settlement may unlock another AI call.
+  useEffect(() => () => { reprocessRequest.current = null }, [])
 
   // D13: 兜底回填地点地址。processEntry 已对新建条目回填，但导入的旧数据或
   // processEntry 失败（catch 块不调 enrichLocation）的条目可能仍无 address。
   // detail 挂载时对无 address 的 location 做 lazy enrich + updateEntry。address 回填后
   // 依赖变化重跑，但此时 loc.address 已存在直接 return，不死循环。
   useEffect(() => {
-    const entryId = found?.id
-    const loc = found?.location
+    const entryId = foundId
+    const loc = foundLocation
     if (!entryId || !loc || loc.address) return
     let cancelled = false
+    const ownerRevision = getOwnerRevision()
     void (async () => {
-      const geoKey = (await di.secrets.get('geocoding:key')) ?? undefined
-      const enriched = await enrichLocation(loc, { key: geoKey })
-      if (cancelled || !enriched.address) return
-      void useUiStore.getState().updateEntry(entryId, { location: enriched })
+      try {
+        const geoKey = (await di.secrets.get('geocoding:key')) ?? undefined
+        if (cancelled || getOwnerRevision() !== ownerRevision) return
+        const enriched = await enrichLocation(loc, { key: geoKey })
+        if (cancelled || getOwnerRevision() !== ownerRevision || !enriched.address) return
+        await useUiStore.getState().updateEntry(entryId, { location: enriched })
+      } catch {
+        // Address enrichment is optional. Keep the saved coordinates available.
+      }
     })()
     return () => { cancelled = true }
-  }, [found?.id, found?.location?.address])
+  }, [foundId, foundLocation])
 
-  const handleReprocess = () => {
-    if (!id) return
+  const handleReprocess = async () => {
+    if (!id || reprocessRequest.current) return
+    const request = {}
+    const ownerRevision = getOwnerRevision()
+    reprocessRequest.current = request
     setReprocessing(true)
-    void useUiStore.getState().processEntry(id)
+    setReprocessError(false)
+    try {
+      await useUiStore.getState().processEntry(id)
+    } catch {
+      if (reprocessRequest.current === request && getOwnerRevision() === ownerRevision) setReprocessError(true)
+    } finally {
+      if (reprocessRequest.current === request) {
+        reprocessRequest.current = null
+        setReprocessing(false)
+      }
+    }
   }
 
   const handleSaveAi = (patch: Partial<EntryAi>) =>
     id ? useUiStore.getState().updateEntryAi(id, patch) : Promise.resolve()
 
-  const handleSaveParts = (parts: EntryPart[]) =>
-    id ? useUiStore.getState().updateEntry(id, { parts }) : Promise.resolve()
+  const handleSaveParts = (parts: EntryPart[], title?: string) =>
+    id ? useUiStore.getState().updateEntry(id, { parts, title }) : Promise.resolve()
 
   const handleConfirmDelete = async () => {
     if (!id) return
-    await useUiStore.getState().trashEntry(id)
-    navigate('/')
+    const ownerRevision = getOwnerRevision()
+    if (isPrivateEntry) {
+      await useUiStore.getState().deletePrivateEntry(id)
+      if (active.current && getOwnerRevision() === ownerRevision) navigate('/private')
+    } else {
+      await useUiStore.getState().trashEntry(id)
+      if (active.current && getOwnerRevision() === ownerRevision) navigate('/')
+    }
+  }
+
+  const handleTogglePrivate = async () => {
+    if (!id) return
+    setMoreOpen(false)
+    const ownerRevision = getOwnerRevision()
+    if (isPrivateEntry) {
+      const ok = await useUiStore.getState().moveFromPrivate(id)
+      if (ok && active.current && getOwnerRevision() === ownerRevision) {
+        setExportToast({ msg: t('private.movedOut'), ok: true })
+      }
+      return
+    }
+    if (!privateHasPasscode) {
+      setNewVaultPass('')
+      setConfirmVaultPass('')
+      setVaultError(null)
+      setSetupVaultForMove(true)
+      return
+    }
+    const ok = await useUiStore.getState().moveToPrivate(id)
+    if (ok && active.current && getOwnerRevision() === ownerRevision) {
+      navigate('/', { replace: true })
+    }
+  }
+
+  const handleSetupVaultAndMove = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!id) return
+    setVaultError(null)
+    if (newVaultPass.trim().length < 4) {
+      setVaultError(t('private.errShort'))
+      return
+    }
+    if (newVaultPass.trim() !== confirmVaultPass.trim()) {
+      setVaultError(t('private.errMismatch'))
+      return
+    }
+    const ownerRevision = getOwnerRevision()
+    try {
+      await useUiStore.getState().setupPrivatePasscode(newVaultPass)
+      const ok = await useUiStore.getState().moveToPrivate(id)
+      setSetupVaultForMove(false)
+      setNewVaultPass('')
+      setConfirmVaultPass('')
+      if (ok && active.current && getOwnerRevision() === ownerRevision) {
+        navigate('/private', { replace: true })
+      }
+    } catch {
+      setVaultError(t('private.errWrong'))
+    }
   }
 
   if (!found) {
+    if (!hydrated) {
+      return (
+        <div className="folio-page detail-page">
+          <TopBar title={t('detail.entryDetail')} onBack={() => navigate('/')} />
+          <div role="status" aria-label={t('common.loading')} className="space-y-3">
+            <Skeleton className="h-24 w-full" />
+            <Skeleton className="h-40 w-full" />
+          </div>
+        </div>
+      )
+    }
     return (
-      <div className="px-4">
+      <div className="folio-page detail-page">
         <TopBar title={t('detail.entryDetail')} onBack={() => navigate('/')} />
         <EmptyState
-          title={t('detail.notFoundTitle')}
-          subtitle={t('detail.notFoundSubtitle')}
+          title={t(lockedPrivateProbe ? 'private.lockedDetailTitle' : 'detail.notFoundTitle')}
+          subtitle={t(lockedPrivateProbe ? 'private.lockedDetailSubtitle' : 'detail.notFoundSubtitle')}
           action={
-            <Button type="button" variant="secondary" onClick={() => navigate('/')}>
-              {t('detail.backToHome')}
+            <Button type="button" variant="secondary" onClick={() => navigate(lockedPrivateProbe ? '/private' : '/')}>
+              {t(lockedPrivateProbe ? 'private.goUnlock' : 'detail.backToHome')}
             </Button>
           }
         />
@@ -728,102 +1087,139 @@ export default function Detail() {
   }
 
   const entry = found
-  const ai = aiFromStore ?? asyncAi
+  const ai = aiFromStore ?? storedAi
   // D4: 属于本条目的提醒（创建模式在无提醒时弹；已设提醒走 ExistingReminderCard + 编辑）。
   const entryReminders = reminders.filter((r) => r.entryId === entry.id)
   // D10: 导出确认 sheet 展示用——本条目包含的媒体片段数。
   const mediaCount = entry.parts.filter((p) => p.type === 'audio' || p.type === 'video').length
+  // A sync refresh may replace the currently edited part. Preserve this edit
+  // session's text until save/cancel, then validate its target against live data.
+  const displayedParts = sourceEdit?.parts ?? entry.parts
   // 原态视图：单片段删除 / 文本片段编辑 → updateEntry(id, { parts })。
-  const removePartAt = (idx: number) => {
-    if (!id) return
-    const next = entry.parts.filter((_, i) => i !== idx)
-    void useUiStore.getState().updateEntry(id, { parts: next })
+  const changePartAt = async (idx: number, expected: EntryPart, content?: string) => {
+    if (!id || partMutation.current) throw new PartChangedError()
+    // Read current state at confirmation time: geocoding, another part mutation
+    // or synchronization may have replaced the render's entry snapshot.
+    const store = useUiStore.getState()
+    const current = store.entries.find((candidate) => candidate.id === id) ?? store.privateEntries.find((candidate) => candidate.id === id)
+    const signature = partSignature(expected)
+    const occurrence = displayedParts.slice(0, idx).filter((part) => partSignature(part) === signature).length
+    const targetIndex = current?.parts.map((part, index) => ({ part, index }))
+      .filter(({ part }) => partSignature(part) === signature)[occurrence]?.index
+    if (!current || targetIndex === undefined) {
+      throw new PartChangedError()
+    }
+    partMutation.current = true
+    setPartsSaving(true)
+    try {
+      const next = content === undefined
+        ? current.parts.filter((_, i) => i !== targetIndex)
+        : current.parts.map((part, i) => i === targetIndex && part.type === 'text' ? { ...part, content } : part)
+      await useUiStore.getState().updateEntry(id, { parts: next })
+    } finally {
+      partMutation.current = false
+      setPartsSaving(false)
+    }
   }
-  const editPartAt = (idx: number, content: string) => {
-    if (!id) return
-    const next = entry.parts.map((p, i) => (i === idx && p.type === 'text' ? { ...p, content } : p))
-    void useUiStore.getState().updateEntry(id, { parts: next })
-  }
+  const signatureCounts = new Map<string, number>()
+  const sourceParts = (viewMode === 'source' ? displayedParts : []).map((part, index) => {
+    const signature = partSignature(part)
+    const occurrence = signatureCounts.get(signature) ?? 0
+    signatureCounts.set(signature, occurrence + 1)
+    return { part, index, key: `${signature}:${occurrence}` }
+  })
   const baseState: AiState = statusToAiState(entry.status)
-  // 重处理中：乐观显示 processing（processEntry 不即改 status，需本地旗标过渡；
-  // store 在完成时 bump updatedAt，上面 effect 据此清旗标，state 回落到真值）。
-  // entry 标记 ready 但 AI 尚在异步载入（深链 race）→ 也显示 processing skeleton，
-  // 别闪「暂无 AI 处理结果」。
+  // Keep retry locked for the whole request and avoid flashing an empty
+  // analysis while a deep-linked entry is still loading from Dexie.
   const state: AiState = reprocessing
     ? 'processing'
     : baseState === 'ready' && !ai && aiLoading
       ? 'processing'
       : baseState
 
+  const canStack = viewMode === 'record' && entry.parts.filter((p) => p.type === 'video' && isPhotoPart(p)).length > 1
+  const sourceVersion = viewMode === 'source' ? partsRecoveryVersion(displayedParts, entry.title) : ''
+  const sourceValues = { title: entry.title ?? '', parts: viewMode === 'source' ? partEditValues(displayedParts) : [] }
   return (
-    <div className="flex flex-col gap-3 px-4 pb-8">
+    <div className="folio-page detail-page">
       <TopBar
-        title={formatTitle(entry.createdAt)}
-        onBack={() => (window.history.length <= 1 ? navigate('/') : navigate(-1))}
+        title={t(isPrivateEntry ? 'private.title' : citation ? 'common.back' : 'nav.home')}
+        onBack={() => (isPrivateEntry ? navigate('/private') : window.history.length <= 1 ? navigate('/') : navigate(-1))}
+        onEdit={openPartsEditor}
         onMore={() => setMoreOpen(true)}
+        stacked={stacked}
+        onStack={canStack ? () => setStacked((value) => !value) : undefined}
+        source={viewMode === 'source'}
+        onRead={() => setViewMode('record')}
+        busy={partsSaving || sourceEdit !== null}
+        highlight={highlight}
       />
-
-      <div className="flex items-center gap-1 self-start rounded-[12px] border border-brd/60 bg-page p-1 shadow-inner">
-        <button
-          type="button"
-          onClick={() => setViewMode('record')}
-          aria-pressed={viewMode === 'record'}
-          className={cn(
-            'rounded-[9px] px-3.5 py-1.5 text-[12px] transition-all duration-base ease-out focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-            viewMode === 'record'
-              ? 'bg-card font-semibold text-ink shadow-sm'
-              : 'font-medium text-t3 hover:text-t2 active:scale-95',
-          )}
-        >
-          {t('detail.viewRecord')}
-        </button>
-        <button
-          type="button"
-          onClick={() => setViewMode('source')}
-          aria-pressed={viewMode === 'source'}
-          className={cn(
-            'rounded-[9px] px-3.5 py-1.5 text-[12px] transition-all duration-base ease-out focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card',
-            viewMode === 'source'
-              ? 'bg-card font-semibold text-ink shadow-sm'
-              : 'font-medium text-t3 hover:text-t2 active:scale-95',
-          )}
-        >
-          {t('detail.viewSource')}
-        </button>
-      </div>
-
-      {viewMode === 'record' ? (
-        <RecordView parts={entry.parts} />
-      ) : (
-        <div className="flex flex-col gap-3">
-          {entry.parts.map((part, i) => (
-            <SourcePartView
-              key={i}
-              part={part}
-              iso={entry.createdAt}
-              onRemove={() => removePartAt(i)}
-              onEditText={(c) => editPartAt(i, c)}
-            />
-          ))}
+      {sharing && <QuoteCard entry={entry} onClose={() => setSharing(false)} />}
+      <article className="detail-original" ref={article}>
+        <div className="detail-eyebrow">
+          {ai?.category && <><span>{categoryLabel(ai.category, categories)}</span><i aria-hidden="true" /></>}
+          <time dateTime={entry.createdAt}>{formatTitle(entry.createdAt)}</time>
         </div>
-      )}
+        {entry.title && <h1 className="detail-original__title font-print">{entry.title}</h1>}
+        {viewMode === 'record' ? (
+          <RecordView parts={entry.parts} highlight={highlight} stacked={stacked} />
+        ) : (
+          <div ref={sourceGrid} className="detail-source-list">
+            {sourceParts.map(({ part, index, key }) => (
+              <SourcePartView
+                key={key}
+                part={part}
+                iso={entry.createdAt}
+                scope={editScope}
+                version={sourceVersion}
+                editValue={sourceValues}
+                index={index}
+                onWarning={showStorageWarning}
+                onBeginEdit={() => {
+                  if (readEditDraft(editScope, 'source').draft) {
+                    setPartsEditKind('source')
+                    setEditingParts(true)
+                    return false
+                  }
+                  return true
+                }}
+                busy={partsSaving || (sourceEdit !== null && sourceEdit.key !== key)}
+                onEditingChange={(editing) => {
+                  if (editing) setSourceEdit({ parts: displayedParts, key })
+                  else {
+                    sourceFocusIndex.current = displayedParts.slice(0, index).filter((candidate) => candidate.type === 'text').length
+                    setSourceEdit(null)
+                  }
+                }}
+                onRemove={() => changePartAt(index, part)}
+                onEditText={(content) => changePartAt(index, part, content)}
+              />
+            ))}
+          </div>
+        )}
+      </article>
 
       <AiPanel
         state={state}
         ai={ai}
         processError={entry.processError}
         onReprocess={handleReprocess}
-        onEdit={() => setEditingAi(true)}
-        onManualEdit={() => setEditingParts(true)}
+        onEdit={openAiEditor}
+        onManualEdit={openPartsEditor}
         onDelete={() => setConfirmingDelete(true)}
-      />
-
-      {/* PRD trust pack t1：上送行——告知本条目的文本/转写/媒体送给了哪个模型。 */}
-      {state === 'ready' && ai && (
-        <AiUploadLine
-          model={ai.modelUsed}
-          hasMedia={entry.parts.some((p) => p.type === 'audio' || p.type === 'video')}
-        />
+      >
+        {state === 'ready' && ai && <AiUploadLine model={ai.modelUsed} hasMedia={mediaCount > 0} />}
+        {!entry.location && <LocationBadge />}
+      </AiPanel>
+      {reprocessError && <p role="alert" className="text-[12px] text-catFail">{t('detail.reprocessFailed')}</p>}
+      {recoveryReadFailed && <p role="alert" className="text-[12px] text-catFail">{t('detail.editDraftReadFailed')}</p>}
+      {aiLoadError && (
+        <div className="mt-4 flex items-center justify-between gap-3 border-y border-brd py-2">
+          <p role="alert" className="text-[12px] text-catFail">{t('detail.aiLoadFailed')}</p>
+          <Button type="button" size="sm" variant="secondary" onClick={retryAiRead}>
+            {t('common.retry')}
+          </Button>
+        </div>
       )}
 
       {state === 'ready' && ai && (ai.category === 'errand' || !!ai.facets.event || !!ai.reminderSuggestion) && !ai.todoDismissed && entryReminders.length === 0 && (
@@ -850,33 +1246,60 @@ export default function Detail() {
         ),
       )}
 
-      {/* D5: 地点标签——entry.location 存在时显示地址（或 lat/lng 回落），否则提示未记录。 */}
-      <LocationBadge location={entry.location} />
+      {entry.location && <LocationBadge location={entry.location} />}
 
-      {/* Sheet 退出动画：AnimatePresence 包裹条件渲染，退出（下滑+淡出）完成后才卸载。 */}
-      <AnimatePresence>
-        {editingAi && ai && (
-          <AiEditSheet ai={ai} onSave={handleSaveAi} onClose={() => setEditingAi(false)} />
-        )}
-      </AnimatePresence>
-      <AnimatePresence>
-        {editingParts && (
-          <PartsEditSheet parts={entry.parts} onSave={handleSaveParts} onClose={() => setEditingParts(false)} />
-        )}
-      </AnimatePresence>
-      {confirmingDelete && (
-        <ConfirmDeleteDialog onConfirm={handleConfirmDelete} onClose={() => setConfirmingDelete(false)} />
+      {/* The editor must release focus immediately after a save; an exiting
+          copy would observe the saved content as a foreign version change. */}
+      {editingAi && ai && (
+        <AiEditSheet ai={ai} scope={editScope} onWarning={showStorageWarning} onSave={handleSaveAi} onClose={() => setEditingAi(false)} />
       )}
-      <AnimatePresence>
-        {moreOpen && id && (
-          <MoreSheet
-            entryId={id}
-            mediaCount={mediaCount}
-            onClose={() => setMoreOpen(false)}
-            onExportResult={(msg, ok) => setExportToast({ msg, ok })}
-          />
-        )}
-      </AnimatePresence>
+      {editingParts && (
+        <PartsEditor title={entry.title} parts={entry.parts} scope={editScope} version={partsRecoveryVersion(entry.parts, entry.title)} recoveryKind={partsEditKind} onWarning={showStorageWarning} onSave={handleSaveParts} onClose={() => setEditingParts(false)} />
+      )}
+      {confirmingDelete && (
+        <ConfirmDeleteDialog isPrivate={isPrivateEntry} onConfirm={handleConfirmDelete} onClose={() => setConfirmingDelete(false)} />
+      )}
+      {moreOpen && id && (
+        <MoreSheet
+          entryId={id}
+          mediaCount={mediaCount}
+          isPrivate={isPrivateEntry}
+          onSource={viewMode === 'record' ? () => { setMoreOpen(false); setViewMode('source') } : undefined}
+          onQuote={() => { setMoreOpen(false); setSharing(true) }}
+          onTogglePrivate={() => { void handleTogglePrivate() }}
+          onDelete={() => { setMoreOpen(false); setConfirmingDelete(true) }}
+          onClose={() => setMoreOpen(false)}
+          onExportResult={(msg, ok) => setExportToast({ msg, ok })}
+        />
+      )}
+      {setupVaultForMove && (
+        <Sheet title={t('private.setupTitle')} onClose={() => setSetupVaultForMove(false)}>
+          <p className="text-[13px] leading-relaxed text-t2">{t('private.setupBeforeMove')}</p>
+          <form onSubmit={handleSetupVaultAndMove} className="mt-3 space-y-3 pb-2">
+            <input
+              type="password"
+              value={newVaultPass}
+              onChange={(event) => setNewVaultPass(event.target.value)}
+              placeholder={t('private.passcodePlaceholder')}
+              aria-label={t('private.passcodeLabel')}
+              autoFocus
+              className="h-12 w-full rounded-btn border border-brd bg-card px-3.5 text-[15px] text-ink placeholder:text-t3 focus:border-pri focus:outline-none"
+            />
+            <input
+              type="password"
+              value={confirmVaultPass}
+              onChange={(event) => setConfirmVaultPass(event.target.value)}
+              placeholder={t('private.confirmPlaceholder')}
+              aria-label={t('private.confirmPlaceholder')}
+              className="h-12 w-full rounded-btn border border-brd bg-card px-3.5 text-[15px] text-ink placeholder:text-t3 focus:border-pri focus:outline-none"
+            />
+            {vaultError && <p role="alert" className="text-[12px] text-catFail">{vaultError}</p>}
+            <Button type="submit" size="lg" className="w-full" disabled={!newVaultPass || !confirmVaultPass}>
+              {t('private.moveTo')}
+            </Button>
+          </form>
+        </Sheet>
+      )}
       <AnimatePresence>
         {exportToast && (
           <Toast

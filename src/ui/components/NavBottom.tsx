@@ -17,28 +17,28 @@ export function NavBottom() {
   const t = useT()
   return (
     <nav
-      className="absolute inset-x-0 bottom-0 z-20 border-t border-brd/70 bg-card/85 shadow-[0_-8px_24px_-8px_rgb(var(--aji-shadow)/0.08)] backdrop-blur-xl"
+      className="absolute inset-x-0 bottom-0 z-20 border-t border-brd/65 bg-card/88 shadow-[0_-6px_20px_-8px_rgb(var(--aji-shadow)/0.07)] backdrop-blur-xl"
       style={{
         // D1: 底部系统导航栏（gesture/三键）安全区适配。
         // Android WebView 不支持 env(safe-area-inset-*)，--safe-bottom 由 MainActivity 原生注入；
-        // PWA 浏览器环境 fallback 0 → 退化为原 79px，不影响原型视感。
-        height: 'calc(79px + var(--safe-bottom, 0px))',
+        // 收紧导航栏高度为 58px，为正文留出更多阅读空间。
+        height: 'calc(58px + var(--safe-bottom, 0px))',
         paddingBottom: 'var(--safe-bottom, 0px)',
       }}
     >
-      <div className="grid grid-cols-5">
+      <div className="grid h-[58px] grid-cols-5 items-center">
         {TABS.map(({ to, key, Icon, end }) => (
           <NavLink
             key={to}
             to={to}
             end={end}
-            className="group flex flex-col items-center gap-[3px] rounded-btn pt-2 outline-none focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+            className="group flex flex-col items-center justify-center gap-[2px] rounded-btn py-1 outline-none focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
           >
             {({ isActive }) => (
               <>
                 <span
                   className={cn(
-                    'relative flex h-8 w-14 items-center justify-center rounded-full transition-colors duration-slow ease-out',
+                    'relative flex h-7 w-12 items-center justify-center rounded-full transition-colors duration-slow ease-out',
                     !isActive && 'group-active:bg-page',
                   )}
                 >
@@ -52,8 +52,8 @@ export function NavBottom() {
                     />
                   )}
                   <Icon
-                    size={20}
-                    strokeWidth={isActive ? 2.2 : 2}
+                    size={19}
+                    strokeWidth={isActive ? 2.15 : 1.85}
                     className={cn(
                       'relative transition-all duration-slow ease-out',
                       isActive ? 'scale-105 text-pri' : 'text-t3 group-active:text-t2',

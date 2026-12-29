@@ -106,14 +106,14 @@ export function SwipeableCard({
       }}
     >
       {leftW > 0 && (
-        <div className="absolute inset-y-0 left-0 flex" style={{ width: leftW }} aria-hidden={openX <= 0}>
+        <div className="absolute inset-y-0 left-0 flex" style={{ width: leftW }} aria-hidden={openX <= 0} inert={openX <= 0}>
           {leftActions.map((a) => (
             <ActionButton key={a.key} action={a} edge="left" onTap={() => runAction(a)} />
           ))}
         </div>
       )}
       {rightW > 0 && (
-        <div className="absolute inset-y-0 right-0 flex" style={{ width: rightW }} aria-hidden={openX >= 0}>
+        <div className="absolute inset-y-0 right-0 flex" style={{ width: rightW }} aria-hidden={openX >= 0} inert={openX >= 0}>
           {rightActions.map((a) => (
             <ActionButton key={a.key} action={a} edge="right" onTap={() => runAction(a)} />
           ))}

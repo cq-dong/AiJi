@@ -1,3 +1,6 @@
+import { clearEntryPeriods } from '@/adapters/summaryCache'
+import { differentMedia } from './contentRevision'
+import { getPresetCategory } from '@/domain/categoryCatalog'
 // 云端同步引擎：outbox flush（debounce）+ 游标 pull + 首启迁移 + 5min 兜底 + online 补传。
 // 应用远端变更直接写 db.*（绕过 dexieStorage 挂钩）→ 零回声。
 //
@@ -6,27 +9,38 @@
 // 不 import 本模块，无环）；账号变化通知走 accountSlots.storeRehydrate 槽（已注册）。
 import { db } from '@/data/db'
 import { dexieStorage } from '@/adapters/dexieStorage'
-import { getCurrentOwner } from '@/app/currentOwner'
+import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
 import { accountSlots } from '@/app/accountSlots'
-import { onOutboxEnqueue } from '@/app/syncOutbox'
+import { enqueue, onOutboxEnqueue } from '@/app/syncOutbox'
 import { useSyncStore } from '@/app/syncStore'
 import { di } from '@/app/di'
 import {
-  downloadMedia, getSyncStatus, pullChanges, pushChanges, uploadMedia,
+  downloadMedia, getSyncStatus, pullChanges, pushChanges,
 } from '@/adapters/syncHttp'
-import { SessionExpiredError, StorageFullError } from '@/ports'
-import type { EntryPayload, OutboxRow, SyncChange } from '@/domain/sync'
+import { SessionExpiredError } from '@/ports'
+import { hasPendingRecording, mediaUploadStatus, queueMediaUploads, retryMediaUploads } from '@/app/syncMediaUploads'
+import { collectUnusedMedia, conflictKey, mediaRetryPrefix, mediaRefs, stageMediaCleanup } from './syncMediaCleanup'
+import type { MediaUploadScope } from '@/app/syncMediaUploads'
+import { TRASH_RETENTION_MS, type EntryPayload, type EntryRemoval, type OutboxRow, type SyncChange } from '@/domain/sync'
 import type { Category, Draft, Reminder, Tag } from '@/domain/types'
 
 const FLUSH_BATCH = 200
 const DEBOUNCE_MS = 2000
 const INTERVAL_MS = 5 * 60 * 1000
 
-let started = false
+let startedScope: Scope | null = null
 let intervalId: ReturnType<typeof setInterval> | null = null
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let onlineHandler: (() => void) | null = null
-let running = false // tick 单飞
+let generation = 0
+type Scope = { owner: string; ownerRevision: number; generation: number; controller?: AbortController }
+let activeTick: Scope | null = null
+function newScope(controller?: AbortController): Scope {
+  return { owner: getCurrentOwner(), ownerRevision: getOwnerRevision(), generation, controller }
+}
+function isActive(scope: Scope): boolean {
+  return scope.generation === generation && scope.ownerRevision === getOwnerRevision()
+}
 let dirty = false // 跑中又有新触发 → 跑完补一轮
 
 // ── syncStore 便捷写 ──────────────────────────────────────
@@ -34,25 +48,35 @@ function patch(p: Partial<ReturnType<typeof useSyncStore.getState>>): void {
   useSyncStore.setState(p)
 }
 
-async function refreshPendingCount(): Promise<void> {
-  const owner = getCurrentOwner()
-  const n = await db.syncOutbox.where('ownerId').equals(owner).count()
+async function refreshPendingCount(scope: Scope): Promise<void> {
+  const [n, pendingMediaDownloads, uploads] = await Promise.all([
+    db.syncOutbox.where('ownerId').equals(scope.owner).count(),
+    db.syncState.where('key').startsWith(mediaRetryPrefix(scope.owner)).count(),
+    mediaUploadStatus(scope.owner),
+  ])
+  if (!isActive(scope)) return
+  patch({ pendingMediaUploads: uploads.count, storageFull: uploads.storageFull })
   const st = useSyncStore.getState()
   if (st.migrating) {
-    patch({ pendingCount: n, migrationRemaining: n })
+    patch({ pendingCount: n, pendingMediaDownloads, migrationRemaining: n })
   } else {
-    patch({ pendingCount: n })
+    patch({ pendingCount: n, pendingMediaDownloads })
   }
 }
 
 // ── assemblePayload：从活库现组 SyncChange（多次改写天然合并为最新态）──
 async function assemblePayload(row: OutboxRow): Promise<SyncChange | null> {
   if (row.tombstone) {
-    return { kind: row.kind, id: row.id, updatedAt: row.updatedAt, deletedAt: row.updatedAt }
+    const change = { kind: row.kind, id: row.id, updatedAt: row.updatedAt }
+    if (row.removal) return { ...change, payload: row.removal }
+    // Pre-upgrade purge cascades have no proof of intent. Do not replay
+    // them against an older server either. Re-read the cloud winner below.
+    if (row.kind === 'entry' || row.kind === 'draft' || row.kind === 'media' || (row.kind === 'reminder' && !row.standalone)) return null
+    return { ...change, deletedAt: row.updatedAt, ...(row.standalone && { payload: { standalone: true } }) }
   }
   if (row.kind === 'entry') {
     const entry = await db.entries.get(row.id)
-    if (!entry) return null // 行已不在（硬删但 outbox 只剩非 tombstone 行的极端序）
+    if (!entry || entry.ownerId !== row.ownerId) return null // 行已不在（硬删但 outbox 只剩非 tombstone 行的极端序）
     // 附加最新 EntryAi：version 最大、平手 createdAt 最新——与 dexieStorage.getEntryAi 同则。
     const ais = await db.entryAi.where('entryId').equals(row.id).toArray()
     let ai: EntryPayload['ai'] = null
@@ -62,346 +86,463 @@ async function assemblePayload(row: OutboxRow): Promise<SyncChange | null> {
         return new Date(b.createdAt).getTime() > new Date(a.createdAt).getTime() ? b : a
       })
     }
-    const payload: EntryPayload = { entry, ai }
+    const payload: EntryPayload = { entry, ai, baseUpdatedAt: row.baseUpdatedAt }
     return { kind: 'entry', id: row.id, updatedAt: row.updatedAt, payload }
   }
   if (row.kind === 'category') {
-    const c = await db.categories.get(row.id)
-    if (!c) return null
+    const c = await db.categoriesScoped.get([row.ownerId, row.id])
+    if (!c || c.ownerId !== row.ownerId) return null
     return { kind: 'category', id: row.id, updatedAt: row.updatedAt, payload: { ...c, ownerId: row.ownerId } as Category }
   }
   if (row.kind === 'tag') {
-    const t = await db.tags.get(row.id)
-    if (!t) return null
+    const t = await db.tagsScoped.get([row.ownerId, row.id])
+    if (!t || t.ownerId !== row.ownerId) return null
     return { kind: 'tag', id: row.id, updatedAt: row.updatedAt, payload: { ...t, ownerId: row.ownerId } as Tag }
   }
   if (row.kind === 'reminder') {
     const r = await db.reminders.get(row.id)
-    if (!r) return null
+    if (!r || r.ownerId !== row.ownerId) return null
     return { kind: 'reminder', id: row.id, updatedAt: row.updatedAt, payload: { ...r, ownerId: row.ownerId } as Reminder }
   }
   if (row.kind === 'draft') {
-    const d = await db.drafts.get(row.id)
+    const d = await db.ownedDrafts.get([row.ownerId, row.id])
     if (!d) return null
-    return { kind: 'draft', id: row.id, updatedAt: row.updatedAt, payload: d as Draft }
+    return { kind: 'draft', id: row.id, updatedAt: row.updatedAt, payload: { ...d, baseUpdatedAt: row.baseUpdatedAt } }
   }
-  // media：outbox 行由 deleteEntry 级联出 media tombstone（tombstone=true 上面已返）；
-  // media 非 tombstone 行不会进 outbox（媒体走 PUT /media/:ref 上传后由 syncMedia track 标记，
-  // 不作为独立 SyncChange push）。此处不应到达。
+  // Media uploads use PUT. Cloud collection is derived from accepted metadata.
   return null
 }
 
-// ── uploadPendingMedia：entry flush 前先传未上传的媒体 ──
-async function uploadPendingMedia(payload: EntryPayload): Promise<void> {
-  for (const p of payload.entry.parts) {
-    if (p.type === 'text') continue
-    const ref = p.ref
-    const tracked = await db.syncMedia.get(ref)
-    if (tracked) continue // 已传
-    const blob = await dexieStorage.getMedia(ref)
-    if (!blob) {
-      // 媒体本地已丢（OPFS 清/换设备）——不阻塞文本同步，track 未记所以下轮还会试。
-      console.warn('[syncEngine] media blob missing, skip upload:', ref)
-      continue
-    }
-    try {
-      await uploadMedia(ref, blob)
-      await db.syncMedia.put({ ref, uploadedAt: new Date().toISOString() })
-    } catch (e) {
-      if (e instanceof StorageFullError) {
-        // 置 storageFull，UI 提示升级；entry 仍推（文本先行）；track 未记，下轮重试。
-        patch({ storageFull: true })
-        continue
-      }
-      throw e // 网络等错误上抛 → flush 整批保留 outbox 下轮重试
-    }
-  }
+function mediaScope(scope: Scope): MediaUploadScope {
+  return { owner: scope.owner, signal: scope.controller?.signal, isActive: () => isActive(scope) }
 }
 
 // ── flush：读 outbox → 组装 → 传媒体 → push → 清已推行 ──
-export async function flush(): Promise<void> {
-  const owner = getCurrentOwner()
-  while (true) {
-    const rows = await db.syncOutbox
+export function flush(): Promise<void> {
+  return flushFor(newScope())
+}
+
+async function flushFor(scope: Scope): Promise<void> {
+  const { owner } = scope
+  const uploads = mediaScope(scope)
+  const attempted = new Set<string>()
+  while (isActive(scope)) {
+    const pending = await db.syncOutbox
       .where('ownerId')
       .equals(owner)
-      .limit(FLUSH_BATCH)
       .toArray()
-    if (rows.length === 0) break
-    // seq 升序（toArray 已按主键序，但显式排序保险）。
-    rows.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+    if (pending.length === 0) break
+    // Publish new sources before discards, even when subsequent edits moved
+    // the promoted entry to a later batch than its draft.
+    const rows = pending.sort((a, b) => Number(a.tombstone) - Number(b.tombstone)
+      || (a.seq ?? 0) - (b.seq ?? 0)).slice(0, FLUSH_BATCH)
 
     const changes: SyncChange[] = []
     const seqsToDelete: number[] = []
-    const mediaTombstoneRefs: string[] = []
     const skipSeqs: number[] = []
+    let replay = false
     for (const row of rows) {
+      if (!isActive(scope)) return
       const ch = await assemblePayload(row)
+      if (!isActive(scope)) return
       if (ch === null) {
         // 行已不存在 → 跳过并删该 outbox 行（避免幽灵行滞留）。
         skipSeqs.push(row.seq!)
+        if (row.tombstone) replay = true
         continue
       }
-      // entry 非 tombstone：先传未上传的媒体（文本先行，媒体失败不阻塞）。
-      if (row.kind === 'entry' && !row.tombstone) {
-        const ep = ch.payload as EntryPayload
-        try {
-          await uploadPendingMedia(ep)
-        } catch (e) {
-          // 媒体上传网络/5xx 失败 → 整批保留 outbox 下轮重试（文本也等，保证顺序一致）。
-          // 2026-09-07 实锤：413（nginx body 上限）这类持续性失败若静默，pending 数字
-          // 永不动、lastSyncAt 照常更新，用户无从得知卡点——置 lastError 让 UI 显红。
-          const msg = e instanceof Error ? e.message : String(e)
-          patch({ lastError: `媒体上传失败：${msg}` })
-          console.warn('[syncEngine] uploadPendingMedia failed, will retry:', e)
-          return
-        }
-      }
-      // media tombstone 推送成功后删 track 行（见 pushChanges 成功后）。
-      if (row.kind === 'media' && row.tombstone) {
-        mediaTombstoneRefs.push(row.id)
+      if (!row.tombstone && (row.kind === 'entry' || row.kind === 'draft')) {
+        const parts = row.kind === 'entry' ? (ch.payload as EntryPayload).entry.parts : (ch.payload as Draft).parts
+        await queueMediaUploads(uploads, { kind: row.kind, id: row.id }, parts)
       }
       changes.push(ch)
       seqsToDelete.push(row.seq!)
     }
+    if (!isActive(scope)) return
     // 跳过的幽灵行直接删。
-    if (skipSeqs.length > 0) await db.syncOutbox.bulkDelete(skipSeqs)
+    if (skipSeqs.length > 0) await db.transaction('rw', db.syncOutbox, db.syncState, async () => {
+      if (!isActive(scope)) return
+      await db.syncOutbox.bulkDelete(skipSeqs)
+      if (replay) await db.syncState.delete(`lastPullSeq:${owner}`)
+    })
 
     if (changes.length === 0) continue
 
-    let result
-    try {
-      result = await pushChanges(changes)
-    } catch (e) {
-      if (e instanceof SessionExpiredError) throw e
-      // 网络/5xx：保留 outbox 下轮重试。置 lastError（成功后 tick 会清）——
-      // 静默会让 pending 数字冻结且无任何提示。
-      patch({ lastError: e instanceof Error ? e.message : String(e) })
-      console.warn('[syncEngine] pushChanges failed, will retry:', e)
-      return
-    }
-    // 推送成功 → 删已推 outbox 行 → 立即刷 pendingCount（UI 实时倒数，不等整轮结束）。
-    await db.syncOutbox.bulkDelete(seqsToDelete)
-    await refreshPendingCount()
-    // media tombstone 行推送成功后清 track 行（让该 ref 可重新上传，若他端又创同 ref）。
-    for (const ref of mediaTombstoneRefs) {
-      await db.syncMedia.delete(ref).catch(() => {})
-    }
+    if (!isActive(scope)) return
+    const result = await pushChanges(changes, scope.controller?.signal)
+    if (!isActive(scope)) return
+    await db.transaction('rw', db.syncOutbox, db.syncState, async () => {
+      if (!isActive(scope)) return
+      // A newer edit may already have replaced the sent row. Advance its
+      // base only after acceptance, never on a conflict or lost response.
+      const sent = await db.syncOutbox.bulkGet(seqsToDelete)
+      await db.syncOutbox.bulkDelete(seqsToDelete)
+      for (const [index, prior] of sent.entries()) {
+        if (prior) continue
+        const ch = changes[index]
+        if (ch.kind !== 'entry' && ch.kind !== 'draft') continue
+        const row = rows.find(r => r.seq === seqsToDelete[index])
+        if (!row || row.tombstone || result.rejected.some(r => r.kind === ch.kind && r.id === ch.id)) continue
+        const latest = await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, ch.kind, ch.id]).first()
+        if (!latest || latest.tombstone || latest.baseUpdatedAt !== row.baseUpdatedAt) continue
+        const version = ch.kind === 'entry' ? (ch.payload as EntryPayload).entry.updatedAt : (ch.payload as Draft).updatedAt
+        await db.syncOutbox.update(latest.seq!, { baseUpdatedAt: version })
+      }
+      for (const row of rows) {
+        if (row.kind !== 'entry' && row.kind !== 'draft') continue
+        const key = conflictKey(owner, row.kind, row.id)
+        if (result.rejected.some(r => row.kind === r.kind && row.id === r.id)) {
+          if (!row.tombstone) await db.syncState.put({ key, value: true })
+          await db.syncState.delete(`lastPullSeq:${owner}`)
+        } else await db.syncState.delete(key)
+      }
+    })
+    await refreshPendingCount(scope)
     // rejected 仅 info——下轮 pull 拿胜方，无需重推（重推也输）。
     if (result.rejected.length > 0) {
       console.info('[syncEngine] push rejected (server has newer/tombstone):', result.rejected)
     }
   }
+  await retryMediaUploads(uploads, attempted)
+  await refreshPendingCount(scope)
 }
 
-// ── apply：把远端变更直接写 db.*（零回声，绕过 dexieStorage 挂钩）──
-async function applyChange(ch: SyncChange): Promise<void> {
-  const owner = getCurrentOwner()
-  const id = ch.id
-  if (ch.kind === 'entry') {
-    if (ch.deletedAt) {
-      // entry tombstone → 读 entry 取媒体 refs → 删 entry/AI/媒体。不动 reminders。
-      const e = await db.entries.get(id)
-      if (e) {
-        const refs = e.parts.filter((p) => p.type !== 'text').map((p) => p.ref)
-        for (const ref of refs) {
-          await dexieStorage.deleteMedia(ref).catch(() => {})
-          await db.syncMedia.delete(ref).catch(() => {})
+// 媒体 I/O 在 IndexedDB 事务外完成；事务内复查 outbox，防止覆盖同期本地编辑。
+const trashVersionKey = (owner: string, id: string) => `trashVersion:${owner}:${id}`
+
+async function fetchMissingMedia(scope: Scope, ref: string): Promise<void> {
+  const key = mediaRetryPrefix(scope.owner) + ref
+  if (!isActive(scope)) return
+  const existing = await dexieStorage.getMedia(ref)
+  if (!isActive(scope)) return
+  if (existing) { await db.syncState.delete(key); return }
+  const blob = await downloadMedia(ref, scope.controller?.signal)
+  if (!isActive(scope)) return
+  if (!blob) { await db.syncState.delete(key); return }
+  try {
+    await dexieStorage.saveMedia(ref, blob)
+  } catch {
+    // A cache write failure must not block records. Keep a durable retry
+    // marker, with no Blob retained in memory between sync cycles.
+    if (isActive(scope)) await db.syncState.put({ key, value: ref })
+    return
+  }
+  if (isActive(scope)) await db.transaction('rw', db.syncState, db.syncMedia, async () => {
+    if (!isActive(scope)) return
+    await db.syncMedia.put({ ref, ownerId: scope.owner, uploadedAt: new Date().toISOString() })
+    await db.syncState.delete(key)
+  })
+}
+
+async function retryMediaDownloads(scope: Scope, refs: string[]): Promise<void> {
+  for (const ref of refs) {
+    if (!isActive(scope)) return
+    const stillPending = await db.syncState.get(mediaRetryPrefix(scope.owner) + ref)
+    if (stillPending) await fetchMissingMedia(scope, ref).catch(() => {})
+  }
+}
+
+async function applyChange(scope: Scope, ch: SyncChange): Promise<boolean> {
+  const { owner } = scope
+  const { id, kind, deletedAt, payload } = ch
+  const pending = () => db.syncOutbox.where('[ownerId+kind+id]').equals([owner, kind, id]).first()
+  if (await pending() || !isActive(scope)) return false
+
+  if (!deletedAt && (kind === 'entry' || kind === 'draft')) {
+    const item = kind === 'draft' ? payload as Draft : (payload as EntryPayload).entry
+    for (const ref of mediaRefs(item.parts)) await fetchMissingMedia(scope, ref)
+  }
+  if (!deletedAt && kind === 'media') await fetchMissingMedia(scope, id)
+
+  const table = kind === 'entry' ? db.entries : kind === 'category' ? db.categoriesScoped
+    : kind === 'tag' ? db.tagsScoped : kind === 'reminder' ? db.reminders
+      : kind === 'draft' ? db.ownedDrafts : db.syncMedia
+  let withdrawn: string | undefined
+  const applied = await db.transaction('rw', [table, db.syncOutbox, db.syncState,
+    ...(kind === 'entry' ? [db.entryAi, db.ownedDrafts, db.aggregates, db.embeddings] : [])], async () => {
+    if (!isActive(scope) || await pending() || !isActive(scope)) return false
+    const existing = kind === 'entry' ? await db.entries.get(id)
+      : kind === 'reminder' ? await db.reminders.get(id) : undefined
+    if (existing && existing.ownerId !== owner) throw new Error('Cloud record ID collides with another local account')
+    if (kind === 'entry' || kind === 'draft') {
+      const prior = kind === 'entry' ? await db.entries.get(id) : await db.ownedDrafts.get([owner, id])
+      const next = deletedAt ? undefined : kind === 'draft' ? payload as Draft : (payload as EntryPayload).entry
+      const kept = mediaRefs(next?.parts ?? [])
+      const lost = [...mediaRefs(prior?.parts ?? [])].filter(ref => !kept.has(ref))
+      const key = conflictKey(owner, kind, id)
+      const rejected = await db.syncState.get(key)
+      const uploading = await hasPendingRecording(owner, { kind, id }, lost)
+      const conflict = rejected && prior && (!next || prior.title !== next.title ||
+        JSON.stringify(prior.parts) !== JSON.stringify(next.parts))
+      // The winner may have removed the only copy of an offline edit. Keep
+      // it as a separate draft, never resurrect the tombstoned source ID.
+      if (prior && (uploading || conflict)) {
+        const copyId = `draft-${crypto.randomUUID()}`
+        await db.ownedDrafts.add({ id: copyId, ownerId: owner, parts: prior.parts, title: prior.title,
+          location: prior.location, createdAt: prior.createdAt, updatedAt: new Date().toISOString() })
+        await enqueue(owner, 'draft', copyId)
+      }
+      if (rejected) await db.syncState.delete(key)
+      await stageMediaCleanup(owner, lost)
+    }
+    if (deletedAt) {
+      if (kind === 'category') {
+        await db.categoriesScoped.delete([owner, id])
+        if (getPresetCategory(id)) {
+          const suppressKey = `suppressedCategories:${owner}`
+          const row = await db.syncState.get(suppressKey)
+          const list = Array.isArray(row?.value) ? row.value.filter((item): item is string => typeof item === 'string') : []
+          if (!list.includes(id)) await db.syncState.put({ key: suppressKey, value: [...list, id] })
         }
       }
-      await db.entries.delete(id)
-      await db.entryAi.where('entryId').equals(id).delete()
-      return
+      else if (kind === 'tag') await db.tagsScoped.delete([owner, id])
+      else if (kind === 'draft') await db.ownedDrafts.delete([owner, id])
+      else if (kind === 'entry') {
+        await db.entryAi.where('entryId').equals(id).delete()
+        await db.entries.delete(id)
+      } else if (kind === 'reminder') await db.reminders.delete(id)
+      else {
+        if ((await db.syncMedia.get(id))?.ownerId === owner) await db.syncMedia.delete(id)
+        await stageMediaCleanup(owner, [id], true)
+      }
+    } else if (kind === 'entry') {
+      const p = payload as EntryPayload
+      const previous = await db.entries.get(id)
+      const entry = { ...p.entry, ownerId: owner }
+      if (entry.privateAt) {
+        await db.embeddings.delete(id)
+      }
+      if (previous && differentMedia(previous, entry)) {
+        withdrawn = previous.createdAt
+        entry.mediaChangedAt ??= entry.updatedAt
+        await db.embeddings.delete(id)
+        await db.aggregates.where('ownerId').equals(owner).filter(a => a.entryIds.includes(id))
+          .modify({stale:true,summary:'',highlights:[]})
+        // Older clients can send their previous group description after removing
+        // an image. Never keep that version as the winning local analysis.
+        const ai = p.ai
+        if (ai && !p.entry.mediaChangedAt && Date.parse(ai.createdAt) <= Date.parse(previous.updatedAt)) {
+          p.ai = { ...ai, mediaDescription: undefined, summary: undefined, titleSuggestion: undefined, facets: {} }
+        }
+        if (p.ai) {
+          const earlier = await db.entryAi.where('entryId').equals(id).toArray()
+          const highest = Math.max(0, ...earlier.map(a => a.version))
+          if (p.ai.version <= highest) p.ai = { ...p.ai, version: highest + 1 }
+        } else {
+          await db.entryAi.where('entryId').equals(id).delete()
+          delete entry.aiId
+        }
+      }
+      await db.entries.put(entry)
+      if (p.ai) await db.entryAi.put(p.ai)
+      else if (p.ai === null && !p.entry.aiId && existing?.ownerId === owner) {
+        // Undoing the first manual categorization restores an unanalyzed entry.
+        await db.entryAi.where('entryId').equals(id).filter(ai => ai.modelUsed === 'manual').delete()
+      }
+    } else if (kind === 'category') {
+      await db.categoriesScoped.put({ ...(payload as Category), ownerId: owner })
+      const suppressKey = `suppressedCategories:${owner}`
+      const row = await db.syncState.get(suppressKey)
+      if (Array.isArray(row?.value) && row.value.includes(id)) {
+        const remaining = row.value.filter((item): item is string => typeof item === 'string' && item !== id)
+        if (remaining.length > 0) await db.syncState.put({ key: suppressKey, value: remaining })
+        else await db.syncState.delete(suppressKey)
+      }
+    } else if (kind === 'tag') {
+      await db.tagsScoped.put({ ...(payload as Tag), ownerId: owner })
+    } else if (kind === 'reminder') {
+      await db.reminders.put({ ...(payload as Reminder), ownerId: owner })
+    } else if (kind === 'draft') {
+      await db.ownedDrafts.put({ ...(payload as Draft), ownerId: owner })
     }
-    const p = ch.payload as EntryPayload
-    // 直写 db.entries（盖 ownerId 为当前 owner——拉到的行归属当前账号分区）。
-    await db.entries.put({ ...p.entry, ownerId: owner })
-    if (p.ai) await db.entryAi.put(p.ai)
-    // 媒体下行：本地无 blob 才下载。
-    for (const part of p.entry.parts) {
-      if (part.type === 'text') continue
-      const ref = part.ref
-      const existing = await dexieStorage.getMedia(ref)
-      if (existing) continue
-      const blob = await downloadMedia(ref)
-      await dexieStorage.saveMedia(ref, blob)
-      await db.syncMedia.put({ ref, uploadedAt: new Date().toISOString() })
+    if (kind === 'entry') {
+      const key = trashVersionKey(owner, id)
+      if (!deletedAt && (payload as EntryPayload).entry.deletedAt && ch.seq !== undefined) {
+        await db.syncState.put({ key, value: ch.seq })
+      } else await db.syncState.delete(key)
     }
-    return
-  }
-  if (ch.kind === 'category') {
-    if (ch.deletedAt) {
-      await db.categories.delete(id)
-      return
-    }
-    const row = ch.payload as Category
-    await db.categories.put({ ...row, ownerId: owner })
-    return
-  }
-  if (ch.kind === 'tag') {
-    if (ch.deletedAt) {
-      await db.tags.delete(id)
-      return
-    }
-    const row = ch.payload as Tag
-    await db.tags.put({ ...row, ownerId: owner })
-    return
-  }
-  if (ch.kind === 'reminder') {
-    if (ch.deletedAt) {
-      await db.reminders.delete(id)
-      return
-    }
-    const row = ch.payload as Reminder
-    await db.reminders.put({ ...row, ownerId: owner })
-    return
-  }
-  if (ch.kind === 'draft') {
-    if (ch.deletedAt) {
-      await db.drafts.delete(id)
-      return
-    }
-    const row = ch.payload as Draft
-    await db.drafts.put(row) // 草稿不分区
-    return
-  }
-  if (ch.kind === 'media') {
-    if (ch.deletedAt) {
-      await dexieStorage.deleteMedia(id).catch(() => {})
-      await db.syncMedia.delete(id).catch(() => {})
-      return
-    }
-    const existing = await dexieStorage.getMedia(id)
-    if (existing) return
-    const blob = await downloadMedia(id)
-    await dexieStorage.saveMedia(id, blob)
-    await db.syncMedia.put({ ref: id, uploadedAt: new Date().toISOString() })
-    return
-  }
+    if (ch.seq !== undefined) await db.syncState.put({ key: `lastPullSeq:${owner}`, value: ch.seq })
+    return true
+  })
+  if (applied && withdrawn && isActive(scope)) clearEntryPeriods(withdrawn)
+  return applied
 }
 
-// ── pull：仅在变更成功应用后推进并持久化游标 ──
 export async function pull(): Promise<void> {
-  const owner = getCurrentOwner()
-  const stateKey = `lastPullSeq:${owner}`
-  const stateRow = await db.syncState.get(stateKey)
-  let cursor = (stateRow?.value as number) ?? 0
-  let hadChanges = false
-  while (true) {
-    const { changes, cursor: newCursor, hasMore } = await pullChanges(cursor)
-    for (const ch of changes) {
-      try {
-        await applyChange(ch)
-      } catch (e) {
-        // 保留失败 change 及本页后续 change，下一轮从最后成功的 seq 重试。
-        console.warn('[syncEngine] applyChange failed for', ch.kind, ch.id, e)
-        await db.syncState.put({ key: stateKey, value: cursor })
-        if (hadChanges) accountSlots.storeRehydrate?.()
-        return
+  await pullFor(newScope())
+}
+
+async function expiredTrash(owner: string) {
+  const cutoff = Date.now() - TRASH_RETENTION_MS
+  return db.entries.where('ownerId').equals(owner).filter(e => !!e.deletedAt && Date.parse(e.deletedAt) < cutoff).toArray()
+}
+
+// No local deletion on request or acknowledgement. Only a subsequently
+// pulled tombstone may remove the original. A lost response is safe to retry.
+async function expireAfterPull(scope: Scope): Promise<boolean> {
+  const { owner } = scope
+  const candidates = await expiredTrash(owner)
+  let applied = false
+  for (let i = 0; i < candidates.length; i += FLUSH_BATCH) {
+    const changes: SyncChange[] = []
+    await db.transaction('r', db.entries, db.syncState, db.syncOutbox, async () => {
+      for (const { id, deletedAt, updatedAt } of candidates.slice(i, i + FLUSH_BATCH)) {
+        if (!isActive(scope)) return
+        const seq = (await db.syncState.get(trashVersionKey(owner, id)))?.value
+        const current = await db.entries.get(id)
+        if (!deletedAt || typeof seq !== 'number' || current?.ownerId !== owner ||
+          current.deletedAt !== deletedAt || current.updatedAt !== updatedAt ||
+          await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, 'entry', id]).count()) continue
+        const payload: EntryRemoval = { deleteMode: 'expire', seq, trashedAt: deletedAt, expectedUpdatedAt: updatedAt }
+        changes.push({ kind: 'entry', id, updatedAt: new Date().toISOString(), payload })
       }
-      hadChanges = true
-      if (ch.seq !== undefined) cursor = ch.seq
-      await db.syncState.put({ key: stateKey, value: cursor })
-    }
-    // 空页仍可按服务端 cursor 前进（通常等于请求 cursor）；有变更时以最后成功 seq 为准。
-    if (changes.length === 0) {
-      cursor = newCursor
-      await db.syncState.put({ key: stateKey, value: cursor })
-    }
-    if (!hasMore) break
+    })
+    if (!isActive(scope)) return false
+    if (changes.length && (await pushChanges(changes, scope.controller?.signal)).applied > 0) applied = true
   }
-  if (hadChanges) {
-    accountSlots.storeRehydrate?.()
+  return applied
+}
+
+async function pullFor(scope: Scope): Promise<boolean> {
+  const stateKey = `lastPullSeq:${scope.owner}`
+  const [stateRow, mediaRetries] = await Promise.all([
+    db.syncState.get(stateKey),
+    db.syncState.where('key').startsWith(mediaRetryPrefix(scope.owner)).limit(20).toArray(),
+  ])
+  let cursor = (stateRow?.value as number) ?? 0
+  // Upgrade: an old cursor can predate our stored per-trash revisions.
+  if (cursor && scope.owner !== 'local') {
+    const expired = await expiredTrash(scope.owner)
+    const versions = await db.syncState.bulkGet(expired.map(e => trashVersionKey(scope.owner, e.id)))
+    if (versions.some(version => !version)) cursor = 0
+  }
+  let hadChanges = false
+  let checkedExpiry = false
+  try {
+    while (isActive(scope)) {
+      const { changes, cursor: newCursor, hasMore } = await pullChanges(cursor, 200, scope.controller?.signal)
+      if (!isActive(scope)) return false
+      for (const ch of changes) {
+        if (!await applyChange(scope, ch)) return false
+        hadChanges = true
+        if (ch.seq !== undefined) cursor = ch.seq
+      }
+      if (!isActive(scope)) return false
+      if (changes.length === 0 && newCursor !== cursor) {
+        cursor = newCursor
+        await db.syncState.put({ key: stateKey, value: cursor })
+      }
+      if (!hasMore) {
+        if (!checkedExpiry && scope.owner !== 'local') {
+          checkedExpiry = true
+          if (await expireAfterPull(scope)) continue
+        }
+        await retryMediaDownloads(scope, mediaRetries.flatMap(({ value }) => typeof value === 'string' ? [value] : []))
+        const uploads = mediaScope(scope)
+        await collectUnusedMedia(scope.owner, dexieStorage,
+          (source, parts) => queueMediaUploads(uploads, source, parts), uploads.isActive)
+        return isActive(scope)
+      }
+    }
+    return false
+  } finally {
+    if (hadChanges && isActive(scope)) accountSlots.storeRehydrate?.()
   }
 }
 
 // ── migrate：首启全量入队（entries 含 trashed + categories/tags/reminders/drafts）──
-async function migrate(): Promise<void> {
-  const owner = getCurrentOwner()
+async function migrate(scope: Scope): Promise<void> {
+  const { owner } = scope
   const migratedKey = `migrated:${owner}`
   const existing = await db.syncState.get(migratedKey)
-  if (existing) return // 已迁移
+  if (existing || !isActive(scope)) return
   patch({ migrating: true })
   const [ents, cats, tgs, rems, drafts] = await Promise.all([
     db.entries.where('ownerId').equals(owner).toArray(),
-    db.categories.where('ownerId').equals(owner).toArray(),
-    db.tags.where('ownerId').equals(owner).toArray(),
+    db.categoriesScoped.where('ownerId').equals(owner).toArray(),
+    db.tagsScoped.where('ownerId').equals(owner).toArray(),
     db.reminders.where('ownerId').equals(owner).toArray(),
-    db.drafts.toArray(),
+    db.ownedDrafts.where('ownerId').equals(owner).toArray(),
   ])
-  // 全量入队（幂等——flush 现组 payload，LWW 服务端去重）。
-  // trashed 条目入队非 tombstone——payload 带 deletedAt 字段即可（软删可恢复）。
-  for (const e of ents) await enqueue(owner, 'entry', e.id)
-  for (const c of cats) await enqueue(owner, 'category', c.slug)
-  for (const t of tgs) await enqueue(owner, 'tag', t.slug)
-  for (const r of rems) await enqueue(owner, 'reminder', r.id)
-  for (const d of drafts) await enqueue(owner, 'draft', d.id)
-  const total = ents.length + cats.length + tgs.length + rems.length + drafts.length
-  patch({ migrationTotal: total, migrationRemaining: total })
-  await db.syncState.put({ key: migratedKey, value: '1' })
-  patch({ migrating: false })
-}
-
-// 本地 enqueue 引用（避免从 syncOutbox 模块 import 触发 notifyFn 重复——直接用 db 写更简单，
-// 但复用 enqueue 的去重逻辑更稳）。
-async function enqueue(ownerId: string, kind: OutboxRow['kind'], id: string): Promise<void> {
-  // 直接走 db.syncOutbox upsert（去重逻辑同 syncOutbox.enqueue，但不触发 notifyFn——
-  // migrate 时引擎自己控制节奏，不需要 debounce 触发）。
-  const now = new Date().toISOString()
-  const n = await db.syncOutbox
-    .where('[ownerId+kind+id]')
-    .equals([ownerId, kind, id])
-    .modify({ updatedAt: now, tombstone: false })
-  if (n === 0) await db.syncOutbox.add({ ownerId, kind, id, updatedAt: now, tombstone: false })
+  const records = [
+    ...ents.map((entry) => ({ kind: 'entry' as const, id: entry.id })),
+    ...cats.map((category) => ({ kind: 'category' as const, id: category.slug })),
+    ...tgs.map((tag) => ({ kind: 'tag' as const, id: tag.slug })),
+    ...rems.map((reminder) => ({ kind: 'reminder' as const, id: reminder.id })),
+    ...drafts.map((draft) => ({ kind: 'draft' as const, id: draft.id })),
+  ]
+  await db.transaction('rw', db.syncOutbox, db.syncState, async () => {
+    if (!isActive(scope)) return
+    for (const { kind, id } of records) {
+      if (!(await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, kind, id]).first())) {
+        await enqueue(owner, kind, id)
+      }
+    }
+    await db.syncState.put({ key: migratedKey, value: '1' })
+  })
+  if (isActive(scope)) patch({ migrationTotal: records.length, migrationRemaining: records.length, migrating: false })
 }
 
 // ── tick：单飞 flush→pull，跑中置 dirty 补一轮 ──
 async function tick(): Promise<void> {
-  if (running) {
+  if (!startedScope || !isActive(startedScope)) return
+  if (activeTick && isActive(activeTick)) {
     dirty = true
     return
   }
-  running = true
+  activeTick?.controller?.abort()
+  const scope = newScope(new AbortController())
+  activeTick = scope
   patch({ syncing: true })
   try {
     do {
       dirty = false
       try {
         patch({ phase: 'push' })
-        await flush()
+        await migrate(scope)
+        if (!isActive(scope)) return
+        await refreshPendingCount(scope)
+        if (!isActive(scope)) return
+        await flushFor(scope)
+        if (!isActive(scope)) return
         patch({ phase: 'pull' })
-        await pull()
-        // 刷新状态
-        await refreshPendingCount()
-        try {
-          const st = await getSyncStatus()
-          patch({ usedBytes: st.usedBytes, limitBytes: st.limitBytes, lastSyncAt: new Date().toISOString(), lastError: null })
-        } catch {
-          // getSyncStatus 失败不致命——lastSyncAt 仍更新。
-          patch({ lastSyncAt: new Date().toISOString(), lastError: null })
-        }
+        if (!await pullFor(scope)) continue
+        await refreshPendingCount(scope)
+        if (!isActive(scope)) return
+        const status = await getSyncStatus(scope.controller?.signal).catch((e: unknown) => {
+          if (e instanceof SessionExpiredError) throw e
+          return null
+        })
+        if (!isActive(scope)) return
+        patch({
+          ...(status ? { usedBytes: status.usedBytes, limitBytes: status.limitBytes,
+            storageFull: useSyncStore.getState().storageFull || (status.limitBytes >= 0 && status.usedBytes >= status.limitBytes) } : {}),
+          lastSyncAt: new Date().toISOString(), lastError: null,
+        })
       } catch (e) {
+        if (!isActive(scope)) return
+        if (e instanceof DOMException && e.name === 'AbortError') continue
         if (e instanceof SessionExpiredError) {
-          // sessionExpired UX 由 accountStore 负责，引擎只静默停。
-          patch({ lastError: '登录已过期，请重新登录' })
           stopSync()
+          patch({ lastError: '登录已过期，请重新登录' })
           return
         }
-        // 其他异常不外抛（引擎永不让同步失败炸 UI）。
-        patch({ lastError: e instanceof Error ? e.message : String(e) })
+        patch({ migrating: false, lastError: e instanceof Error ? e.message : String(e) })
         break
       }
-    } while (dirty)
+    } while (dirty && isActive(scope))
   } finally {
-    running = false
-    patch({ syncing: false, phase: 'idle' })
+    if (activeTick === scope) {
+      activeTick = null
+      if (isActive(scope)) patch({ syncing: false, phase: 'idle' })
+    }
   }
 }
 
 /** 手动触发一轮同步（设置页「立即同步」）。引擎未启动时 no-op。
  *  跑中调用无害——tick 的 dirty 标记会在本轮结束后补跑一次。 */
 export function syncNow(): void {
-  if (!started) return
+  if (!startedScope || !isActive(startedScope)) return
   void tick()
 }
 
@@ -418,9 +559,10 @@ function scheduleTick(): void {
 /** 启动同步引擎：network 账号 + settings.syncEnabled && 未 start → 注册回调/interval/online + migrate + tick。
  *  防环：读 settings 走 di.storage.getSettings()（di 不 import 本模块）；判 network 走 getCurrentOwner()。 */
 export async function maybeStartSync(): Promise<void> {
-  if (started) return
-  const owner = getCurrentOwner()
-  if (owner === 'local') return // guest/未登录恒 'local'，不开同步
+  if (startedScope && isActive(startedScope)) return
+  if (startedScope) stopSync()
+  const scope = newScope()
+  if (scope.owner === 'local') return // guest/未登录恒 'local'，不开同步
   let syncEnabled: boolean
   try {
     const s = await di.storage.getSettings()
@@ -428,8 +570,8 @@ export async function maybeStartSync(): Promise<void> {
   } catch {
     return // settings 读不到 → 不启（boot 时序未到）
   }
-  if (!syncEnabled) return
-  started = true
+  if (!syncEnabled || startedScope || !isActive(scope)) return
+  startedScope = scope
   patch({ running: true, lastError: null })
   // outbox 入队回调 → debounce 2s → tick
   onOutboxEnqueue(() => scheduleTick())
@@ -438,20 +580,17 @@ export async function maybeStartSync(): Promise<void> {
   // online 事件补传
   onlineHandler = () => void tick()
   window.addEventListener('online', onlineHandler)
-  // 首启迁移 + 首轮 tick
-  try {
-    await migrate()
-  } catch (e) {
-    console.warn('[syncEngine] migrate failed:', e)
-  }
-  await refreshPendingCount()
+  // Each tick checks the migration marker, so startup failures can be retried.
   void tick()
 }
 
 /** 停止同步引擎：清 interval/listener/onOutboxEnqueue(null)。sessionExpired 时引擎自调。 */
 export function stopSync(): void {
-  if (!started) return
-  started = false
+  generation++
+  startedScope = null
+  activeTick?.controller?.abort()
+  activeTick = null
+  dirty = false
   if (intervalId) {
     clearInterval(intervalId)
     intervalId = null
@@ -465,5 +604,5 @@ export function stopSync(): void {
     onlineHandler = null
   }
   onOutboxEnqueue(null)
-  patch({ running: false, syncing: false, migrating: false })
+  useSyncStore.setState(useSyncStore.getInitialState())
 }

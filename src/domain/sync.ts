@@ -15,6 +15,7 @@ export interface SyncChange {
 
 // entry 行 payload：Entry 全量 + 当前 EntryAi（无则 null）。
 export interface EntryPayload {
+  baseUpdatedAt?: string // push only, prior Entry.updatedAt (not the outbox clock)
   entry: Entry
   ai: EntryAi | null
 }
@@ -26,6 +27,14 @@ export interface MediaPayload {
   size: number
 }
 
+// Push-only commands. Deliberately omit the top-level deletedAt: servers
+// predating the guard reject these payloads instead of applying a blind delete.
+export type EntryRemoval =
+  | { deleteMode: 'expire'; seq: number; trashedAt: string; expectedUpdatedAt: string }
+  | { deleteMode: 'permanent'; trashedAt: string; expectedUpdatedAt: string; baseUpdatedAt?: string }
+
+export const TRASH_RETENTION_MS = 30 * 86400000
+
 // outbox 行：只记「谁变了」，payload 在 flush 时从活库现组（天然合并多次改写）。
 // UNIQUE(ownerId,kind,id) 去重；tombstone=true 时 push 带 deletedAt。
 export interface OutboxRow {
@@ -35,11 +44,15 @@ export interface OutboxRow {
   id: string
   updatedAt: string
   tombstone: boolean
+  removal?: EntryRemoval | { deleteMode: 'discard'; expectedUpdatedAt: string; baseUpdatedAt?: string }
+  baseUpdatedAt?: string
+  standalone?: boolean
 }
 
 // syncMedia：ref 已上传标记（存在即已传；media tombstone 推送成功后删行）。
 export interface SyncMediaTrackRow {
   ref: string
+  ownerId?: string
   uploadedAt: string
 }
 

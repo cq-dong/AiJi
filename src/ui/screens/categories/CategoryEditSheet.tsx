@@ -29,9 +29,11 @@ const DOT: Record<Accent, string> = {
 interface CategoryEditSheetProps {
   category: Category
   liveCount: number
+  otherCategories?: Category[]
   onClose: () => void
   onSave: (cat: Category) => void
   onDelete: (slug: string) => void
+  onMerge?: (fromSlug: string, toSlug: string) => void
 }
 
 // D10: SaveResult → 反馈文案（与 settings/CategoryDetail 一致语义）。
@@ -57,15 +59,18 @@ function ZipConfirmBackDismiss({ onClose }: { onClose: () => void }) {
 export function CategoryEditSheet({
   category,
   liveCount,
+  otherCategories = [],
   onClose,
   onSave,
   onDelete,
+  onMerge,
 }: CategoryEditSheetProps) {
   // D1 收尾波：硬件返回 = 收起主层（组件随 open 挂载/卸载，栈内无残留 handler）。
   useBackDismiss(onClose)
   const [label, setLabel] = useState(category.label)
   const [accent, setAccent] = useState<Accent>(category.accent ?? 'catIdea')
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [mergeTarget, setMergeTarget] = useState('')
   const [entered, setEntered] = useState(false)
   const t = useT()
   // D10: .zip 导出确认 + 反馈状态。
@@ -181,6 +186,41 @@ export function CategoryEditSheet({
             })}
           </div>
         </div>
+
+        {onMerge && otherCategories.length > 0 && (
+          <div className="mt-4">
+            <label className="block">
+              <span className="text-[12px] font-medium text-t2">{t('categories.edit.mergeLabel')}</span>
+              <div className="mt-1.5 flex gap-2">
+                <select
+                  value={mergeTarget}
+                  onChange={(e) => setMergeTarget(e.target.value)}
+                  aria-label={t('categories.edit.mergeLabel')}
+                  className="h-11 min-w-0 flex-1 rounded-btn border border-brd/80 bg-card px-3 text-[13px] text-ink focus:border-pri/50 focus:outline-none"
+                >
+                  <option value="">{t('categories.edit.mergePlaceholder')}</option>
+                  {otherCategories.map((target) => (
+                    <option key={target.slug} value={target.slug}>
+                      {target.label}
+                    </option>
+                  ))}
+                </select>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={!mergeTarget}
+                  className="h-11 px-3.5"
+                  onClick={() => {
+                    if (mergeTarget) onMerge(category.slug, mergeTarget)
+                  }}
+                >
+                  {t('categories.edit.mergeAction')}
+                </Button>
+              </div>
+            </label>
+          </div>
+        )}
 
         <div className="mt-5">
           {!confirmDelete ? (

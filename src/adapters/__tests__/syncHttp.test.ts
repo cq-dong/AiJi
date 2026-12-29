@@ -1,31 +1,19 @@
 // mock global fetch + localSession + di.auth.refresh：验证 401→refresh→重试一次；403→StorageFullError；
 // refresh 失败→SessionExpiredError；无 session→SessionExpiredError。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AuthSession } from '@/domain/account'
+import { localSession } from '@/app/session'
 
 const refreshMock = vi.fn()
 vi.mock('@/app/di', () => ({ di: { auth: { refresh: (...a: unknown[]) => refreshMock(...a) } } }))
 
-let sessionStore: AuthSession | null = { jwt: 'jwt1', refreshToken: 'rt', expiresAt: '2099-01-01' }
-vi.mock('@/app/session', () => ({
-  localSession: {
-    get: () => sessionStore,
-    set: (s: AuthSession) => {
-      sessionStore = s
-    },
-    clear: () => {
-      sessionStore = null
-    },
-  },
-}))
-
 import { pullChanges, uploadMedia, getSyncStatus, pushChanges, downloadMedia } from '@/adapters/syncHttp'
-import { SessionExpiredError, StorageFullError } from '@/ports'
+import { NotNetworkError, SessionExpiredError, StorageFullError } from '@/ports'
 
 describe('syncHttp', () => {
   beforeEach(() => {
     refreshMock.mockReset()
-    sessionStore = { jwt: 'jwt1', refreshToken: 'rt', expiresAt: '2099-01-01' }
+    localStorage.clear()
+    localSession.set({ jwt: 'jwt1', refreshToken: 'rt', expiresAt: '2099-01-01' })
   })
   afterEach(() => {
     vi.unstubAllGlobals()
@@ -39,12 +27,12 @@ describe('syncHttp', () => {
         new Response(JSON.stringify({ changes: [], cursor: 5, hasMore: false }), { status: 200 }),
       )
     vi.stubGlobal('fetch', fetchMock)
-    refreshMock.mockResolvedValue({ jwt: 'jwt2', refreshToken: 'rt2', expiresAt: 'y' })
+    refreshMock.mockResolvedValue({ jwt: 'jwt2', refreshToken: 'rt2', expiresAt: '2099-01-01' })
     const r = await pullChanges(0)
     expect(r.cursor).toBe(5)
     expect(refreshMock).toHaveBeenCalledTimes(1)
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect((fetchMock.mock.calls[1][1] as RequestInit).headers).toMatchObject({ Authorization: 'Bearer jwt2' })
+    expect(new Headers((fetchMock.mock.calls[1][1] as RequestInit).headers).get('Authorization')).toBe('Bearer jwt2')
   })
 
   it('second 401 after refresh throws SessionExpiredError', async () => {
@@ -52,20 +40,46 @@ describe('syncHttp', () => {
       'fetch',
       vi.fn().mockResolvedValue(new Response('x', { status: 401 })),
     )
-    refreshMock.mockResolvedValue({ jwt: 'jwt2', refreshToken: 'rt2', expiresAt: 'y' })
+    refreshMock.mockResolvedValue({ jwt: 'jwt2', refreshToken: 'rt2', expiresAt: '2099-01-01' })
     await expect(pullChanges(0)).rejects.toBeInstanceOf(SessionExpiredError)
     expect(refreshMock).toHaveBeenCalledTimes(1)
   })
 
-  it('refresh failure throws SessionExpiredError and clears session', async () => {
+  it('only clears the current session on a confirmed refresh 401', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('x', { status: 401 })))
-    refreshMock.mockRejectedValue(new Error('refresh boom'))
+    refreshMock.mockRejectedValue(new SessionExpiredError())
     await expect(getSyncStatus()).rejects.toBeInstanceOf(SessionExpiredError)
-    expect(sessionStore).toBeNull()
+    expect(localSession.get()).toBeNull()
+  })
+
+  it('keeps the session after a transient refresh failure', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('x', { status: 401 })))
+    refreshMock.mockRejectedValue(new NotNetworkError('offline'))
+    await expect(getSyncStatus()).rejects.toBeInstanceOf(NotNetworkError)
+    expect(localSession.get()?.jwt).toBe('jwt1')
+  })
+
+  it.each(['resolve', 'reject'])('ignores a stale refresh that will %s after login', async (outcome) => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('x', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+    let finish!: () => void
+    refreshMock.mockImplementation(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'resolve'
+        ? resolve({ jwt: 'old-renewed', refreshToken: 'old-renewed-token', expiresAt: '2099-01-01' })
+        : reject(new SessionExpiredError())
+    }))
+    const request = getSyncStatus()
+    const settled = expect(request).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.waitFor(() => expect(refreshMock).toHaveBeenCalled())
+    localSession.set({ jwt: 'new-user', refreshToken: 'new-user-token', expiresAt: '2099-01-01' })
+    finish()
+    await settled
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(localSession.get()?.jwt).toBe('new-user')
   })
 
   it('no session throws SessionExpiredError', async () => {
-    sessionStore = null
+    localSession.clear()
     vi.stubGlobal('fetch', vi.fn())
     await expect(getSyncStatus()).rejects.toBeInstanceOf(SessionExpiredError)
     expect(refreshMock).not.toHaveBeenCalled()
@@ -84,9 +98,9 @@ describe('syncHttp', () => {
     await expect(uploadMedia('r1', new Blob(['x']))).resolves.toBeUndefined()
   })
 
-  it('download 404 throws', async () => {
+  it('returns null for permanently missing media', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 404 })))
-    await expect(downloadMedia('r1')).rejects.toThrow(/media 不存在/)
+    await expect(downloadMedia('missing')).resolves.toBeNull()
   })
 
   it('pushChanges sends JSON body and parses response', async () => {
@@ -98,7 +112,7 @@ describe('syncHttp', () => {
     expect(r.applied).toBe(2)
     const init = fetchMock.mock.calls[0][1] as RequestInit
     expect(init.method).toBe('POST')
-    expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json')
+    expect(new Headers(init.headers).get('Content-Type')).toBe('application/json')
     expect(JSON.parse(init.body as string).changes).toHaveLength(1)
   })
 

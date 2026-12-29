@@ -395,7 +395,8 @@ describe('chat 屏能力大补 UI', () => {
     expect(container.textContent).toContain('《桂花拿铁》')
     expect(container.textContent).toContain('→ 「回收站」')
     expect(container.textContent).not.toContain('已把《桂花拿铁》移到回收站')
-    expect(container.textContent).toContain('可能已经被删过了')
+    expect(container.textContent).toContain('没找到与「桂花拿铁那条」匹配的记录')
+    expect(container.textContent).not.toContain('可能已经被删过了')
     expect(Array.from(container.querySelectorAll('button')).some((b) => b.textContent?.trim() === '确认')).toBe(false)
   })
 

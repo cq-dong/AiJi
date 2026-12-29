@@ -26,9 +26,10 @@ import { setCurrentOwner } from '@/app/currentOwner'
 //（`${ref}.poster`，见 domain/mediaRef.posterRefOf）——否则主 blob 删了 poster 成孤儿
 // 泄漏配额（iOS 尤甚）。jsdom 无 navigator.storage.getDirectory → mock OPFS 根目录。
 
+// 旧库记录在首次媒体索引之前已存在。新增记录不能凭 ref 认领根目录的文件。
 function mkEntry(id: string): Entry {
   return {
-    id,
+    id, ownerId: 'local',
     createdAt: '2026-10-05T08:00:00+08:00',
     updatedAt: '2026-10-05T08:00:00+08:00',
     status: 'ready',
@@ -64,7 +65,7 @@ function removedNames(): string[] {
 
 describe('removeMediaForEntry poster 清理', () => {
   it('deleteEntry：audio/video 主 blob 与 poster 帧同步删，text part 跳过', async () => {
-    await dexieStorage.saveEntry(mkEntry('e1'))
+    await db.entries.put(mkEntry('e1'))
     await dexieStorage.deleteEntry('e1')
     const names = removedNames()
     expect(names).toContain('audio-1')
@@ -77,7 +78,7 @@ describe('removeMediaForEntry poster 清理', () => {
 
   it('purgeExpired：过期回收项同样清 poster', async () => {
     const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString()
-    await dexieStorage.saveEntry({ ...mkEntry('e2'), deletedAt: old })
+    await db.entries.put({ ...mkEntry('e2'), deletedAt: old })
     expect(await dexieStorage.purgeExpired()).toBe(1)
     const names = removedNames()
     expect(names).toContain('video-1.poster')
@@ -86,7 +87,7 @@ describe('removeMediaForEntry poster 清理', () => {
 
   it('OPFS removeEntry 拒绝（文件不存在）→ best-effort，删除主流程不受影响', async () => {
     removeEntry.mockImplementation(() => Promise.reject(new Error('NotFoundError')))
-    await dexieStorage.saveEntry(mkEntry('e3'))
+    await db.entries.put(mkEntry('e3'))
     await expect(dexieStorage.deleteEntry('e3')).resolves.toBeUndefined()
     expect(await dexieStorage.getEntry('e3')).toBeUndefined()
     expect(removeEntry).toHaveBeenCalled()

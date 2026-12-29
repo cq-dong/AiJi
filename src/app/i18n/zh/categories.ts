@@ -69,6 +69,19 @@ export const categories = {
   'categories.edit.deleteConfirm.title': '确定删除「{label}」？',
   'categories.edit.deleteConfirm.hint': '该类别下的 {count} 条将移至「未分类」。',
   'categories.edit.deleteConfirm.confirm': '确认删除',
+  'categories.edit.mergeLabel': '合并到其他类别',
+  'categories.edit.mergePlaceholder': '选择目标类别…',
+  'categories.edit.mergeAction': '合并',
+
+  // CategoryCatalogSheet
+  'categories.catalog.open': '添加类别',
+  'categories.catalog.title': '添加与推荐类别',
+  'categories.catalog.subtitle': '按需启用常见领域，AI 归类时也会自动按需点亮',
+  'categories.catalog.customPlaceholder': '输入自定义类别名称…',
+  'categories.catalog.create': '新建',
+  'categories.catalog.duplicate': '已有同名类别',
+  'categories.catalog.coreHeading': '常用领域（18 个核心参考）',
+  'categories.catalog.extendedHeading': '更多场景（按需拓展）',
 
   // FacetLens
   'categories.facet.empty.title': '暂无{facet}相关条目',

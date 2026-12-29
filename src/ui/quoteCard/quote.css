@@ -1,0 +1,63 @@
+.quote-panel {
+  padding-top: var(--safe-top);
+  padding-bottom: max(var(--safe-bottom), var(--safe-ime, 0px));
+}
+.quote-top {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  padding: 6px 10px 0;
+  font-size: 14px;
+}
+.quote-top > :first-child { justify-self: start }
+.quote-top > :last-child { justify-self: end }
+.quote-top h2 { font-size: 17px; font-weight: 600; }
+.quote-stage {
+  display: flex;
+  position: relative;
+  justify-content: center;
+  align-items: center;
+  flex: 1 0 245px;
+  container-type: size;
+}
+.quote-sheet {
+  width: min(86%, 372px, 52vh);
+  width: min(86%, 372px, calc(80cqh - 35px));
+  aspect-ratio: 4 / 5;
+  background: rgb(var(--c-card));
+  box-shadow: 0 2px 4px #0e254c12, 0 15px 32px -9px #0e254c40;
+}
+.quote-sheet img {
+  width: 100%;
+  animation: aji-fade-in 190ms ease-out;
+}
+.quote-swatch {
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  color: rgb(var(--c-t2));
+}
+.quote-swatch span {
+  height: clamp(42px, 6.5vh, 64px);
+  border-radius: 9px;
+  background-size: cover;
+  background-position: center bottom;
+  box-shadow: inset 0 0 0 1px rgb(17 40 65 / 0.08);
+}
+.quote-swatch [data-theme="sail"] { background-image: url('/print/sail.webp') }
+.quote-swatch [data-theme="night"] { background-image: url('/print/night.webp') }
+.quote-swatch [data-theme="bloom"] { background-image: url('/print/bloom.webp') }
+.quote-swatch [data-theme="paper"] { background: repeating-linear-gradient(#fffdf6 0 9px, #d0d9de 9px 10px); }
+.quote-swatch[aria-pressed="true"] {
+  color: rgb(var(--c-pri));
+  font-weight: 600;
+}
+.quote-swatch[aria-pressed="true"] span {
+  outline: 2px solid;
+  outline-offset: 2px;
+}
+.quote-panel input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: rgb(var(--c-pri));
+}

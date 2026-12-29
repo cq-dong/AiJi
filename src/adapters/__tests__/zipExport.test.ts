@@ -2,14 +2,14 @@
 // zipExport.ts 的导出 v2 三 JSON / manifest.version===2 / round-trip 已由
 // zipImport.test.ts 覆盖，本文件**不重复**，只补 markdown/工具函数层空白：
 // - buildEntryMarkdown（经 exportEntryZip 产物 entries/<id>.md 断言）：
-//   纯媒体条目（无文本 part 不崩：transcript 兜底标题/正文；无 transcript → （无标题）/（无正文））、
+//   纯媒体条目（无文本 part 不崩：transcript 兜底标题/正文；无 transcript → （无标题）/媒体链接）、
 //   多文本 part '\n\n' 拼接、titleSuggestion 优先、ai 类别/标签/摘要行（label 解析 + 未知 slug 兜底）、
 //   location 有/无 → 输出逐字节相同（characterization：markdown 不渲染 location，真源在 entries.json）。
 // - extFromType（经 media/<ref>.<ext> 文件名断言）：已知 mime 映射全表 + part.mime 优先 /
 //   blob.type 兜底 / 未知 → bin。
 // - buildZip/crc32 已知向量：固定字节 "123456789" → 标准 CRC-32 校验值 0xCBF43926，
 //   逐字段钉 local/central header + EOCD 结构（不重实现 zip 读写器）。
-// - exportEntryZip 单条 manifest v1（version:1 + entryId，全局 v2 manifest 不在本文件断言）。
+// - exportEntryZip 单条/分类 manifest v2 和范围隔离。
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import type { Category, Entry, EntryAi, EntryPart, Tag } from '@/domain/types'
 
@@ -26,8 +26,12 @@ vi.mock('@/adapters/fileShare', () => ({
   canShareFiles: () => false,
 }))
 
-import { exportEntryZip } from '@/adapters/zipExport'
-import { parseZip } from '@/adapters/zipImport'
+const remote = vi.hoisted(() => vi.fn())
+vi.mock('@/adapters/syncHttp', () => ({ downloadMedia: remote }))
+import { setCurrentOwner } from '@/app/currentOwner'
+import { setCurrentLang } from '@/app/currentLang'
+import { exportEntryZip, exportCategoryZip, exportZip } from '@/adapters/zipExport'
+import { parseZip, readBackup } from '@/adapters/zipImport'
 import { useUiStore } from '@/app/store'
 
 const enc = new TextEncoder()
@@ -83,7 +87,10 @@ async function markdownOf(entry: Entry, ai?: EntryAi): Promise<string> {
 
 beforeEach(() => {
   storeMocks.getMedia.mockReset()
-  storeMocks.getMedia.mockResolvedValue(null) // 默认无媒体：markdown 用例只看 md + manifest
+  setCurrentLang('zh')
+  setCurrentOwner('local')
+  remote.mockReset()
+  storeMocks.getMedia.mockResolvedValue(new Blob(['sample']))
   shareMocks.saved.length = 0
 })
 
@@ -102,12 +109,12 @@ describe('buildEntryMarkdown（经 exportEntryZip）', () => {
     expect(md.endsWith('---\n')).toBe(true)
   })
 
-  it('纯媒体条目且无 transcript：标题（无标题）、正文（无正文）', async () => {
+  it('纯媒体条目且无 transcript：正文仍有可用的媒体链接', async () => {
     const md = await markdownOf(
       makeEntry({ id: 'm2', parts: [{ type: 'video', ref: 'r2', durationSec: 5, mime: 'video/mp4' }] }),
     )
     expect(md).toContain('## （无标题）')
-    expect(md).toContain('（无正文）')
+    expect(md).toContain('[视频](../media/r2.mp4)')
   })
 
   it('文本条目：标题取首个文本 part 前 16 字；多文本 part 以空行拼接', async () => {
@@ -239,7 +246,9 @@ describe('buildZip / crc32（固定字节 → 固定 CRC）', () => {
     const zip = new Uint8Array(await shareMocks.saved[0].blob.arrayBuffer())
 
     const name = enc.encode('media/rv.webm')
-    const nameIdx = indexOfSub(zip, name)
+    // Markdown 也有媒体相对链接，从本地文件头起查找真实文件名。
+    const firstHeaderEnd = 30 + new DataView(zip.buffer).getUint16(26, true) + new DataView(zip.buffer).getUint32(18, true)
+    const nameIdx = indexOfSub(zip, name, firstHeaderEnd)
     expect(nameIdx).toBeGreaterThanOrEqual(30)
 
     // local file header（name 前 30 字节）
@@ -267,7 +276,7 @@ describe('buildZip / crc32（固定字节 → 固定 CRC）', () => {
 
     // 第二向量 "a"（media/ra.webm）：local header CRC = zlib.crc32(b'a')
     const nameA = enc.encode('media/ra.webm')
-    const nameAIdx = indexOfSub(zip, nameA)
+    const nameAIdx = indexOfSub(zip, nameA, firstHeaderEnd)
     expect(nameAIdx).toBeGreaterThanOrEqual(30)
     const lhA = nameAIdx - 30
     expect(dv.getUint32(lhA, true)).toBe(0x04034b50)
@@ -275,32 +284,100 @@ describe('buildZip / crc32（固定字节 → 固定 CRC）', () => {
     expect(dv.getUint32(lhA + 18, true)).toBe(1)
     expect(dv.getUint32(lhA + 22, true)).toBe(1)
 
-    // EOCD：末尾 22 字节，条目数 = 4（md + 2 media + manifest）
+    // EOCD：末尾 22 字节，条目数 = 8（md + 2 media + 4 JSON + manifest）
     const eocd = zip.length - 22
     expect(dv.getUint32(eocd, true)).toBe(0x06054b50)
-    expect(dv.getUint16(eocd + 8, true)).toBe(4)
-    expect(dv.getUint16(eocd + 10, true)).toBe(4)
+    expect(dv.getUint16(eocd + 8, true)).toBe(8)
+    expect(dv.getUint16(eocd + 10, true)).toBe(8)
   })
 
-  it('空字节媒体 → CRC 0（0 长度数据的 CRC-32 定义值）', async () => {
-    storeMocks.getMedia.mockResolvedValue(new Blob([new Uint8Array(0)]))
+  it('空字节媒体不能当成有效原件保存', async () => {
+    storeMocks.getMedia.mockResolvedValue(new Blob([]))
     const entry = makeEntry({ id: 'crc0', parts: [{ type: 'audio', ref: 'rz', durationSec: 1, mime: 'audio/webm' }] })
     useUiStore.setState({ hydrated: true, entries: [entry], aiByEntry: {}, categories: [], tags: [] })
-    await exportEntryZip('crc0')
-    const zip = new Uint8Array(await shareMocks.saved[0].blob.arrayBuffer())
-    const nameIdx = indexOfSub(zip, enc.encode('media/rz.webm'))
-    const dv = new DataView(zip.buffer, zip.byteOffset, zip.byteLength)
-    expect(dv.getUint32(nameIdx - 30 + 14, true)).toBe(0)
-    expect(dv.getUint32(nameIdx - 30 + 18, true)).toBe(0)
+    expect(await exportEntryZip('crc0')).toMatchObject({ ok: false, method: 'none', error: expect.stringContaining('缺少 1 个') })
+    expect(shareMocks.saved).toHaveLength(0)
   })
 })
 
-// ── exportEntryZip 单条 manifest v1 ─────────────────────────────────────────
-describe('exportEntryZip manifest', () => {
-  it('单条导出 manifest：version 1 + entryId（区别于全局导出 v2，后者 zipImport.test 已覆盖）', async () => {
-    const files = await exportAndParse(makeEntry({ id: 'man1' }))
-    const manifest = JSON.parse(dec.decode(files.get('manifest.json'))) as { version: number; entryId: string }
-    expect(manifest.version).toBe(1)
-    expect(manifest.entryId).toBe('man1')
+describe('各范围 ZIP 备份', () => {
+  const entry = makeEntry({ id: 'one', parts: [
+    { type: 'audio', ref: 'voice', durationSec: 3, transcript: '口述' },
+    { type: 'video', ref: 'pic', durationSec: 0, caption: '小桥', width: 800, height: 600 },
+  ] })
+  beforeEach(() => {
+    useUiStore.setState({
+      hydrated: true, entries: [entry, makeEntry({ id: 'other', parts: [{ type: 'text', content: 'unrelated' }] })],
+      aiByEntry: { one: makeAi('one'), other: makeAi('other', { category: 'other', tags: ['other'] }) },
+      categories: [...CATS, { ...CATS[0], slug: 'other' }], tags: [...TAGS, { ...TAGS[0], slug: 'other' }],
+      settings: { ...useUiStore.getState().settings, syncEnabled: false },
+    })
+  })
+
+  it('单条与分类包可还原且未夹带无关记录、AI、类别或标签', async () => {
+    await exportEntryZip('one')
+    await exportCategoryZip('idea')
+    for (const { blob } of shareMocks.saved) {
+      const parsed = await readBackup(blob)
+      expect(parsed.entries).toEqual([entry])
+      expect(Object.keys(parsed.aiByEntry)).toEqual(['one'])
+      expect(parsed.tags).toEqual(TAGS)
+      expect(parsed.categories).toEqual(CATS)
+      const manifest = JSON.parse(dec.decode(parseZip(new Uint8Array(await blob.arrayBuffer())).get('manifest.json')))
+      expect(manifest).toMatchObject({ version: 2, mediaCount: 2, missingMediaRefs: [] })
+    }
+    expect(shareMocks.saved.map(f => f.name)).toEqual(['aiji-entry-one.zip', 'aiji-category-idea.zip'])
+  })
+
+  it('读取异常、空文件或未找到原件均不自动保存，显式另存后标记缺件且保留原始 parts', async () => {
+    storeMocks.getMedia.mockImplementation(async (ref: string) => {
+      if (ref === 'pic') throw new Error('read failed')
+      return undefined
+    })
+    const exported = await exportZip()
+    expect(exported).toMatchObject({ ok: false, method: 'none', partial: { missingMediaCount: 2, affectedEntryCount: 1 } })
+    for (const result of [await exportEntryZip('one'), await exportCategoryZip('idea')]) {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('缺少 2 个') })
+    }
+    expect(shareMocks.saved).toHaveLength(0)
+    expect(remote).not.toHaveBeenCalled()
+    await exported.partial!.save()
+    const [{ blob, name }] = shareMocks.saved
+    expect(name).toBe('aiji-export-incomplete.zip')
+    const files = parseZip(new Uint8Array(await blob.arrayBuffer()))
+    expect(JSON.parse(dec.decode(files.get('manifest.json')))).toMatchObject({ missingMediaRefs: ['voice', 'pic'], mediaCount: 0 })
+    expect(JSON.parse(dec.decode(files.get('entries.json')))[0]).toEqual(entry)
+    expect(dec.decode(files.get('entries/one.md'))).toContain('备份缺少录音原件')
+  })
+
+  it('同步已开启才尝试云端补齐，重复引用只下载和打包一次', async () => {
+    setCurrentOwner('test-account')
+    useUiStore.setState({ entries: [{ ...entry, ownerId: 'test-account', parts: [...entry.parts, ...entry.parts] }] })
+    storeMocks.getMedia.mockImplementation(async (ref: string) => ref === 'pic' ? new Blob(['picture']) : null)
+    expect((await exportZip()).ok).toBe(false)
+    expect(remote).not.toHaveBeenCalled()
+    useUiStore.setState({ settings: { ...useUiStore.getState().settings, syncEnabled: true } })
+    remote.mockResolvedValue(new Blob(['recording'], { type: 'audio/webm' }))
+    expect((await exportZip()).ok).toBe(true)
+    expect(remote).toHaveBeenCalledTimes(1)
+    const [{ blob }] = shareMocks.saved
+    const parsed = await readBackup(blob)
+    expect(parsed.mediaCount).toBe(2)
+    expect(dec.decode(parsed.media.get('media/voice.webm'))).toBe('recording')
+  })
+
+  it('同步失败或切换账号时，禁止假成功或跨账号保存', async () => {
+    setCurrentOwner('first')
+    useUiStore.setState({ entries: [entry], settings: { ...useUiStore.getState().settings, syncEnabled: true } })
+    storeMocks.getMedia.mockRejectedValue(new Error('unavailable'))
+    remote.mockRejectedValue(new Error('offline'))
+    const result = await exportZip()
+    expect(result.partial?.missingMediaCount).toBe(2)
+    setCurrentOwner('next')
+    expect((await result.partial!.save()).ok).toBe(false)
+    useUiStore.setState({ entries: [entry] })
+    remote.mockImplementation(async () => { setCurrentOwner('first'); return new Blob(['sample']) })
+    expect((await exportZip()).ok).toBe(false)
+    expect(shareMocks.saved).toHaveLength(0)
   })
 })

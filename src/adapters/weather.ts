@@ -15,9 +15,12 @@ export interface WeatherLive {
 
 const GAODE_WEATHER = 'https://restapi.amap.com/v3/weather/weatherInfo'
 
-export async function getWeatherLive(cityOrAdcode: string, key: string): Promise<WeatherLive | null> {
+export async function getWeatherLive(cityOrAdcode: string, key: string, signal?: AbortSignal): Promise<WeatherLive | null> {
   // 超时/解析模式照抄 geocoding.ts reverseGeocodeGaode（8s AbortController）。
   const ctrl = new AbortController()
+  const abort = () => ctrl.abort()
+  if (signal?.aborted) return null
+  signal?.addEventListener('abort', abort, { once: true })
   const timer = setTimeout(() => ctrl.abort(), 8000)
   try {
     const params = new URLSearchParams({
@@ -50,5 +53,6 @@ export async function getWeatherLive(cityOrAdcode: string, key: string): Promise
     return null
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
   }
 }

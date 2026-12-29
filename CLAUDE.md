@@ -30,7 +30,11 @@ Port 端口 (接口)          CapturePort/SttPort/StoragePort/LlmPort/SecretStor
 
 **关键隔离**：Domain + Port 不绑 PWA API。移动端 PWA 采集/存储不过 → 只换 CapturePort/StoragePort 的 Capacitor 适配器，UI/Domain/管线不动。
 
-**适配现状**：PWA 适配器已落地（DexieStorage 存储、WebCapture 采集、Paraformer STT、OpenAI 兼容 LLM、VLM 视觉、httpAuth/httpPlan/httpQuota 云端对接）；`src/data/seed.ts` 样例仍用于 onboarding / 空态兜底。Capacitor 适配器（原生通知/APK 自更新/文件分享）在 `src/adapters/*Plugin.ts`。
+**适配现状**：PWA 适配器已落地（DexieStorage 存储、WebCapture 采集、Paraformer STT、OpenAI 兼容图文模型、httpAuth/httpPlan/httpQuota 云端对接）。对话、分类、图片和视频帧共用图文模型配置，默认 `deepseek-flash`，旧 `vlm*` 字段仅为兼容历史数据保留。`src/data/seed.ts` 样例仍用于 onboarding / 空态兜底。Capacitor 适配器（原生通知/APK 自更新/文件分享）在 `src/adapters/*Plugin.ts`。
+
+**本地分区（Dexie v11）**：分类、标签和草稿按 owner 与 slug/id 的复合键访问。旧表保留作迁移恢复来源；无法确认归属的旧草稿不自动同步，在本机模式的草稿页显式恢复。收养本机数据与同步队列同事务。v11 为向前迁移，旧二进制不能直接打开已升级的数据库；迁移和恢复见 [阶段验收](docs/acceptance/2026-11-14-five-hour/stage-report.md)。
+
+**媒体归属与兼容**：`src/adapters/ownerMedia.ts` 用 v11 的 syncState 保存 owner、ref 到 OPFS 物理文件名的映射。历史文件按原条目和草稿归属建立索引，冲突或无归属时保留原件，禁止按任意 ref 回退读取。旧版客户端不理解新版物理文件名，降级前须从新版导出完整 ZIP。切换账号清空预览，草稿收养与媒体映射同事务。跨端删除和恢复协议见 AGENTS.md §5。
 
 ## 3. 目录布局
 
@@ -40,7 +44,7 @@ src/
     layout/        AppShell.tsx (MainLayout + BareLayout)
     components/    design-system 原语（共享，只读给屏实现）
     screens/       home/ capture/ detail/ categories/ summary/ search/ chat/ settings/
-                   onboarding/ drafts/ trash/ reminders/ login/ feedback/
+                   onboarding/ drafts/ trash/ private/ reminders/ login/ feedback/
                    每个目录 index.tsx default-export 主组件（router lazy-import 目录）
   app/             router/store/query/di + i18n/ + session/accountStore/quotaStore
   domain/          types/account/plan/quota/dateRange（纯 TS，零 I/O）
@@ -49,12 +53,13 @@ src/
   data/            db.ts (Dexie schema), seed.ts (样例 + 类别/标签/聚合)
 ```
 
-## 4. 设计 tokens（源：tailwind.config.js）
+## 4. 设计 tokens（源：src/index.css、tailwind.config.js）
 
-颜色 class：`bg-page`(#f7f7fa) · `bg-card`(#fff) · `text-ink`(#14141a) · `text-t2`(#6b6b75) · `text-t3`(#9a9aa5) · `bg-pri`/`text-pri`(#4f46e5) · `bg-priS`(#eeedfd) · `border-brd`(#ececef)。
+浅色主题使用 `bg-page` #f5f7fa、`bg-card` #fff、`text-ink` #15263e、`text-t2` #4f6279、`text-t3` #68788d、`bg-pri` / `text-pri` #1b53a9、`bg-priS` #e5effd、`border-brd` #e1e7ef。暗色由 `.dark` 变量切换。
 类别强调色（涌现，仅原型示意，勿硬编码语义）：`catIdea` #4f46e5 · `catProject` #0d9488 · `catPending` #d97706 · `catFail` #dc2626。
 圆角：`rounded-card`(16) · `rounded-chip`(11) · `rounded-btn`(12) · `rounded-fab`(28) · `rounded-screen`(32)。
-字体 Noto Sans SC。字号层级：屏标题 34/Bold（「记」）/ 页标题 24/Bold / 区段 17/Bold / 卡标题 14/Medium / 正文 13/Regular / 辅助 11-12 / 导航 10/Medium。屏内左右 16px 边距（`px-4`）。
+正文用系统无衬线，时间线标题用本地宋体，详情与采集正文 16px。记录、详情与时间线使用 --folio-paper 和 src/ui/folio 的图文流；正文只并排相邻且比例适合的照片，保留 Entry.parts 原序和媒体引用。图注使用可选 VideoPart.caption，和 AI 图片识别区分。封面、页标题和句子卡用本地 Noto Serif SC 子集（`font-print`），屏内左右 16px 边距（`px-4`）。
+`src/ui/quoteCard/` 为首页和详情复用的弹层，非独立路由。预览与导出共用同一 PNG，所有卡面资源随包离线缓存。参见[卡片设计与素材清单](docs/design/2026-12-29-quote-cards.md)。
 
 ## 5. 共享 API（屏实现 import，勿改源文件）
 
@@ -73,9 +78,10 @@ src/
 
 ## 7. 布局契约
 
-AppShell 已提供 Statusbar（顶）、NavBottom（主 tab 路由底）、采集 FAB（主 tab 路由）。**屏只渲染内容，不要重复画 statusbar/nav/Fab。**
+AppShell 已提供 Statusbar（仅为系统栏留位，不模拟时钟与电量）、NavBottom（主 tab 路由底）、采集 FAB（主 tab 路由）。**屏只渲染内容，不要重复画 statusbar/nav/Fab。**
 - 主路由（有 nav+FAB）：`/`（home）、`/categories`、`/summary`、`/search`、`/reminders`、`/settings`
-- 裸路由（仅 statusbar，无 nav/FAB）：`/capture`、`/detail/:id`、`/onboarding`、`/login`、`/drafts`、`/trash`、`/chat`、`/feedback`
+- 首页时间线、设置页的采集按钮由 MainLayout 放在顶栏，点按进入采集，长按仍可选模式。其他主路由保留可拖动 FAB，位置互不影响。
+- 裸路由（仅 statusbar，无 nav/FAB）：`/capture`、`/detail/:id`、`/onboarding`、`/login`、`/drafts`、`/trash`、`/private`、`/chat`、`/feedback`
 
 ## 8. 协作铁律（lead 视角）
 

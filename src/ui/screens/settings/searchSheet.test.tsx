@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import type { Settings } from '@/domain/types'
 
 // SearchSheet（2026-09-29 能力大补）：Tavily BYOK Key 配置弹层。
-// 镜像 GeocodingSheet 行为：未配显 placeholder、已配显「留空不变」、保存 trim、空串=清除。
+// 未配显 placeholder、已配提示留空清除、保存 trim、空串=清除。
 
 // 最小 di mock（store import 需要；本测试不触发存储调用）
 vi.mock('@/app/di', () => ({
@@ -25,7 +25,7 @@ describe('SearchSheet 网络搜索 Key 配置', () => {
   let container: HTMLDivElement
   let root: Root
   let setSearchConfigMock: ReturnType<typeof vi.fn>
-  let onCloseMock: ReturnType<typeof vi.fn>
+  let onCloseMock: ReturnType<typeof vi.fn<() => void>>
 
   function render(searchKeyRef?: string) {
     setSearchConfigMock = vi.fn().mockResolvedValue(undefined)
@@ -80,6 +80,7 @@ describe('SearchSheet 网络搜索 Key 配置', () => {
       root.unmount()
     })
     container.remove()
+    vi.unstubAllGlobals()
   })
 
   it('未配置：渲染标题/说明/输入框 placeholder', async () => {
@@ -88,13 +89,56 @@ describe('SearchSheet 网络搜索 Key 配置', () => {
     expect(container.textContent).toContain('网络搜索')
     expect(container.textContent).toContain('Tavily Key')
     expect(keyInput().placeholder).toContain('tvly-')
+    expect(keyInput().labels?.[0].textContent).toBe('Tavily Key')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
   })
 
-  it('已配置：label 带「已设置，留空不变」，placeholder 为保持提示', async () => {
+  it('已配置：不回填密钥，明确留空保存会清除，提示与输入框关联', async () => {
     render('search:key')
     await mount()
-    expect(container.textContent).toContain('已设置，留空不变')
-    expect(keyInput().placeholder).toContain('留空保持不变')
+    expect(container.textContent).toContain('已配置')
+    const input = keyInput()
+    expect(input.value).toBe('')
+    expect(input.placeholder).not.toContain('不变')
+    const ids = input.getAttribute('aria-describedby')!.split(' ')
+    expect(ids.map((id) => document.getElementById(id)?.textContent).join(' ')).toContain('会清除')
+    await typeInto(input, 'example')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    await typeInto(input, '   ')
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('会清除')
+  })
+
+  it('英文弹层通过 Escape 关闭，未保存的输入不写入配置', async () => {
+    setCurrentLang('en')
+    render('search:key')
+    await mount()
+    const dialog = container.querySelector('[role="dialog"][aria-modal="true"]')!
+    expect(document.getElementById(dialog.getAttribute('aria-labelledby')!)?.textContent).toBe('Web search')
+    expect(dialog.textContent).toContain('removes the saved key')
+    await typeInto(keyInput(), 'example')
+    await act(async () => {
+      keyInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(onCloseMock).toHaveBeenCalledOnce()
+    expect(setSearchConfigMock).not.toHaveBeenCalled()
+  })
+
+  it('响应可视视口的键盘遮挡和滚动偏移，卸载时解除监听', async () => {
+    const viewport = Object.assign(new EventTarget(), { height: window.innerHeight, offsetTop: 0 })
+    vi.stubGlobal('visualViewport', viewport)
+    render()
+    await mount()
+    const frame = container.querySelector<HTMLElement>('[role="dialog"]')!.parentElement!
+    viewport.height -= 300
+    viewport.dispatchEvent(new Event('resize'))
+    expect(frame.style.getPropertyValue('--model-bottom')).toBe('300px')
+    viewport.offsetTop = 40
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(frame.style.getPropertyValue('--model-bottom')).toBe('260px')
+    await act(async () => root.render(null))
+    viewport.height += 300
+    viewport.dispatchEvent(new Event('resize'))
+    expect(frame.style.getPropertyValue('--model-bottom')).toBe('260px')
   })
 
   it('保存：trim 后调用 setSearchConfig 并关闭', async () => {

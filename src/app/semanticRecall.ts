@@ -37,30 +37,22 @@ export function semanticArm(
     .slice(0, SEMANTIC_TOP_K)
 }
 
-// 合并（spec §1）：关键词 id 在前保序，语义臂中不在关键词结果里的按 sim 降序（调用方
-// 已排好）追加在后，总长 ≤ cap。
+// Keep the best literal matches. With a full pool, reserve up to a quarter
+// for distinct semantic matches. An overlapping hit gets credit from both ranks.
 export function mergeCites(
   keywordIds: string[],
   semantic: { entryId: string; sim: number }[],
-  cap: number = MERGED_CITES_CAP,
+  cap = MERGED_CITES_CAP,
 ): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const id of keywordIds) {
-    if (out.length >= cap) break
-    if (!seen.has(id)) {
-      seen.add(id)
-      out.push(id)
-    }
-  }
-  for (const s of semantic) {
-    if (out.length >= cap) break
-    if (!seen.has(s.entryId)) {
-      seen.add(s.entryId)
-      out.push(s.entryId)
-    }
-  }
-  return out
+  const literal = [...new Set(keywordIds)]
+  const positions = new Map(semantic.map((hit, index) => [hit.entryId, index]))
+  const unseen = semantic.filter(hit => !literal.includes(hit.entryId))
+  if (literal.length + unseen.length <= cap) return [...new Set([...literal, ...unseen.map(s => s.entryId)])]
+  const bonus = (id: string) => positions.has(id) ? 0.6 / (4 + positions.get(id)!) : 0
+  const ranked = literal.map((id, index) => ({ id, score: 1 / (4 + index) + bonus(id) }))
+    .sort((a, b) => b.score - a.score)
+  const reserved = Math.min(Math.ceil(cap / 4), unseen.filter(s => s.sim >= 0.45).length)
+  return [...ranked.slice(0, Math.max(0, cap - reserved)).map(r => r.id), ...unseen.map(s => s.entryId)].slice(0, cap)
 }
 
 // 问句向量进程内 LRU(50)（spec §1：同问免调 embed）。进程内生命周期——刷新/杀进程即空，

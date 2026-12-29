@@ -1,7 +1,8 @@
 // 同步 outbox：本地改动即入队（按 ownerId+kind+id 去重），同步引擎 debounce 后批量 push。
 // 通知用槽模式（同 accountSlots）：dexieStorage → 本模块 → 引擎注册回调，零反向 import 成环。
+import Dexie from 'dexie'
 import { db } from '@/data/db'
-import type { SyncKind } from '@/domain/sync'
+import type { OutboxRow, SyncKind } from '@/domain/sync'
 
 let notifyFn: (() => void) | null = null
 
@@ -15,14 +16,27 @@ export async function enqueue(
   ownerId: string,
   kind: SyncKind,
   id: string,
-  opts: { tombstone?: boolean } = {},
+  opts: Partial<Pick<OutboxRow, 'tombstone' | 'removal' | 'baseUpdatedAt' | 'standalone'>> = {},
 ): Promise<void> {
-  const now = new Date().toISOString()
   const tombstone = opts.tombstone ?? false
-  const n = await db.syncOutbox
-    .where('[ownerId+kind+id]')
-    .equals([ownerId, kind, id])
-    .modify({ updatedAt: now, tombstone })
-  if (n === 0) await db.syncOutbox.add({ ownerId, kind, id, updatedAt: now, tombstone })
-  notifyFn?.()
+  const write = async () => {
+    const current = await db.syncOutbox.where('[ownerId+kind+id]').equals([ownerId, kind, id]).first()
+    const previous = current ? Date.parse(current.updatedAt) : 0
+    const updatedAt = new Date(Math.max(Date.now(), (previous || 0) + 1)).toISOString()
+    // A new primary key ensures a delayed acknowledgement cannot delete this edit.
+    if (current?.seq !== undefined) await db.syncOutbox.delete(current.seq)
+    // Chat actions write the entry a second time after trash/recover.
+    // Keep the original base through coalesced edits, including AI writes.
+    const baseUpdatedAt = !tombstone && !current?.tombstone
+      ? current?.baseUpdatedAt ?? opts.baseUpdatedAt : opts.baseUpdatedAt
+    await db.syncOutbox.add({ ownerId, kind, id, updatedAt, ...opts, tombstone, baseUpdatedAt })
+  }
+  const transaction = Dexie.currentTransaction
+  if (transaction) {
+    await write()
+    transaction.on('complete', () => notifyFn?.())
+  } else {
+    await db.transaction('rw', db.syncOutbox, write)
+    notifyFn?.()
+  }
 }

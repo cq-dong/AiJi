@@ -1,6 +1,35 @@
 // settings 屏文案。key 前缀 settings.
 // zh 保留 as const；en 片段不带 as const（en/index.ts 的 Record<I18nKey, string> 强制 key 齐全）。
 export const settings = {
+  'settings.account': '账号管理',
+  'settings.local': '本机账号',
+  'settings.cover': '更换封面',
+  'settings.coast': '灯塔',
+  'settings.autoCover': '随外观切换',
+  'settings.coverHint': '浅色时显示海帆，深色时显示雪夜。',
+  'settings.changePhotoError': '无法使用这张照片，请换一张图片。',
+  'settings.signOutPrompt': '确定退出当前账号？',
+  'settings.signOutDetail': '退出后将返回登录页。',
+  'settings.records': '记录',
+  'settings.aiGroup': 'AI 与记录',
+  'settings.modelConfig': '模型与服务',
+  'settings.modelSummary': '图文理解、语音转写与联网搜索',
+  'settings.backup': '导出与恢复',
+  'settings.backupSummary': '备份、分享与导入记录',
+  'settings.privacy': '数据与隐私',
+  'settings.builtIn': '内置服务',
+  'settings.themeSwitch': '外观与语言',
+  'settings.onlineNeeded': '绑定邮箱后可启用同步',
+  'settings.userKeys': '个人密钥',
+  'settings.noQuota': '暂未获取用量',
+  'settings.noProvider': '未设置',
+  'settings.modelHint': '切换到个人密钥后，可自定义模型和服务地址。',
+  'settings.location': '地点识别',
+  'settings.vision': '图片与视频理解',
+  'settings.visionHint': '开启后，主模型会处理记录中的图片和视频抽帧。',
+  'settings.source': 'AI 服务来源',
+  'settings.settingsTools': '支持与反馈',
+  'settings.noAddress': '默认服务',
   // 页面 / 通用
   'settings.title': '个人中心',
   // 分组标签（2026-07-23 分组列表重构）
@@ -43,21 +72,16 @@ export const settings = {
   // AI 模型区
   'settings.aiModels': 'AI 模型',
   'settings.aiModelsHelp': 'BYOK · 各模型独立配置 URL + Key',
-  'settings.llmModelTitle': '文本 / 分类模型',
-  'settings.sttModelTitle': '音频转写模型',
-  'settings.vlmModelTitle': '视觉分类 VLM',
-  'settings.byokHelpLlm': 'BYOK · URL + 模型 + Key 本地存，不进源码',
+  'settings.llmModelTitle': '图文模型',
+  'settings.sttModelTitle': '语音转写',
+  'settings.byokHelpLlm': '对话、分类和图片理解共用一个模型。使用自己的服务时，请选择支持图片输入的模型。',
   'settings.byokHelpStt':
     'BYOK · DashScope paraformer（WS 流式）或 OpenAI 兼容 REST · Key 本地存',
-  'settings.byokHelpVlm': 'BYOK · 含图条目的多模态分类端点 · 未配则回落主 LLM',
-  'settings.vlmFallbackHelp':
-    '未配置时，含图条目回落主 LLM 分类（主 LLM 不支持图像则自动降级纯文本）。',
-  'settings.vlmUrlLabel': 'API URL（完整 chat completions）',
-  'settings.vlmUrlHelp':
-    '完整 chat completions URL（适配器不补 /chat/completions）。Aliyun PI 例：…/compatible-mode/v1/chat/completions',
 
   // 通用字段标签 / 占位
   'settings.llmUrlLabel': 'API URL（OpenAI 兼容 chat）',
+  'settings.llmUrlHelp':
+    '填到 /v1 即可，会自动补全 /chat/completions；其他路径原样使用。DeepSeek 例：https://api.deepseek.com/v1',
   'settings.modelLabel': '模型',
   'settings.selectPlaceholder': '选择…',
   'settings.selectModelPlaceholder': '选择模型',
@@ -71,6 +95,14 @@ export const settings = {
   'settings.testConnection': '测试连通',
   'settings.testing': '测试中…',
   'settings.unknownError': '未知错误',
+  // 连通测试失败的可读建议（按 HTTP status 分类，2026-12-08）
+  'settings.ping404': '路径不存在：请确认 API URL 是该服务的 chat 接口（通常以 /v1 或 /v1/chat/completions 结尾，尾部不要带 /）',
+  'settings.pingModelNotFound': '模型不存在：请检查模型名是否与该服务支持的名称一致',
+  'settings.ping401': 'API Key 无效或已过期，请重新填写',
+  'settings.ping403': 'API Key 无权访问该模型，请检查 Key 权限或模型名',
+  'settings.ping400': '请求被拒绝：请检查模型名是否正确',
+  'settings.ping429': '请求过于频繁或额度不足，稍后再试',
+  'settings.ping5xx': '服务端异常，稍后再试',
 
   // STT
   'settings.sttModeLabel': '转写模式',
@@ -152,9 +184,26 @@ export const settings = {
   'settings.importBackupConfirm': '确认恢复',
   // E2 MINOR-1：恢复确认 sheet 的 scope 行 label（覆盖默认「导出范围」）。
   'settings.importBackupScope': '还原范围',
-  'settings.importBackupInvalid': '不是有效的 AiJi 备份或版本过旧',
-  // E2 MINOR-2：skippedEntries=整条跳过条目数 / skippedParts=丢掉的媒体 part 数，两口径分开。
-  'settings.importBackupDone': '已还原 {count} 条（跳过 {skippedEntries} 条、媒体 {skippedParts} 项）',
+  'settings.zipOwnerChanged': '账号已切换，请重新选择备份或导出。',
+  'settings.zipTooLarge': '内容超出 ZIP 容量，请按类别分批导出。',
+  'settings.zipMissing': '缺少 {count} 个媒体文件，涉及 {entries} 条记录。请检查原设备或同步后重试。',
+  'settings.zipPhoto': '图片',
+  'settings.zipAudio': '录音',
+  'settings.zipVideo': '视频',
+  'settings.zipMissingPart': '〔备份缺少{label}原件〕',
+  'settings.zipDuration': '时长 {seconds} 秒',
+  'settings.zipProcessingInterrupted': '备份还原时原处理未完成，可重试',
+  'settings.zipWriteFailed': '媒体文件写入失败，未新增记录。请检查可用空间后重试。',
+  'settings.zipIncompleteTitle': '备份缺少媒体文件',
+  'settings.zipPartialHint': '另存的 ZIP 会保留全部条目、图注和转写，无法还原缺失的原件。',
+  'settings.zipPartialConfirm': '另存不完整备份',
+  'settings.zipPartialSaved': '{result}。备份不完整，缺少 {count} 个媒体文件。',
+  'settings.zipRestoreWarning': '缺少 {count} 个媒体文件，涉及 {entries} 条记录。继续恢复会在原位置留下文字说明，并保留已有图注和转写。也可取消后换用完整备份。',
+  'settings.zipRestorePartial': '仍然恢复',
+  'settings.zipRestoreIncomplete': '已新增 {count} 条记录。{entries} 条记录缺少共 {missing} 个媒体文件，已在原位置标注。',
+  'settings.zipRecovered': '已从当前账号补齐 {count} 个媒体文件。',
+  'settings.importBackupInvalid': '备份损坏、格式不支持或缺少条目数据。请选择含 entries.json 的 AiJi ZIP 备份。',
+  'settings.importBackupDone': '已还原 {count} 条记录、{media} 个媒体文件',
   'settings.importBackupFailed': '恢复失败：{error}',
   // 数据出门（PRD trust pack t1 隐私标识）：按模型聚合的数据上送记录。
   'settings.dataOut': '数据出门',
@@ -268,6 +317,8 @@ export const settings = {
   'settings.syncLastAt': '上次同步 {time}',
   'settings.syncNever': '尚未同步',
   'settings.syncPending': '待上传 {count} 条',
+  'settings.syncMediaUploadPending': '{count} 个媒体待上传',
+  'settings.syncMediaPending': '{count} 个媒体待下载',
   'settings.syncStorage': '云存储 {used} / {limit}',
   'settings.syncStorageUnlimited': '云存储 {used}（不限量）',
   'settings.syncMigrating': '首次同步中 {done}/{total}…',

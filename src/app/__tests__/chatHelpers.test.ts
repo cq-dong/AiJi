@@ -1,40 +1,40 @@
-// E2（2026-10-05 store 拆分一阶）新模块单测：chatHelpers 纯函数直测。
-// withSemanticArm / maybeRollSummary 已由 storeRollingSummary / storeEmbeddingGc 集成覆盖，
-// 本文件只钉纯函数契约（cacheKey/ensure/append/strip/date/chatHistory/seq 访问器）。
+// 会话辅助函数与滚动摘要写入契约。语义召回见 storeSemanticRecall / storeEmbeddingGc。
 import { describe, it, expect, vi } from 'vitest'
-import type { ChatMessage, Conversation, Entry } from '@/domain/types'
+import type { ChatMessage, Conversation } from '@/domain/types'
 import { dateKey } from '@/ui/screens/chat/helpers'
 
-// chatHelpers 对 di 的运行时引用只存在于 withSemanticArm/backfillEmbeddings/embedEntryNow/
-// maybeRollSummary（本文件不调）；mock 掉避免加载真实适配器图。
-vi.mock('@/app/di', () => ({ di: {} }))
+const saveConversation = vi.hoisted(() => vi.fn())
+vi.mock('@/app/di', () => ({
+  di: { llm: { summarizeConversation: async () => '摘要' }, storage: { saveConversation } },
+}))
 
 import {
   CHAT_HISTORY_WINDOW,
-  chatCacheKey,
   formatDueShort,
   ensureConversation,
   appendMessage,
   stripLeadingDatePrefix,
   stripStreamingFlags,
   chatHistory,
-  nextChatSendSeq,
-  currentChatSendSeq,
+  initChatHelpers,
+  maybeRollSummary,
 } from '@/app/chatHelpers'
 
 function msg(id: string, createdAt = '2026-10-05T10:00:00.000Z', patch?: Partial<ChatMessage>): ChatMessage {
   return { id, role: 'user', content: `c-${id}`, createdAt, ...patch }
 }
 
-describe('chatCacheKey', () => {
-  it('问题 trim + 小写归一；空条目集签名 0:', () => {
-    expect(chatCacheKey('  Hello World  ', [])).toBe('hello world::0:')
-    expect(chatCacheKey('hello world', [])).toBe(chatCacheKey(' HELLO WORLD ', []))
+describe('history context', () => {
+  it('排除断流、生成中、操作和记忆回执', () => {
+    const c = ensureConversation(null)
+    c.messages = [msg('ok'), msg('1', undefined, { streaming: true }),
+      msg('2', undefined, { interrupted: 'network' }), msg('3', undefined, { kind: 'actionConfirm' }),
+      msg('4', undefined, { kind: 'memoryConfirm' })]
+    expect(chatHistory(c, 6).map(m => m.content)).toEqual(['c-ok'])
   })
-
-  it('条目签名 = 数量 + 首条 updatedAt', () => {
-    const e = { updatedAt: '2026-10-01T00:00:00.000Z' } as unknown as Entry
-    expect(chatCacheKey('q', [e])).toBe('q::1:2026-10-01T00:00:00.000Z')
+  it('重新载入时保留回答片段和可恢复状态', () => {
+    const c = appendMessage(ensureConversation(null), msg('a', undefined, { role: 'assistant', streaming: true }))
+    expect(stripStreamingFlags(c).messages[0]).toMatchObject({ streaming: false, interrupted: 'reload', content: 'c-a' })
   })
 })
 
@@ -131,13 +131,17 @@ describe('chatHistory', () => {
   })
 })
 
-describe('chatSendSeq 访问器', () => {
-  it('nextChatSendSeq 单调递增；currentChatSendSeq 读最新值', () => {
-    const a = currentChatSendSeq()
-    const b = nextChatSendSeq()
-    expect(b).toBe(a + 1)
-    expect(currentChatSendSeq()).toBe(b)
-    expect(nextChatSendSeq()).toBe(b + 1)
-    expect(currentChatSendSeq()).toBe(b + 1)
+describe('maybeRollSummary', () => {
+  it('只更新已有会话的摘要，不写回任何消息', async () => {
+    const conversation = ensureConversation(null)
+    conversation.messages = Array.from({ length: 11 }, (_, i) => msg(String(i)))
+    initChatHelpers({ getState: () => ({ conversation,entries:[] }), setState: vi.fn() })
+
+    await maybeRollSummary(conversation)
+
+    expect(saveConversation).toHaveBeenCalledExactlyOnceWith(
+      { ...conversation, rollingSummary: '摘要', summarizedCount: 5 },
+      { updateOnly: true, messageIds: [] },
+    )
   })
 })

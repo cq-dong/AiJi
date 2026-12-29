@@ -1,4 +1,4 @@
-// outbox 挂钩：saveEntry→入队；重复 save 去重；deleteEntry→entry+reminder+media 三 tombstone；
+// outbox 挂钩：saveEntry→入队；重复 save 去重；deleteEntry→单个条件删除；
 // trashEntry→非 tombstone 更新；adoptLocal→全量入队。fake-indexeddb 跑真 Dexie。
 import 'fake-indexeddb/auto'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -47,18 +47,39 @@ describe('syncOutbox hooks', () => {
     expect(rows[0]).toMatchObject({ ownerId: 'u1', kind: 'entry', id: 'e1', tombstone: false })
   })
 
-  it('deleteEntry enqueues entry+reminder+media tombstones', async () => {
+  it('enqueues one explicit deletion without independent destructive cascades', async () => {
     await dexieStorage.saveEntry(makeEntry('e1'))
     const rem: Reminder = {
       id: 'r1', entryId: 'e1', dueAt: '2026-08-09T00:00:00.000Z',
       label: 'x', status: 'pending', createdAt: '2026-08-08T00:00:00.000Z',
     }
     await dexieStorage.saveReminder(rem)
-    await db.syncOutbox.clear()
+    const trashed = await dexieStorage.trashEntry('e1')
     await dexieStorage.deleteEntry('e1')
     const tombs = (await db.syncOutbox.toArray()).filter((r) => r.tombstone)
     const keys = tombs.map((r) => `${r.kind}:${r.id}`).sort()
-    expect(keys).toEqual(['entry:e1', 'media:ref1', 'reminder:r1'])
+    expect(keys).toEqual(['entry:e1'])
+    expect(tombs[0].removal).toMatchObject({ deleteMode: 'permanent', trashedAt: trashed!.deletedAt,
+      baseUpdatedAt: makeEntry('e1').updatedAt })
+    expect(await db.reminders.get('r1')).toBeUndefined()
+  })
+
+  it('retains network trash, its original and pending edits offline even past 30 days', async () => {
+    const entry = { ...makeEntry('e1'), deletedAt: '2020-01-01T00:00:00Z' }
+    await dexieStorage.saveEntry(entry)
+    const before = await db.syncOutbox.toArray()
+    expect(await dexieStorage.purgeExpired()).toBe(0)
+    expect(await db.entries.get('e1')).toEqual(entry)
+    expect(await db.syncOutbox.toArray()).toEqual(before)
+  })
+
+  it('rejects a stale permanent confirmation if a recovery reached Dexie before the UI', async () => {
+    await dexieStorage.saveEntry(makeEntry('e1'))
+    const confirmed = await dexieStorage.trashEntry('e1')
+    await dexieStorage.recoverEntry('e1')
+    await expect(dexieStorage.deleteEntry('e1', confirmed)).rejects.toThrow('Entry changed')
+    expect((await db.entries.get('e1'))?.deletedAt).toBeUndefined()
+    expect((await db.syncOutbox.toArray())[0].tombstone).toBe(false)
   })
 
   it('trashEntry enqueues non-tombstone update', async () => {

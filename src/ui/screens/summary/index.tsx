@@ -151,7 +151,7 @@ export default function Summary() {
 
   return (
     <div className="px-4 pb-6 pt-4">
-      <h1 className="text-[24px] font-bold text-ink">{t('summary.title')}</h1>
+      <h1 className="font-print text-[26px] text-ink">{t('summary.title')}</h1>
 
       {/* scope tabs: 日/周/月 —— 与 categories ViewSwitcher 同款分段控件，全局一致 */}
       <div className="mt-3 grid grid-cols-3 gap-1 rounded-[14px] border border-brd/60 bg-page p-1 shadow-inner">

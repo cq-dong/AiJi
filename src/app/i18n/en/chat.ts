@@ -1,6 +1,29 @@
 // en 片段不带 as const（值类型放宽为 string），en/index.ts 的 Record<I18nKey, string> 强制 key 齐全。
 // chat + login 两屏 key 同放本文件（zh/login.ts 保持空壳）。
 export const chat = {
+  'chat.edit.changedTitle': 'Renamed “{label}” to “{text}”.',
+  'chat.edit.appended': 'Appended a paragraph to “{label}”.',
+  'chat.edit.replaced': 'Replaced one exact match in “{label}”.',
+  'chat.edit.undone': 'Undid the change to “{label}”.',
+  'chat.edit.which': 'Which note do you mean? Give me its title or a few words from it.',
+  'chat.edit.exact': 'Provide a unique original phrase and its replacement. Only typed text can be replaced.',
+  'chat.edit.noChange': 'The values match. No changes made.',
+  'chat.edit.busy': 'This note is still being processed. Try again shortly.',
+  'chat.edit.missingCategory': 'Which category should I use?',
+  'chat.edit.uncategorized': 'Uncategorized',
+  'chat.edit.sourceChanged': 'The original image changed while answering. Retry with the latest note.',
+  'chat.edit.unsafe': 'Please specify the note and the exact change. Nothing has changed.',
+  'chat.flow.actionDetail': 'Which note or reminder did you mean?',
+  'chat.flow.network': 'The connection was interrupted. Try again.',
+  'chat.flow.config': 'Set up an AI service in Settings first.',
+  'chat.flow.quota': 'Your quota has been reached. Try again later.',
+  'chat.flow.retry': 'Could not complete the reply. Try again.',
+  'chat.flow.followEvidence': 'Which notes support that?',
+  'chat.flow.followNext': 'What should I do first?',
+  'chat.flow.followReview': 'What still needs follow-up?',
+  'chat.flow.followTimeline': 'Show me the timeline.',
+  'chat.flow.note': 'From Ask AI',
+  'chat.flow.invalidReminder': 'Enter a reminder and a future time.',
   // ── chat 屏 ──
   'chat.title': 'Ask AI',
   'chat.aria.back': 'Back',
@@ -72,7 +95,7 @@ export const chat = {
   // D1 (2026-10-05): target name in the compact deleteEntry done card ("{label}" → "Trash"),
   // parallel to changeCategory's category name.
   'chat.action.delete.bin': 'Trash',
-  'chat.action.delete.notFound': 'Couldn\'t find an entry matching "{hint}" — it may already be deleted; try rephrasing.',
+  'chat.action.delete.notFound': 'Couldn\'t find an entry matching "{hint}". Do you recall another keyword?',
   // Empty state (2026-09-10 companion): time-aware greeting + opener chips (tap to prefill input).
   'chat.greet.morning': 'Good morning',
   'chat.greet.afternoon': 'Good afternoon',

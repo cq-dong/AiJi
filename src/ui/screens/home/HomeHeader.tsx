@@ -1,37 +1,117 @@
-// 首页头部：「记」标题 + 日期摘要 + 头像环（右上角）
-// 对应 Figma 1:6 / 1:7 / 1:8-10
-
+import { useEffect, useRef, useState } from 'react'
+import { ArrowUp, CircleAlert, SlidersHorizontal, X } from 'lucide-react'
 import { useT } from '@/app/i18n/useT'
+import type { Category } from '@/domain/types'
+import { monthDayLabel, weekdayLabel, type TimelineFilter } from './helpers'
 
-export function AvatarRing() {
-  const t = useT()
-  return (
-    <div className="flex size-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-b from-priS to-priS/60 ring-1 ring-pri/15 shadow-sm">
-      <div className="flex size-9 items-center justify-center rounded-full bg-gradient-to-b from-pri to-pri/85 shadow-glowPriSm">
-        <span className="text-[15px] font-medium text-white">{t('comp.avatar.me')}</span>
-      </div>
-    </div>
-  )
-}
+const kinds = ['all', 'text', 'audio', 'image', 'video'] as const
 
 interface HeaderProps {
-  topDateLabel: string
+  todayKey: string
   todayCount: number
+  issueCount: number
+  categories: Category[]
+  filter: TimelineFilter
+  category: string
+  onFilter: (filter: TimelineFilter, category: string) => void
+  empty: boolean
 }
 
-export function HomeHeader({ topDateLabel, todayCount }: HeaderProps) {
+export function HomeHeader({ todayKey, todayCount, issueCount, categories, filter, category, onFilter, empty }: HeaderProps) {
   const t = useT()
+  const header = useRef<HTMLElement>(null)
+  const [expanded, setExpanded] = useState(false)
+  const [away, setAway] = useState(false)
+  const active = filter !== 'all' || !!category
+
+  // AppShell 的 main 是实际滚动容器。复用日期行放返回入口，避免再悬浮一颗按钮挡住图文。
+  useEffect(() => {
+    const main = header.current?.closest('main')
+    if (!main) return
+    const sync = () => setAway(main.scrollTop > 96)
+    sync()
+    main.addEventListener('scroll', sync, { passive: true })
+    return () => main.removeEventListener('scroll', sync)
+  }, [])
+
+  function goToToday() {
+    const main = header.current?.closest('main')
+    if (main) main.scrollTop = 0
+    header.current?.focus({ preventScroll: true })
+  }
+
   return (
-    <header className="flex items-start justify-between animate-fade-in-up">
-      <div>
-        <h1 className="text-[34px] font-bold leading-none tracking-[-0.01em] text-ink">{t('home.title')}</h1>
-        <p className="mt-[8px] flex items-center gap-1.5 text-[13px] text-t3">
-          <span>{topDateLabel}</span>
-          <span aria-hidden="true" className="inline-block size-[3px] rounded-full bg-t3/50" />
-          <span>{t('date.today')} <span className="font-medium tabular-nums text-t2">{todayCount}</span> {t('home.header.unit')}</span>
+    <>
+      <header className="home-date" ref={header} tabIndex={-1} data-away={away}>
+        <h1 className={away ? 'sr-only' : 'font-print'}>
+          <time dateTime={todayKey}>{monthDayLabel(todayKey)}</time>
+        </h1>
+        {away && (
+          <button className="home-today" type="button" onClick={goToToday}>
+            <ArrowUp size={16} aria-hidden />{t('home.timeline.today')}
+          </button>
+        )}
+        <p className={away ? 'sr-only' : 'home-count'}>
+          {weekdayLabel(todayKey)} · <span className="sr-only">{t('date.today')} </span>
+          {todayCount === 1 ? t('home.timeline.one') : t('home.timeline.count', { count: todayCount })}
         </p>
-      </div>
-      <AvatarRing />
-    </header>
+        {!empty && (
+          <button
+            type="button" className="home-filter-toggle" aria-label={t('search.filters')}
+            aria-expanded={expanded} data-active={active}
+            onClick={() => {
+              if (away) goToToday()
+              setExpanded(away || !expanded)
+            }}
+          >
+            <SlidersHorizontal size={17} strokeWidth={1.7} aria-hidden />
+          </button>
+        )}
+      </header>
+      {!empty && expanded && (
+        <div className="home-filters" role="group" aria-label={t('search.filters')}>
+          <div className="home-kinds">
+            {kinds.map((kind) => (
+              <button
+                key={kind} type="button" aria-pressed={filter === kind}
+                onClick={() => onFilter(kind, category)}
+              >
+                {kind === 'all' ? t('search.filter.all') : t(`comp.modality.${kind}`)}
+              </button>
+            ))}
+          </div>
+          {categories.length > 0 && (
+            <label className="home-category">
+              {t('search.filter.category')}
+              <select value={category} onChange={(e) => onFilter(filter, e.target.value)}>
+                <option value="">{t('search.filter.all')}</option>
+                {categories.map((cat) => <option key={cat.slug} value={cat.slug}>{cat.label}</option>)}
+              </select>
+            </label>
+          )}
+        </div>
+      )}
+      {!empty && (issueCount > 0 || active) && (
+        <div className="home-selection">
+          {issueCount > 0 && (
+            <button type="button" aria-pressed={filter === 'issues'}
+              onClick={() => onFilter(filter === 'issues' ? 'all' : 'issues', '')}>
+              <CircleAlert size={15} aria-hidden />{t('home.timeline.issues')} · {issueCount}
+            </button>
+          )}
+          {active && (
+            <button type="button" className="ml-auto" aria-label={t('search.clearFilters')} onClick={() => onFilter('all', '')}>
+              <span className="truncate">
+                {[
+                  filter === 'all' || filter === 'issues' ? '' : t(`comp.modality.${filter}`),
+                  categories.find((c) => c.slug === category)?.label,
+                ].filter(Boolean).join(' · ') || t('search.clearFilters')}
+              </span>
+              <X size={15} aria-hidden />
+            </button>
+          )}
+        </div>
+      )}
+    </>
   )
 }

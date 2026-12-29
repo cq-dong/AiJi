@@ -51,7 +51,7 @@ describe('home「今天」锚定真实系统时钟', () => {
   })
 
   async function renderHome(entries: Entry[]): Promise<void> {
-    useUiStore.setState({ entries, aiByEntry: {}, categories: [], online: true, justSaved: null })
+    useUiStore.setState({ entries, aiByEntry: {}, categories: [], online: true, justSaved: false })
     await act(async () => {
       root.render(
         <MemoryRouter>

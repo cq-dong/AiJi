@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto'
 import { describe, expect, it, beforeEach, vi } from 'vitest'
 import Dexie from 'dexie'
 import { db } from '@/data/db'
+import type { OutboxRow } from '@/domain/sync'
 
 // 把 seed 模块 mock成空——ensureSeeded 在 DEV 下会跑，空数组 bulkPut 是 no-op，不污染 schema 测试。
 vi.mock('@/data/seed', () => ({
@@ -42,7 +43,7 @@ describe('db v9 sync tables', () => {
 
   it('syncOutbox compound unique rejects duplicate ownerId+kind+id', async () => {
     // 独立干净库（beforeEach 已 delete+reopen），直接连续 add 同复合键第二次必须抛 ConstraintError。
-    const first = {
+    const first: OutboxRow = {
       ownerId: 'u1', kind: 'entry', id: 'e1', updatedAt: '2026-08-08T01:00:00.000Z', tombstone: false,
     }
     await db.syncOutbox.add(first)

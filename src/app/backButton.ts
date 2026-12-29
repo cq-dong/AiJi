@@ -20,7 +20,8 @@ import { useUiStore } from '@/app/store'
 
 // 模块级 LIFO 栈：UI overlay（Sheet 等）注册关闭回调。元素类型 `() => void`——
 // 同步执行，回调内部自行处理异步（如 dismiss 动画）。
-const stack: Array<() => void> = []
+// Returning false keeps the handler registered while an operation blocks closing.
+const stack: Array<() => unknown> = []
 
 // 首页双击退出武装定时器：2s 内未再按则复位 exitArmed=false。重复武装前先 clearTimeout
 // （防止「首按-首按-再按」的边界序列里旧定时器提前复位新武装窗）。
@@ -35,7 +36,7 @@ function clearExitTimer(): void {
 
 // 注册返回键 handler；返回 unregister（重复调幂等）。
 // Sheet 等 overlay 在挂载 effect 里 push、dismiss/unmount cleanup 里 unregister。
-export function pushBackHandler(fn: () => void): () => void {
+export function pushBackHandler(fn: () => unknown): () => void {
   stack.push(fn)
   let active = true
   return () => {
@@ -51,9 +52,12 @@ export function initBackButton(): void {
   if (!Capacitor.isNativePlatform()) return
   void App.addListener('backButton', () => {
     // 1. overlay 栈顶优先（LIFO——后开先收）
-    const top = stack.pop()
+    const top = stack.at(-1)
     if (top) {
-      top()
+      if (top() !== false) {
+        const index = stack.indexOf(top)
+        if (index !== -1) stack.splice(index, 1)
+      }
       return
     }
     // 2. 非首页 → history 回退（react-router 走 popstate）

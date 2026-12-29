@@ -1,37 +1,23 @@
 // 云端同步 HTTP 适配器：/api/sync/* 的 fetch 封装。
 // 401 → di.auth.refresh 单飞重试一次 → 再 401 抛 SessionExpiredError（与 builtinLlm.chatFetch 同型）。
-import { SessionExpiredError, StorageFullError } from '@/ports'
+import { StorageFullError } from '@/ports'
 import { di } from '@/app/di'
-import { localSession } from '@/app/session'
+import { requestWithSession } from './sessionRequest'
 import type { SyncChange } from '@/domain/sync'
 
 const BASE = import.meta.env.VITE_AIJI_BACKEND_BASE ?? ''
 
 // 统一 authed fetch：附带 JWT；401 时 refresh 重试一次；再 401 抛 SessionExpiredError。
-async function authedFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
-  const session = localSession.get()
-  if (!session) throw new SessionExpiredError()
-  const res = await fetch(`${BASE}${path}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${session.jwt}`, ...(init.headers ?? {}) },
+function authedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  return requestWithSession({
+    signal: init.signal,
+    refresh: (token) => di.auth.refresh(token),
+    request: (jwt) => {
+      const headers = new Headers(init.headers)
+      headers.set('Authorization', `Bearer ${jwt}`)
+      return fetch(`${BASE}${path}`, { ...init, headers })
+    },
   })
-  if (res.status === 401 && retry) {
-    let newSession
-    try {
-      newSession = await di.auth.refresh()
-      localSession.set(newSession)
-    } catch {
-      localSession.clear()
-      throw new SessionExpiredError()
-    }
-    return authedFetch(path, init, false)
-  }
-  if (res.status === 401 && !retry) {
-    // refresh 后仍 401——session 彻底失效，按 spec 抛 SessionExpiredError（不让 checkOk 吞成 generic）。
-    localSession.clear()
-    throw new SessionExpiredError()
-  }
-  return res
 }
 
 async function checkOk(res: Response, ep: string): Promise<void> {
@@ -42,9 +28,13 @@ async function checkOk(res: Response, ep: string): Promise<void> {
 
 export async function pushChanges(
   changes: SyncChange[],
+  signal?: AbortSignal,
 ): Promise<{ applied: number; rejected: { kind: string; id: string }[] }> {
-  const res = await authedFetch('/api/sync/push', {
+  // Pre-validation servers accepted an arbitrary payload as the actual note.
+  // Never send a conditional command to a server that might store it verbatim.
+  const res = await authedFetch('/api/sync/push-guarded', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ changes }),
   })
@@ -55,16 +45,18 @@ export async function pushChanges(
 export async function pullChanges(
   since: number,
   limit = 200,
+  signal?: AbortSignal,
 ): Promise<{ changes: SyncChange[]; cursor: number; hasMore: boolean }> {
-  const res = await authedFetch(`/api/sync/pull?since=${since}&limit=${limit}`)
+  const res = await authedFetch(`/api/sync/pull?since=${since}&limit=${limit}`, { signal })
   await checkOk(res, 'pull')
   return (await res.json()) as { changes: SyncChange[]; cursor: number; hasMore: boolean }
 }
 
 // PUT raw blob。403 → StorageFullError（引擎据此置 storageFull，UI 提示升级）。
-export async function uploadMedia(ref: string, blob: Blob): Promise<void> {
+export async function uploadMedia(ref: string, blob: Blob, signal?: AbortSignal): Promise<void> {
   const res = await authedFetch(`/api/sync/media/${encodeURIComponent(ref)}`, {
     method: 'PUT',
+    signal,
     headers: { 'Content-Type': blob.type || 'application/octet-stream' },
     body: blob,
   })
@@ -72,15 +64,15 @@ export async function uploadMedia(ref: string, blob: Blob): Promise<void> {
   await checkOk(res, 'media upload')
 }
 
-export async function downloadMedia(ref: string): Promise<Blob> {
-  const res = await authedFetch(`/api/sync/media/${encodeURIComponent(ref)}`)
-  if (res.status === 404) throw new Error(`media 不存在: ${ref}`)
+export async function downloadMedia(ref: string, signal?: AbortSignal): Promise<Blob | null> {
+  const res = await authedFetch(`/api/sync/media/${encodeURIComponent(ref)}`, { signal })
+  if (res.status === 404) return null
   await checkOk(res, 'media download')
   return res.blob()
 }
 
-export async function getSyncStatus(): Promise<{ usedBytes: number; limitBytes: number }> {
-  const res = await authedFetch('/api/sync/status')
+export async function getSyncStatus(signal?: AbortSignal): Promise<{ usedBytes: number; limitBytes: number }> {
+  const res = await authedFetch('/api/sync/status', { signal })
   await checkOk(res, 'status')
   return (await res.json()) as { usedBytes: number; limitBytes: number }
 }

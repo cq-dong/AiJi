@@ -92,28 +92,30 @@ describe('buildIntentPrompt · action op 扩展', () => {
 })
 
 describe('parseIntentJson · action op 白名单', () => {
-  it('三个合法 op 收下（changeCategory / createReminder / deleteEntry）', () => {
-    for (const op of ['changeCategory', 'createReminder', 'deleteEntry'] as const) {
-      const q = parseIntentJson(
-        `{"kind":"action","scope":null,"keywords":[],"action":{"op":"${op}","entryHint":"那条"}}`,
-      )
-      expect(q.action?.op).toBe(op)
+  it('六种合法 op 提供必要字段时保留操作与内容，改分类必须有目标', () => {
+    const entryHint = '桂花拿铁那条'
+    for (const action of [
+      { op: 'changeCategory', entryHint, categorySlug: 'food' },
+      { op: 'createReminder', entryHint: '交稿', reminderLabel: '交稿' },
+      { op: 'deleteEntry', entryHint },
+      { op: 'renameEntry', entryHint, text: '秋日咖啡' },
+      { op: 'appendText', entryHint, text: '下次少糖' },
+      { op: 'replaceText', entryHint, oldText: '全糖', text: '半糖' },
+    ]) {
+      const q = parseIntentJson(JSON.stringify({ kind: 'action', scope: null, keywords: [], action }))
+      expect(q.action).toEqual(action)
     }
+    const missing = { op: 'changeCategory', entryHint }
+    expect(parseIntentJson(JSON.stringify({ kind: 'action', action: missing })).action).toBeUndefined()
   })
 
-  it('非法 op（未知字符串 / 数字 / 布尔）→ 丢弃该字段，action 其余字段保留', () => {
-    const q = parseIntentJson(
-      '{"kind":"action","scope":null,"keywords":[],"action":{"op":"bogus","entryHint":"那条","categorySlug":"food"}}',
-    )
-    expect(q.action).toEqual({ entryHint: '那条', categorySlug: 'food' })
-    const q2 = parseIntentJson(
-      '{"kind":"action","scope":null,"keywords":[],"action":{"op":1,"entryHint":"那条"}}',
-    )
-    expect(q2.action).toEqual({ entryHint: '那条' })
-    const q3 = parseIntentJson(
-      '{"kind":"action","scope":null,"keywords":[],"action":{"op":true,"entryHint":"那条"}}',
-    )
-    expect(q3.action).toEqual({ entryHint: '那条' })
+  it('显式非法 op 即使带有效分类也丢弃整个操作，不能按旧版缺省 op 处理', () => {
+    for (const op of ['bogus', '', 1, true, null]) {
+      const action = { op, entryHint: '桂花拿铁那条', categorySlug: 'food', categoryLabel: '美食' }
+      const q = parseIntentJson(JSON.stringify({ kind: 'action', scope: null, keywords: [], action }))
+      expect(q.kind).toBe('action')
+      expect(q.action).toBeUndefined()
+    }
   })
 
   it('reminderLabel / dueAt 非空字符串才收；空串 / 纯空白 / 非字符串丢弃', () => {

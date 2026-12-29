@@ -69,7 +69,7 @@ export default function Reminders() {
 
   return (
     <div className="px-4 pt-4 pb-6">
-      <h1 className="text-[24px] font-bold text-ink">{t('reminders.title')}</h1>
+      <h1 className="font-print text-[26px] text-ink">{t('reminders.title')}</h1>
       <p className="mt-1 text-[11px] text-t3">
         {t('reminders.subtitle', { count: reminders.length })}
       </p>

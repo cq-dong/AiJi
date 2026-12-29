@@ -4,6 +4,8 @@ import type { GeoPoint } from '@/domain/types'
 import { useAccountStore } from '@/app/accountStore'
 import { localSession } from '@/app/session'
 import { di } from '@/app/di'
+import { captureAuthScope, assertIdentityCurrent, requestWithSession } from './sessionRequest'
+import { getOwnerRevision } from '@/app/currentOwner'
 
 // D5/D24: Reverse geocoding adapter — converts lat/lng to human-readable address.
 // 三通道（按优先级）：
@@ -28,10 +30,11 @@ async function reverseGeocodeGaode(
 ): Promise<string | null> {
   const timeoutMs = opts?.timeoutMs ?? 6000
   const ctrl = new AbortController()
+  const onAbort = () => ctrl.abort()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   if (opts?.signal) {
     if (opts.signal.aborted) ctrl.abort()
-    else opts.signal.addEventListener('abort', () => ctrl.abort(), { once: true })
+    else opts.signal.addEventListener('abort', onAbort, { once: true })
   }
   try {
     // 高德 regeo 的 location 参数顺序是 `经度,纬度`（lng,lat），与 OSM 相反。
@@ -56,6 +59,7 @@ async function reverseGeocodeGaode(
     return null
   } finally {
     clearTimeout(timer)
+    opts?.signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -66,10 +70,11 @@ async function reverseGeocodeNominatim(
 ): Promise<string | null> {
   const timeoutMs = opts?.timeoutMs ?? 8000
   const ctrl = new AbortController()
+  const onAbort = () => ctrl.abort()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   if (opts?.signal) {
     if (opts.signal.aborted) ctrl.abort()
-    else opts.signal.addEventListener('abort', () => ctrl.abort(), { once: true })
+    else opts.signal.addEventListener('abort', onAbort, { once: true })
   }
   try {
     const params = new URLSearchParams({
@@ -94,6 +99,7 @@ async function reverseGeocodeNominatim(
     return null
   } finally {
     clearTimeout(timer)
+    opts?.signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -105,40 +111,30 @@ async function reverseGeocodeNominatim(
 async function reverseGeocodeViaBackend(
   lat: number,
   lng: number,
-  jwt: string,
   opts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<string | null> {
   const BASE = import.meta.env.VITE_AIJI_BACKEND_BASE ?? ''
   if (!BASE) return null
   const timeoutMs = opts?.timeoutMs ?? 6000
   const ctrl = new AbortController()
+  const onAbort = () => ctrl.abort()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   if (opts?.signal) {
     if (opts.signal.aborted) ctrl.abort()
-    else opts.signal.addEventListener('abort', () => ctrl.abort(), { once: true })
+    else opts.signal.addEventListener('abort', onAbort, { once: true })
   }
   const params = new URLSearchParams({ lat: String(lat), lng: String(lng) })
-  const doFetch = (token: string) =>
-    fetch(`${BASE}${BACKEND_REVERSE_PATH}?${params}`, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: ctrl.signal,
-    })
   try {
-    let res = await doFetch(jwt)
-    if (res.status === 401) {
-      let newSession
-      try {
-        newSession = await di.auth.refresh()
-        localSession.set(newSession)
-      } catch {
-        // refresh 失败（401/网络）→ 会话过期清 session，回落 Nominatim 不打扰用户。
-        localSession.clear()
-        return null
-      }
-      res = await doFetch(newSession.jwt)
-    }
+    const scope = captureAuthScope()
+    const res = await requestWithSession({
+      scope, signal: ctrl.signal, refresh: (token) => di.auth.refresh(token),
+      request: (jwt) => fetch(`${BASE}${BACKEND_REVERSE_PATH}?${params}`, {
+        headers: { Authorization: `Bearer ${jwt}` }, signal: ctrl.signal,
+      }),
+    })
     if (!res.ok) return null
     const data = await res.json()
+    assertIdentityCurrent(scope)
     if (typeof data?.address === 'string' && data.address.trim()) return data.address.trim()
     return null
   } catch (e) {
@@ -146,6 +142,7 @@ async function reverseGeocodeViaBackend(
     return null
   } finally {
     clearTimeout(timer)
+    opts?.signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -162,9 +159,11 @@ export async function reverseGeocode(
   lng: number,
   opts?: { signal?: AbortSignal; timeoutMs?: number; key?: string },
 ): Promise<string | null> {
+  const ownerRevision = getOwnerRevision()
   // ① 用户自配 Key → 高德直连。
   if (opts?.key) {
     const addr = await reverseGeocodeGaode(lat, lng, opts.key, opts)
+    if (ownerRevision !== getOwnerRevision()) return null
     if (addr) return addr
     // 高德失败（配额/Key 非法/网络）→ 落到 Nominatim 兜底。
   } else {
@@ -172,17 +171,20 @@ export async function reverseGeocode(
     const a = useAccountStore.getState().account
     const session = localSession.get()
     if (a?.type === 'network' && session?.jwt) {
-      const addr = await reverseGeocodeViaBackend(lat, lng, session.jwt, opts)
+      const addr = await reverseGeocodeViaBackend(lat, lng, opts)
+      if (ownerRevision !== getOwnerRevision()) return null
       if (addr) return addr
       // 后端失败（配额/网络/服务端 Key 故障）→ 落到 Nominatim 兜底。
     }
   }
   // ③ Nominatim 兜底（不变）。
   const addr = await reverseGeocodeNominatim(lat, lng, opts)
+  if (ownerRevision !== getOwnerRevision()) return null
   if (addr) return addr
   // D24: Nominatim 一次重试——境内移动网络首次请求常因 DNS/TLS 握手慢而超时，二次往往能过。
   if (!opts?.signal?.aborted) {
-    return reverseGeocodeNominatim(lat, lng, opts)
+    const retry = await reverseGeocodeNominatim(lat, lng, opts)
+    return ownerRevision === getOwnerRevision() ? retry : null
   }
   return null
 }

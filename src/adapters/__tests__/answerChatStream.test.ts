@@ -102,7 +102,7 @@ describe('openAiCompatLlm.answerChat 流式分支', () => {
     })
     mockFetchOnce(stream, { status: 200 })
     const ans = await openAiCompatLlm.answerChat({ question: 'q', cites, conversation: [] }, () => {})
-    expect(ans).toEqual({ answer: '部分回答', citedEntryIds: [] })
+    expect(ans).toEqual({ answer: '部分回答', citedEntryIds: [], incomplete: true })
   })
 
   it('断流无任何内容 → 抛错走现有 error 路径', async () => {

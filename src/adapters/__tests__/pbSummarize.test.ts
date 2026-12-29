@@ -7,7 +7,7 @@ import { localSession } from '@/app/session'
 
 // P-B（2026-10-03）滚动对话摘要：buildConversationSummaryPrompt（zh+en 单源）
 // + openAiCompatLlm.summarizeConversation（BYOK chat completions 通道，max_tokens 300 / temperature 0）
-// + builtinLlm.summarizeConversation（/api/llm/chat + consume('llm', 1)，不实现 embed）。
+// + builtinLlm.summarizeConversation（/api/llm/chat + consume('llm', 1)）。
 // 提示词双语化后默认 en（jsdom navigator.language=en-US）；zh 契约断言前锁 zh。
 
 const fixtures = vi.hoisted(() => ({
@@ -147,7 +147,13 @@ describe('builtinLlm.summarizeConversation', () => {
     expect(String(calls[0][0])).toContain('/api/llm/chat')
   })
 
-  it('不实现 embed（缺席 → 调用方 ?? null 降级）', () => {
-    expect(builtinLlm.embed).toBeUndefined()
+  it('内置没有 embeddings 端点，正常降级 null，已取消时传回取消原因', async () => {
+    globalThis.fetch = vi.fn() as never
+    const controller = new AbortController()
+    await expect(builtinLlm.embed!(['x'], controller.signal)).resolves.toBeNull()
+    controller.abort()
+    await expect(builtinLlm.embed!(['x'], controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetch).not.toHaveBeenCalled()
+    expect(consumeFn).not.toHaveBeenCalled()
   })
 })

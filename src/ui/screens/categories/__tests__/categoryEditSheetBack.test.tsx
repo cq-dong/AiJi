@@ -59,12 +59,12 @@ async function click(el: Element) {
 describe('CategoryEditSheet 硬件返回（D1）', () => {
   let container: HTMLDivElement
   let root: Root | null = null
-  let onClose: ReturnType<typeof vi.fn>
+  const onClose = vi.fn<() => void>()
 
   beforeEach(() => {
     backStack.length = 0
     setCurrentLang('zh')
-    onClose = vi.fn()
+    onClose.mockClear()
     container = document.createElement('div')
     document.body.appendChild(container)
     root = createRoot(container)

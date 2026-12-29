@@ -21,7 +21,7 @@ export default {
         catFail: '#dc2626',
       },
       fontFamily: {
-        sans: ['"Noto Sans SC"', 'system-ui', 'sans-serif'],
+        sans: ['system-ui', '"PingFang SC"', '"Noto Sans SC"', 'sans-serif'],
       },
       borderRadius: {
         screen: '32px',
@@ -36,11 +36,11 @@ export default {
         lg: '0 2px 4px rgb(var(--aji-shadow) / 0.04), 0 8px 24px rgb(var(--aji-shadow) / 0.08)',
         sheet: '0 -8px 30px rgb(var(--aji-shadow) / 0.12)',
         // 精致卡片：近距接触影 + 远距环境影，双层叠加出“浮起”感
-        card: '0 1px 2px rgb(var(--aji-shadow) / 0.04), 0 10px 28px -6px rgb(var(--aji-shadow) / 0.08)',
+        card: '0 1px 2px rgb(var(--aji-shadow) / 0.04), 0 5px 18px -6px rgb(var(--aji-shadow) / 0.06)',
         cardHover: '0 2px 4px rgb(var(--aji-shadow) / 0.05), 0 14px 34px -6px rgb(var(--aji-shadow) / 0.12)',
         // 主按钮/悬浮钮：品牌色发光 + 顶部内高光（玻璃质感）
         glowPri: '0 8px 22px -6px rgb(var(--c-pri) / 0.5), inset 0 1px 0 0 rgb(255 255 255 / 0.22)',
-        glowPriSm: '0 4px 14px -4px rgb(var(--c-pri) / 0.45), inset 0 1px 0 0 rgb(255 255 255 / 0.18)',
+        glowPriSm: '0 4px 12px -4px rgb(var(--c-pri) / 0.29), inset 0 1px 0 0 rgb(255 255 255 / 0.18)',
         // 元素浮于内容之上（toast / 弹出层）
         pop: '0 4px 8px rgb(var(--aji-shadow) / 0.06), 0 16px 40px -8px rgb(var(--aji-shadow) / 0.16)',
       },

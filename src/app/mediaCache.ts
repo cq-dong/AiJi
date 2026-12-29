@@ -1,84 +1,97 @@
-// P-A 性能（2026-10-03）：mediaRef→objectURL 模块级缓存。设计见
-// docs/superpowers/specs/2026-10-03-perf-media-cache-list-windowing.md。
-// 引用计数 + LRU：refs>0 的条目（在屏媒体）永不淘汰——宁可超容不裂图；
-// 零引用条目超容时按 lastUsed 淘汰并 revokeObjectURL。
-// null（无 blob 的 seed 条目）也缓存、不占 CAP，避免每次挂载重复打 IndexedDB。
+// URLs are leased to consumers. Invalidated entries retire until their last
+// consumer releases them; new reads never reuse another owner's pending load.
+import { useSyncExternalStore } from 'react'
 import { di } from '@/app/di'
+import { getCurrentOwner, getOwnerRevision } from './currentOwner'
+import { mediaRevision, notifyMediaChanged, subscribeMediaChanges } from './mediaChanges'
 
 const CAP = 60
-
-interface UrlEntry {
+interface Cached {
+  owner: string
+  ref: string
   url: string
   mime: string
   refs: number
   lastUsed: number
+  retired: boolean
 }
-interface NullEntry {
-  url: null
-  refs: number
-  lastUsed: number
+export interface MediaUrlLease {
+  url: string
+  mime: string
+  release: () => void
 }
-type Cached = UrlEntry | NullEntry
-
 const cache = new Map<string, Cached>()
-const inflight = new Map<string, Promise<UrlEntry | null>>()
+const inflight = new Map<string, Promise<Cached | null>>()
 let clock = 0
+const cacheKey = (ref: string) => JSON.stringify([getOwnerRevision(), getCurrentOwner(), ref, mediaRevision(ref)])
 
-// 淘汰零引用的最旧条目。protectKey：刚插入、尚未交予调用方的条目——它 refs=0 且
-// lastUsed 最小语义上却是「最新」，排除防刚发出去就被 revoke。
-function evictIfNeeded(protectKey?: string): void {
-  let size = 0
-  for (const e of cache.values()) if (e.url !== null) size++
-  if (size <= CAP) return
-  const candidates = [...cache.entries()]
-    .filter((kv): kv is [string, UrlEntry] => kv[0] !== protectKey && kv[1].url !== null && kv[1].refs === 0)
+function retire(entry: Cached): void {
+  entry.retired = true
+  if (entry.refs === 0) URL.revokeObjectURL(entry.url)
+}
+function evict(protect?: string): void {
+  const candidates = [...cache.entries()].filter(([key, entry]) => key !== protect && entry.refs === 0)
     .sort((a, b) => a[1].lastUsed - b[1].lastUsed)
-  for (const [key, e] of candidates) {
-    if (size <= CAP) break
-    URL.revokeObjectURL(e.url)
+  for (const [key, entry] of candidates) {
+    if (cache.size <= CAP) break
     cache.delete(key)
-    size--
+    retire(entry)
   }
 }
+subscribeMediaChanges((change) => {
+  for (const [key, entry] of cache) {
+    if (!change || (entry.owner === change.owner && entry.ref === change.ref)) {
+      cache.delete(key)
+      retire(entry)
+    }
+  }
+})
 
-async function load(mediaRef: string): Promise<UrlEntry | null> {
-  const blob = await di.storage.getMedia(mediaRef)
-  if (!blob) return null
-  return { url: URL.createObjectURL(blob), mime: blob.type, refs: 0, lastUsed: 0 }
+export function useMediaRevision(ref: string): string {
+  return useSyncExternalStore(subscribeMediaChanges, () => mediaRevision(ref), () => '')
+}
+export function invalidateMediaUrl(ref: string): void {
+  notifyMediaChanged(getCurrentOwner(), ref)
 }
 
-export async function acquireMediaUrl(mediaRef: string): Promise<{ url: string; mime: string } | null> {
-  let entry = cache.get(mediaRef)
+export async function acquireMediaUrl(ref: string): Promise<MediaUrlLease | null> {
+  const key = cacheKey(ref)
+  const version = mediaRevision(ref)
+  const owner = getCurrentOwner()
+  let entry = cache.get(key)
   if (!entry) {
-    const pending = inflight.get(mediaRef)
+    let pending = inflight.get(key)
     if (!pending) {
-      const p = load(mediaRef)
-      inflight.set(mediaRef, p)
-      try {
-        const loaded = await p
-        entry = loaded ?? { url: null, refs: 0, lastUsed: 0 }
-        entry.lastUsed = ++clock // 插入即盖章：淘汰按 lastUsed 排序，新条目必须是最新
-        cache.set(mediaRef, entry)
-        evictIfNeeded(mediaRef)
-      } finally {
-        inflight.delete(mediaRef)
-      }
-    } else {
-      // 并发去重：共享 in-flight Promise，结果由首个等待者落缓存。
-      // load() reject 时本分支 await 同步 reject 传播（finally 已清 inflight，下轮重试），
-      // 消费方须自行 catch（三处组件均已 catch 兜底）。
-      await pending
-      entry = cache.get(mediaRef)
-      if (!entry) return null // 纯防御：正常路径不可达（首等待者必落缓存或抛错）
+      pending = (async () => {
+        const blob = await di.storage.getMedia(ref)
+        if (!blob || cacheKey(ref) !== key || mediaRevision(ref) !== version) return null
+        const loaded: Cached = { owner, ref, url: URL.createObjectURL(blob), mime: blob.type, refs: 0, lastUsed: ++clock, retired: false }
+        cache.set(key, loaded)
+        evict(key)
+        return loaded
+      })()
+      inflight.set(key, pending)
+      void pending.finally(() => { if (inflight.get(key) === pending) inflight.delete(key) }).catch(() => {})
     }
+    const loaded = await pending
+    if (!loaded || loaded.retired || cacheKey(ref) !== key || mediaRevision(ref) !== version) return null
+    entry = loaded
   }
   entry.refs++
   entry.lastUsed = ++clock
-  return entry.url === null ? null : { url: entry.url, mime: entry.mime }
+  let released = false
+  return { url: entry.url, mime: entry.mime, release: () => {
+    if (released) return
+    released = true
+    entry.refs--
+    if (entry.retired && entry.refs === 0) URL.revokeObjectURL(entry.url)
+    evict()
+  } }
 }
 
-export function releaseMediaUrl(mediaRef: string): void {
-  const e = cache.get(mediaRef)
-  if (!e) return
-  e.refs = Math.max(0, e.refs - 1)
+/** @deprecated Consumers must release the lease they acquired, not a ref. */
+export function releaseMediaUrl(ref: string): void {
+  const entry = cache.get(cacheKey(ref))
+  if (entry) entry.refs = Math.max(0, entry.refs - 1)
+  evict()
 }

@@ -24,6 +24,56 @@ beforeEach(async () => {
 })
 
 describe('mediaCache：媒体 URL 缓存', () => {
+  it('reads a restored file after a previous miss', async () => {
+    getMediaFn.mockResolvedValueOnce(undefined)
+    expect(await mod.acquireMediaUrl('restored')).toBeNull()
+    const restored = await mod.acquireMediaUrl('restored')
+    expect(restored?.url).toBeTruthy()
+    expect(getMediaFn).toHaveBeenCalledTimes(2)
+    restored?.release()
+  })
+
+  it('retires an invalidated URL without revoking it while its consumer is mounted', async () => {
+    const first = await mod.acquireMediaUrl('changed')
+    mod.invalidateMediaUrl('changed')
+    const second = await mod.acquireMediaUrl('changed')
+    expect(second?.url).not.toBe(first?.url)
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(first!.url)
+    first!.release()
+    first!.release()
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1)
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(first!.url)
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(second!.url)
+    second!.release()
+  })
+
+  it('does not give an old owner pending load to the next owner', async () => {
+    const { setCurrentOwner } = await import('@/app/currentOwner')
+    setCurrentOwner('a')
+    let finish!: (blob: Blob) => void
+    getMediaFn.mockImplementationOnce(() => new Promise<Blob>((resolve) => { finish = resolve }))
+    const first = mod.acquireMediaUrl('same-ref')
+    setCurrentOwner('b')
+    const second = await mod.acquireMediaUrl('same-ref')
+    finish(blobOf('audio/webm'))
+    expect(await first).toBeNull()
+    expect(second?.mime).toBe('image/jpeg')
+    expect(getMediaFn).toHaveBeenCalledTimes(2)
+    second?.release()
+  })
+
+  it('does not publish bytes invalidated during an in-flight read', async () => {
+    let finish!: (blob: Blob) => void
+    getMediaFn.mockImplementationOnce(() => new Promise<Blob>((resolve) => { finish = resolve }))
+    const first = mod.acquireMediaUrl('changed-while-loading')
+    mod.invalidateMediaUrl('changed-while-loading')
+    const restored = await mod.acquireMediaUrl('changed-while-loading')
+    expect(restored?.mime).toBe('image/jpeg')
+    finish(blobOf('audio/webm'))
+    expect(await first).toBeNull()
+    expect((await mod.acquireMediaUrl('changed-while-loading'))?.url).toBe(restored?.url)
+  })
+
   it('同一 ref 并发 acquire 只读一次存储，返回同一 url', async () => {
     const [a, b] = await Promise.all([mod.acquireMediaUrl('r1'), mod.acquireMediaUrl('r1')])
     expect(getMediaFn).toHaveBeenCalledTimes(1)
@@ -40,13 +90,13 @@ describe('mediaCache：媒体 URL 缓存', () => {
     expect(second!.url).toBe(first!.url)
   })
 
-  it('无 blob（seed）→ 返回 null 且缓存：二次 acquire 不再读存储', async () => {
+  it('missing blobs are checked again on the next acquire', async () => {
     getMediaFn.mockResolvedValue(undefined)
     const a = await mod.acquireMediaUrl('r-seed')
     const b = await mod.acquireMediaUrl('r-seed')
     expect(a).toBeNull()
     expect(b).toBeNull()
-    expect(getMediaFn).toHaveBeenCalledTimes(1)
+    expect(getMediaFn).toHaveBeenCalledTimes(2)
   })
 
   it('超容时淘汰最旧的零引用条目并 revokeObjectURL', async () => {

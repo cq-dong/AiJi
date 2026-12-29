@@ -31,7 +31,7 @@ interface EntryRowProps {
 export function EntryRow({ entry, ai, category }: EntryRowProps) {
   const navigate = useNavigate()
   const t = useT()
-  const title = ai?.titleSuggestion || firstText(entry.parts) || t('categories.entry.untitled')
+  const title = entry.title || ai?.titleSuggestion || firstText(entry.parts) || t('categories.entry.untitled')
   const preview = firstText(entry.parts)
   const bar = category?.accent ? BAR[category.accent] : 'bg-t3'
   const tone = category?.accent ? CHIP_TONE[category.accent] : 'default'

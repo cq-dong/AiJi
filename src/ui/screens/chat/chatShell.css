@@ -1,0 +1,80 @@
+.chat-shell {
+  background: rgb(var(--c-card) / 0.48);
+  color: rgb(var(--c-ink));
+  overflow-wrap: anywhere;
+}
+
+.chat-shell :where(button, input, textarea, [tabindex]):focus-visible {
+  outline: 2px solid rgb(var(--c-pri));
+  outline-offset: -2px;
+}
+
+.chat-shell .chat-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  transition: background-color 150ms, transform 150ms;
+}
+
+.chat-icon:disabled { opacity: 0.38; }
+.chat-icon:enabled:active { transform: scale(0.92); }
+
+@media (hover: hover) {
+  .chat-icon:enabled:hover { background-color: rgb(var(--c-priS)); }
+}
+
+.chat-print {
+  background: #fff4e2 url('/print/coast.webp') center / cover;
+  color: #163354;
+  aspect-ratio: 3 / 1;
+  min-height: 108px;
+  max-height: 155px;
+  padding-inline-start: 5.5%;
+}
+
+.dark .chat-print {
+  color: white;
+  background: linear-gradient(90deg, #09122be6, transparent),
+    #0a142d url('/print/night.webp') center 83% / cover;
+}
+
+.chat-shell .chat-input {
+  /* 透明边框不随内容滚动。五行后，文本不会滚进圆角的上下留白。 */
+  line-height: 24px;
+  padding: 0 16px;
+  border-block: 10px solid transparent;
+  min-height: 44px;
+  max-height: 140px;
+  border-radius: 22px;
+  field-sizing: content;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.chat-shell .chat-input:focus {
+  outline: 2px solid rgb(var(--c-pri) / 0.5);
+  outline-offset: -2px;
+}
+
+.chat-shell .chat-scroll {
+  overscroll-behavior-y: contain;
+  overflow-anchor: none;
+}
+
+.chat-shell input[type='datetime-local'] {
+  appearance: none;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-print:lang(en) {
+  padding-bottom: 12px;
+}
+
+.chat-print:lang(en) h2 {
+  font-size: clamp(18px, 5.2vw, 24px);
+  max-width: 55%;
+}

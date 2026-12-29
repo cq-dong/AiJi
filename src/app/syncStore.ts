@@ -7,6 +7,8 @@ interface SyncUiState {
   syncing: boolean // 一轮 flush/pull 进行中
   phase: 'idle' | 'push' | 'pull' // 当前轮进行到哪步（同步中才有意义）
   lastSyncAt: string | null
+  pendingMediaUploads: number
+  pendingMediaDownloads: number
   pendingCount: number // outbox 待推条数
   migrating: boolean
   migrationTotal: number
@@ -22,6 +24,8 @@ export const useSyncStore = create<SyncUiState>(() => ({
   syncing: false,
   phase: 'idle',
   lastSyncAt: null,
+  pendingMediaUploads: 0,
+  pendingMediaDownloads: 0,
   pendingCount: 0,
   migrating: false,
   migrationTotal: 0,

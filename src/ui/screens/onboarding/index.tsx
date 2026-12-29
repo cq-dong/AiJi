@@ -1,7 +1,8 @@
+import { DEFAULT_AI_MODEL, DEFAULT_AI_URL } from '@/domain/aiModel'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Mic, ShieldCheck, Sparkles } from 'lucide-react'
-import { AnimatePresence, motion } from 'framer-motion'
+import { ChevronLeft, Mic, ShieldCheck, Sparkles } from 'lucide-react'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { Button } from '@/ui/components'
 import { useUiStore } from '@/app/store'
 import { importSampleData } from '@/adapters/dexieStorage'
@@ -9,6 +10,7 @@ import { useT } from '@/app/i18n/useT'
 import { detectLang } from '@/app/currentLang'
 import { deviceOnboarded } from '@/app/onboardedFlag'
 import { FeatureSlide } from './slides'
+import { PrintBrand } from './PrintBrand'
 
 // Batch 9（2026-07-24）：营销轮播重做——原「欢迎+3 行特性」太单薄，用户看不懂 App 干嘛。
 // 现 5 步：欢迎(定位+mini 特性) → 捕捉 → AI 整理 → 找回/提醒（各带产品 mock 插画）→
@@ -23,26 +25,22 @@ const stepVariants = {
   exit: (dir: number) => ({ opacity: 0, x: dir * -48 }),
 }
 
-// m2 修复：欢迎副标语在 390px 视口末字（「理」）寡行。把破折号后的尾段包成
-// whitespace-nowrap，让换行发生在破折号处而非尾段内部。zh 用「——」、en 用「 — 」；
-// 分隔符不匹配时原样渲染（安全降级）。
+// 中文在破折号后另起一行，避免「理」单字成行。英文按实际可用宽度换行。
 function WelcomeSub({ text }: { text: string }) {
-  for (const sep of ['——', ' — ']) {
-    const idx = text.indexOf(sep)
-    if (idx > 0) {
-      return (
-        <>
-          {text.slice(0, idx + sep.length)}
-          <span className="whitespace-nowrap">{text.slice(idx + sep.length)}</span>
-        </>
-      )
-    }
-  }
-  return <>{text}</>
+  const sep = '——'
+  const idx = text.indexOf(sep)
+  if (idx < 1) return <>{text}</>
+  return (
+    <>
+      {text.slice(0, idx + sep.length)}
+      <span className="block">{text.slice(idx + sep.length)}</span>
+    </>
+  )
 }
 
 export default function Onboarding() {
   const navigate = useNavigate()
+  const reduce = useReducedMotion()
   const t = useT()
   const lang = useUiStore((s) => s.settings.language) ?? detectLang()
   const [step, setStep] = useState(0)
@@ -54,7 +52,7 @@ export default function Onboarding() {
   const [sampleImported, setSampleImported] = useState(false)
   const [importing, setImporting] = useState(false)
 
-  // 首启语言分段控件：点击即写 settings.language，store 同步 currentLang + useT 重渲。
+  // 首启语言选择：点击即写 settings.language，store 同步 currentLang + useT 重渲。
   const setLang = (next: 'zh' | 'en') => useUiStore.getState().setSettings({ language: next })
 
   // 欢迎页 mini 特性（icon + 短语，随语言切换）。
@@ -111,8 +109,8 @@ export default function Onboarding() {
     const key = apiKey.trim()
     if (key) {
       useUiStore.getState().setLlmConfig(
-        'https://api.deepseek.com/v1/chat/completions',
-        'deepseek-v4-flash',
+        DEFAULT_AI_URL,
+        DEFAULT_AI_MODEL,
         key,
       )
     }
@@ -126,9 +124,50 @@ export default function Onboarding() {
   const isLast = step === STEP_SETUP
 
   return (
-    <div className="flex min-h-full flex-col px-4 pb-4 pt-6">
-      {/* 步内容：方向感知滑切（mode="wait" 先出后进，防两步重叠错位） */}
-      <div className="flex-1">
+    <div className="mx-auto flex min-h-full max-w-[480px] flex-col overflow-x-clip px-4 pb-3 text-ink">
+      <div className="flex min-h-11 items-center justify-between pb-1 text-[14px] text-t2">
+        {step === 0 ? (
+          <div role="group" className="-ml-2 flex items-center">
+            <button
+              type="button"
+              onClick={() => setLang('zh')}
+              aria-pressed={lang === 'zh'}
+              className="h-11 min-w-11 px-2 aria-pressed:font-semibold aria-pressed:text-pri"
+            >
+              {t('onboarding.lang.zh')}
+            </button>
+            <span aria-hidden className="h-3 w-px bg-t3/40" />
+            <button
+              type="button"
+              onClick={() => setLang('en')}
+              aria-pressed={lang === 'en'}
+              className="h-11 px-3 aria-pressed:font-semibold aria-pressed:text-pri"
+            >
+              {t('onboarding.lang.en')}
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => goTo(step - 1)}
+            className="-ml-1 flex h-11 items-center gap-1 pr-3 active:text-pri"
+          >
+            <ChevronLeft size={18} aria-hidden />
+            {t('onboarding.step.back')}
+          </button>
+        )}
+        {!isLast && (
+          <button
+            type="button"
+            onClick={() => goTo(STEP_SETUP)}
+            className="-mr-2 h-11 min-w-11 px-2 active:text-pri"
+          >
+            {t('onboarding.step.skip')}
+          </button>
+        )}
+      </div>
+
+      <div className="flex flex-auto flex-col">
         <AnimatePresence mode="wait" custom={dir} initial={false}>
           <motion.div
             key={step}
@@ -137,66 +176,32 @@ export default function Onboarding() {
             initial="enter"
             animate="center"
             exit="exit"
-            transition={{ duration: 0.24, ease: 'easeOut' }}
-            className="h-full"
+            transition={{ duration: reduce ? 0 : 0.24, ease: 'easeOut' }}
+            className="flex flex-auto flex-col"
           >
             {step === 0 && (
-              <div className="flex h-full flex-col">
-                {/* 首启语言选择控件 */}
-                <div className="flex justify-center">
-                  <div className="flex w-[176px] items-center rounded-chip bg-priS p-1" role="group">
-                    <button
-                      type="button"
-                      onClick={() => setLang('zh')}
-                      aria-pressed={lang === 'zh'}
-                      className={`flex-1 rounded-chip py-1 text-center text-[12px] font-medium transition duration-base ease-out ${
-                        lang === 'zh' ? 'bg-pri text-white shadow-sm' : 'text-t2'
-                      }`}
-                    >
-                      {t('onboarding.lang.zh')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLang('en')}
-                      aria-pressed={lang === 'en'}
-                      className={`flex-1 rounded-chip py-1 text-center text-[12px] font-medium transition duration-base ease-out ${
-                        lang === 'en' ? 'bg-pri text-white shadow-sm' : 'text-t2'
-                      }`}
-                    >
-                      {t('onboarding.lang.en')}
-                    </button>
-                  </div>
-                </div>
-
-                {/* 品牌 + 定位 */}
-                <div className="flex flex-1 flex-col items-center justify-center text-center">
-                  <div className="flex h-24 w-24 items-center justify-center rounded-screen bg-gradient-to-b from-priS to-priS/40 text-[52px] font-bold text-pri shadow-glowPriSm ring-1 ring-pri/10 animate-scale-in">
-                    {t('onboarding.brandMark')}
-                  </div>
-                  <h1 className="mt-5 text-[32px] font-bold text-ink">AiJi</h1>
-                  <p className="mt-1.5 text-[15px] font-medium text-ink">{t('onboarding.tagline')}</p>
-                  <p className="mx-auto mt-2 max-w-[280px] text-[12px] leading-relaxed text-t3">
+              <>
+                {/* 书名排在天空留白区，下方为海平线和帆船留出画幅。 */}
+                <div className="my-auto flex max-h-[min(124vw,540px)] flex-auto flex-col justify-center rounded-card bg-card bg-[url('/print/sail.webp')] bg-cover bg-bottom bg-no-repeat px-[7%] pb-[41%] pt-4 dark:bg-[url('/print/night.webp')] dark:bg-[position:center_35%]">
+                  <PrintBrand glyph={t('onboarding.brandMark')} />
+                  <p className="font-print mt-[clamp(16px,3vh,32px)] text-balance text-[clamp(20px,6.15vw,28px)] leading-snug">
+                    {t('onboarding.tagline')}
+                  </p>
+                  <p className="mt-2 text-balance text-[clamp(13px,3.6vw,16px)] leading-relaxed text-t2">
                     <WelcomeSub text={t('onboarding.welcomeSub')} />
                   </p>
-                  <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-                    {MINI_FEATURES.map((f, i) => (
-                      <span
-                        key={f.label}
-                        className="flex items-center gap-1.5 rounded-chip border border-brd bg-card px-2.5 py-1.5 text-[11px] font-medium text-t2 shadow-card animate-fade-in-up"
-                        style={{ animationDelay: `${200 + i * 90}ms` }}
-                      >
-                        <f.icon size={12} className="text-pri" />
-                        {f.label}
-                      </span>
-                    ))}
-                  </div>
                 </div>
-
-                {/* D12: 免责声明（首屏可见） */}
-                <p className="pb-2 text-center text-[10px] leading-relaxed text-t3">
-                  {t('onboarding.disclaimer')}
-                </p>
-              </div>
+                <ul className={`grid gap-1 pt-[clamp(14px,2.8vh,28px)] text-center text-[clamp(12px,3.4vw,14px)] font-medium ${
+                  lang === 'zh' ? 'grid-cols-[0.88fr_1fr_1.12fr]' : 'grid-cols-[1fr_1.2fr_0.85fr]'
+                }`}>
+                  {MINI_FEATURES.map((f) => (
+                    <li key={f.label} className="flex flex-col items-center gap-2 text-balance">
+                      <f.icon size={23} strokeWidth={1.7} className="text-pri" aria-hidden />
+                      {f.label}
+                    </li>
+                  ))}
+                </ul>
+              </>
             )}
 
             {step === 1 && (
@@ -222,49 +227,49 @@ export default function Onboarding() {
             )}
 
             {step === STEP_SETUP && (
-              <div className="pt-6">
-                {/* BYOK */}
-                <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-t3">
+              <div className="py-4">
+                <label htmlFor="onboarding-key" className="font-print text-[22px]">
                   {t('onboarding.byok.label')}
                 </label>
                 <input
+                  id="onboarding-key"
                   type="password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder={t('onboarding.byok.placeholder')}
-                  className="mt-1 h-11 w-full cursor-text rounded-btn border border-brd/80 bg-card px-3 text-[13px] text-ink shadow-card placeholder:text-t3 transition-all duration-base ease-out focus:border-pri/50 focus:shadow-glowPriSm focus:outline-none focus-visible:ring-2 focus-visible:ring-pri/20 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                  className="mt-3 h-12 w-full scroll-my-4 rounded-btn border border-brd bg-card px-3 text-base placeholder:text-[13px] placeholder:text-t2 focus:border-pri focus:outline-none focus:ring-2 focus:ring-pri/15"
                 />
-                <p className="mt-1.5 text-[11px] leading-relaxed text-t3">{t('onboarding.byok.hint')}</p>
+                <p className="mb-6 mt-2 text-[13px] leading-relaxed text-t2">{t('onboarding.byok.hint')}</p>
 
-                {/* permission */}
-                <div className="mt-4 flex items-center justify-between rounded-card border border-brd/80 bg-card p-3 shadow-card">
+                <div className="flex items-center justify-between gap-3 border-y border-brd py-5">
                   <div>
-                    <p className="text-[13px] font-medium text-ink">{t('onboarding.permission.title')}</p>
-                    <p className="mt-0.5 text-[11px] text-t3">{t('onboarding.permission.desc')}</p>
+                    <p className="text-[15px] font-medium">{t('onboarding.permission.title')}</p>
+                    <p className="mt-1 text-[13px] text-t2">{t('onboarding.permission.desc')}</p>
                     {permDenied && (
-                      <p className="mt-1 text-[11px] leading-relaxed text-catFail">
+                      <p className="mt-1 text-[12px] leading-relaxed text-catFail" role="alert">
                         {t('onboarding.permission.denied')}
                       </p>
                     )}
                   </div>
                   <Button
                     size="sm"
-                    variant={permGranted ? 'secondary' : 'primary'}
+                    variant={permGranted ? 'ghost' : 'secondary'}
+                    className="h-auto min-h-11 max-w-[42%] shrink-0 px-3 py-2 text-[13px] text-pri shadow-none"
                     onClick={requestPermission}
                   >
                     {permGranted ? t('onboarding.permission.granted') : t('onboarding.permission.request')}
                   </Button>
                 </div>
 
-                {/* D9: 示例数据导入（可选） */}
-                <div className="mt-3 flex items-center justify-between rounded-card border border-brd/80 bg-card p-3 shadow-card">
+                <div className="flex items-center justify-between gap-3 border-b border-brd py-5">
                   <div>
-                    <p className="text-[13px] font-medium text-ink">{t('onboarding.sample.title')}</p>
-                    <p className="mt-0.5 text-[11px] text-t3">{t('onboarding.sample.desc')}</p>
+                    <p className="text-[15px] font-medium">{t('onboarding.sample.title')}</p>
+                    <p className="mt-1 text-[13px] text-t2">{t('onboarding.sample.desc')}</p>
                   </div>
                   <Button
                     size="sm"
-                    variant={sampleImported ? 'secondary' : 'primary'}
+                    variant={sampleImported ? 'ghost' : 'secondary'}
+                    className="h-auto min-h-11 min-w-[78px] shrink-0 px-3 py-2 text-[13px] text-pri shadow-none"
                     disabled={importing}
                     onClick={() => void handleImportSample()}
                   >
@@ -281,50 +286,35 @@ export default function Onboarding() {
         </AnimatePresence>
       </div>
 
-      {/* 底部：进度点 + 导航行 */}
-      <div className="mt-auto pt-6">
-        <div className="flex items-center justify-center gap-2 pb-4">
-          {Array.from({ length: STEP_COUNT }, (_, i) => (
-            <button
-              key={i}
-              type="button"
-              onClick={() => goTo(i)}
-              aria-label={t('onboarding.aria.stepDot', { n: i + 1 })}
-              aria-current={i === step ? 'step' : undefined}
-              className={`h-2 cursor-pointer rounded-full transition-all duration-base ease-out ${
-                i === step ? 'w-5 bg-pri' : 'w-2 bg-brd hover:bg-t3/40'
-              }`}
-            />
-          ))}
-        </div>
-        <div className="flex items-center gap-3">
-          <Button
-            variant="secondary"
-            size="lg"
-            onClick={() => goTo(step - 1)}
-            className={step === 0 ? 'invisible' : ''}
-          >
-            {t('onboarding.step.back')}
-          </Button>
-          <Button
-            variant="primary"
-            size="lg"
-            className="flex-1"
-            onClick={() => (isLast ? void onStart() : goTo(step + 1))}
-          >
-            {isLast ? t('onboarding.start') : t('onboarding.step.next')}
-          </Button>
-        </div>
-        {!isLast && (
+      <div className="flex items-center justify-center">
+        {Array.from({ length: STEP_COUNT }, (_, i) => (
           <button
+            key={i}
             type="button"
-            onClick={() => goTo(STEP_SETUP)}
-            className="mt-3 w-full cursor-pointer py-1 text-center text-[12px] font-medium text-t3 transition duration-base ease-out hover:text-t2 active:scale-[0.98]"
+            onClick={() => goTo(i)}
+            aria-label={t('onboarding.aria.stepDot', { n: i + 1 })}
+            aria-current={i === step ? 'step' : undefined}
+            className="grid h-[clamp(36px,5.3vh,44px)] w-7 place-items-center"
           >
-            {t('onboarding.step.skip')}
+            <span className={`h-1.5 rounded-full transition-all duration-base ${
+              i === step ? 'w-5 bg-pri' : 'w-1.5 bg-t3/40'
+            }`} />
           </button>
-        )}
+        ))}
       </div>
+      <Button
+        variant="primary"
+        size="lg"
+        className="h-12 w-full shrink-0 text-[16px] font-semibold !shadow-none focus-visible:outline focus-visible:outline-offset-2 focus-visible:outline-pri"
+        onClick={() => (isLast ? void onStart() : goTo(step + 1))}
+      >
+        {isLast ? t('onboarding.start') : t('onboarding.step.next')}
+      </Button>
+      {step === 0 && (
+        <p className="mt-2 text-balance text-center text-[11px] leading-4 text-t2">
+          {t('onboarding.disclaimer')}
+        </p>
+      )}
     </div>
   )
 }

@@ -1,38 +1,50 @@
-@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* 本地宋体用于封面与摘句。常用汉字子集，生僻字回落到系统字体。 */
+@font-face {
+  font-family: "AiJi Print";
+  src: url("/print/noto-serif-sc.woff2") format("woff2");
+  font-display: swap;
+  font-weight: 550;
+}
+.font-print {
+  font-family: "AiJi Print", "Songti SC", "Noto Serif CJK SC", serif;
+  font-weight: 550;
+}
 
 /* A1: 主题色 token（tailwind 颜色引用 rgb(var(--c-*) / <alpha>)）。
    :root 浅色 / .dark 深色。App.tsx 按 settings.theme 在 documentElement 上 toggle .dark。 */
 :root {
   color-scheme: light;
-  --c-page: 247 247 250; /* #f7f7fa */
-  --c-card: 255 255 255; /* #fff */
-  --c-ink: 20 20 26; /* #14141a */
-  --c-t2: 107 107 117; /* #6b6b75 */
-  --c-t3: 154 154 165; /* #9a9aa5 */
-  --c-pri: 79 70 229; /* #4f46e5 */
-  --c-priS: 238 237 253; /* #eeedfd */
-  --c-brd: 236 236 239; /* #ececef */
-  --aji-shadow: 20 20 26; /* 浅色：深墨落影 */
+  --folio-paper: #fffefa;
+  --c-page: 245 247 250;
+  --c-card: 255 255 255;
+  --c-ink: 21 38 62;
+  --c-t2: 79 98 121;
+  --c-t3: 104 120 141;
+  --c-pri: 27 83 169;
+  --c-priS: 229 239 253;
+  --c-brd: 225 231 239;
+  --aji-shadow: 27 54 88;
   /* D1/D2: 安全区 fallback。Android 原生（MainActivity）注入真实 systemBars insets 覆盖此值；
      PWA 浏览器 env(safe-area-inset-*) 不被 Android WebView 支持（iOS WebKit 特性），
      PWA 无系统状态栏 → fallback 0 还原 390×844 原型视感。 */
-  --safe-top: 0px;
-  --safe-bottom: 0px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 .dark {
   color-scheme: dark;
-  --c-page: 17 17 21;
-  --c-card: 27 27 33;
-  --c-ink: 240 240 245;
-  --c-t2: 161 161 170;
-  --c-t3: 120 120 132;
-  --c-pri: 129 122 245;
-  --c-priS: 41 39 71;
-  --c-brd: 43 43 51;
+  --folio-paper: #131f30;
+  --c-page: 12 21 36;
+  --c-card: 23 35 53;
+  --c-ink: 241 245 252;
+  --c-t2: 187 201 220;
+  --c-t3: 147 166 191;
+  --c-pri: 145 190 255;
+  --c-priS: 32 56 91;
+  --c-brd: 44 60 83;
   --aji-shadow: 0 0 0; /* 深色：纯黑落影 */
 }
 
@@ -123,3 +135,5 @@
     max-width: 480px;
   }
 }
+
+.folio-page { background: var(--folio-paper); color: rgb(var(--c-ink)); }

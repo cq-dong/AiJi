@@ -1,6 +1,6 @@
 // P-D 主动触达 · CompanionCard（spec §4）：home 顶部、问候语区之下。
 // 一张卡两种形态（LLM 问候 / 模板兜底）——骨架一致，文本不同，组件不感知来源。
-// bg-priS 底 + 圆形 pri 底白字头像 + 13px 一句文本 + 右侧 × 关闭；
+// 问候和周回顾沿用时间线纸面，不另加卡片底色。
 // fade-in 入场（framer-motion），无自动消失；点卡片跳 /chat，× 只 dismiss 不跳。
 // P-F 周回顾（2026-10-04）：weekly prop 存在时整卡切「上周回顾」变体——
 // 日历图标 + 标题 + 摘要 line-clamp-2 截断 + CTA 行；点卡体 onOpen（调用方跳 /summary
@@ -9,7 +9,6 @@
 
 import { motion } from 'framer-motion'
 import { CalendarRange, X } from 'lucide-react'
-import { cn } from '@/ui/components'
 import { useT } from '@/app/i18n/useT'
 
 // P-F 周回顾变体契约（pf-store home/index.tsx 调用方管 seen key + 跳转）：
@@ -44,32 +43,19 @@ export function CompanionCard({ text, onOpenChat, onDismiss, weekly }: Companion
       aria-label={weekly ? t('home.weeklyReview.title') : t('home.companion.aria')}
       onClick={handleOpen}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
           handleOpen()
         }
       }}
-      className={cn(
-        'flex w-full cursor-pointer items-center gap-3 rounded-card bg-priS px-3.5 py-3',
-        'ring-1 ring-pri/10',
-      )}
+      className="flex w-full cursor-pointer items-center gap-3 text-pri"
     >
       {weekly ? (
         // 周回顾：日历图标占位（沿用问候头像的圆形 pri 底白字壳）。
-        <div
-          aria-hidden="true"
-          className="flex size-9 shrink-0 items-center justify-center rounded-full bg-pri shadow-glowPriSm"
-        >
-          <CalendarRange size={16} strokeWidth={2.2} className="text-white" />
-        </div>
+        <CalendarRange size={17} strokeWidth={1.7} aria-hidden className="shrink-0" />
       ) : (
-        /* 伙伴头像占位：圆形 pri 底白字（spec §4）。 */
-        <div
-          aria-hidden="true"
-          className="flex size-9 shrink-0 items-center justify-center rounded-full bg-pri shadow-glowPriSm"
-        >
-          <span className="text-[13px] font-medium text-white">{t('home.companion.avatar')}</span>
-        </div>
+        <span aria-hidden className="font-print text-[16px]">{t('home.companion.avatar')}</span>
       )}
       {weekly ? (
         <div className="min-w-0 flex-1">
@@ -87,7 +73,7 @@ export function CompanionCard({ text, onOpenChat, onDismiss, weekly }: Companion
           e.stopPropagation() // × 只 dismiss，不触发卡片跳转（/chat 或 /summary）
           handleDismiss()
         }}
-        className="flex size-7 shrink-0 items-center justify-center rounded-full text-t3 transition-colors hover:bg-pri/10 hover:text-t2"
+        className="flex size-11 shrink-0 items-center justify-end text-t3 hover:text-t2"
       >
         <X size={15} />
       </button>

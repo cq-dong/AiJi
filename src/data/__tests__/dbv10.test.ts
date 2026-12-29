@@ -4,6 +4,7 @@ import 'fake-indexeddb/auto'
 import { describe, expect, it, beforeEach, vi } from 'vitest'
 import Dexie from 'dexie'
 import { db } from '@/data/db'
+import type { Conversation, Entry, Memory } from '@/domain/types'
 
 // 把 seed 模块 mock 成空——ensureSeeded 在 DEV 下会跑，空数组 bulkPut 是 no-op，不污染 schema 测试。
 vi.mock('@/data/seed', () => ({
@@ -52,12 +53,12 @@ describe('db v9→v10 迁移', () => {
     const v9 = new Dexie('aiji')
     v9.version(9).stores(V9_STORES)
     await v9.open()
-    await v9.entries.put({
+    await v9.table<Entry, string>('entries').put({
       id: 'e1', ownerId: 'local', createdAt: '2026-10-01T08:00:00+08:00',
       updatedAt: '2026-10-01T08:00:00+08:00', status: 'ready', parts: [],
     })
-    await v9.conversations.put({ id: 'c1', ownerId: 'local', messages: [], updatedAt: '2026-10-01' })
-    await v9.memories.put({ id: 'm1', ownerId: 'local', content: 'x', enabled: true, createdAt: 't', updatedAt: 't' })
+    await v9.table<Conversation, string>('conversations').put({ id: 'c1', ownerId: 'local', messages: [], updatedAt: '2026-10-01' })
+    await v9.table<Memory, string>('memories').put({ id: 'm1', ownerId: 'local', content: 'x', enabled: true, createdAt: 't', updatedAt: 't' })
     v9.close()
 
     // 2. 用真实 db（声明到 v10）打开 → 升级，v9 数据应原样保留

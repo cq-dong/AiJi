@@ -24,6 +24,8 @@ export const detail = {
   'detail.category': 'Category',
   'detail.tags': 'Tags',
   'detail.title': 'Title',
+  'detail.aiSuggestedTitle': 'AI-suggested title',
+  'detail.saveFailed': 'Could not save. Your edits are still here. Try again.',
   'detail.summary': 'Summary',
   'detail.reprocess': 'Reprocess',
   // AiPanel: multimodal understanding sub-card labels (own section, no longer appended to summary)
@@ -34,7 +36,8 @@ export const detail = {
   'detail.processingHint': 'Categorizing · transcribed',
   'detail.processingHint2': 'Category / tags / facets emerge via AI',
   // AiPanel: FailedBody
-  'detail.fail.noKey': 'AI model key not configured. Set it under Settings → AI model and retry',
+  'detail.fail.noKey': 'Add an API key in Settings → Models and services → Text and image model, then retry.',
+  'detail.fail.image': 'Your entry is saved, but the image or video frame could not be read. Retry or check that your model supports images in Settings → Models and services.',
   'detail.fail.emptyText': 'No usable text in entry. Tap Manual edit to add transcript, then retry',
   'detail.fail.reason': 'Reason: {error}',
   'detail.fail.network': 'Network or model error. Original entry saved.',
@@ -44,15 +47,15 @@ export const detail = {
   'detail.noAiResult': 'No AI result yet',
   // Upload line (PRD trust pack t1 privacy labeling): renders recorded fact modelUsed only.
   'detail.uploadLine': 'Text & transcripts sent to {model}',
-  'detail.uploadMediaSuffix': '; media went to the STT/VLM provider configured at processing time',
+  'detail.uploadMediaSuffix': '. Audio uses the transcription service. Images and video frames use the AI model configured at processing time.',
 
   // PartView: media unavailable (sample) + aria
   'detail.aria.zoomImage': 'Zoom image',
-  'detail.audioUnavailable': 'Audio unavailable (sample)',
+  'detail.audioUnavailable': 'Audio temporarily unavailable',
   'detail.aria.pause': 'Pause',
   'detail.aria.play': 'Play',
-  'detail.imageUnavailable': 'Image unavailable (sample)',
-  'detail.videoUnavailable': 'Video unavailable (sample)',
+  'detail.imageUnavailable': 'Image temporarily unavailable',
+  'detail.videoUnavailable': 'Video temporarily unavailable',
   'detail.locationNone': 'Location: not recorded (enable in settings)',
 
   // index.tsx
@@ -109,4 +112,19 @@ export const detail = {
   'detail.viewRecord': 'Record',
   'detail.viewSource': 'Source',
   'detail.reminderSet': 'Reminder set',
+  'detail.deleteFailed': 'Could not delete this entry. It is still saved; please retry.',
+  'detail.partChanged': 'This part has changed. Your edits are kept; copy them before reopening the editor.',
+  'detail.aiLoadFailed': 'Could not load the AI result. Please retry.',
+  'detail.reprocessFailed': 'Processing did not finish. Your original entry is still saved; please retry.',
+  'detail.deleting': 'Deleting…',
+  'detail.playFailed': 'Could not play this audio. Please retry.',
+  'detail.editConflict': 'This entry changed elsewhere. Your edits are kept; copy them before reopening the editor.',
+  'detail.saving': 'Saving…',
+  'detail.editDraftRecovered': 'Unsaved edits have been restored.',
+  'detail.editDraftNotice': 'Closing keeps your edits. Cancel discards them.',
+  'detail.editDraftStorageFailed': 'Could not save a recovery copy. Refreshing or leaving may lose your edits. Save the entry or copy the text first.',
+  'detail.editDraftReadFailed': 'Could not read the previous edit copy. Please try again later.',
+  'detail.editDraftCleanupFailed': 'The entry is saved, but its recovery copy could not be cleared. It may appear again when reopened.',
+  'detail.editDraftDiscardFailed': 'Could not clear the recovery copy. Your edits are kept; please retry.',
+  'detail.deletePartFailed': 'Could not delete this part. It is still saved; please retry.',
 }

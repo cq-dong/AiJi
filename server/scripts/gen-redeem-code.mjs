@@ -19,6 +19,12 @@ if (!(planId in DURATION)) {
   console.error(`--plan must be monthly|yearly, got ${planId}`)
   process.exit(1)
 }
+// --days 覆盖档位默认时长（如 monthly + 60 = 两个月会员）；服务端按 duration_days 生效。
+const days = args.days ? Number(args.days) : DURATION[planId]
+if (!Number.isInteger(days) || days <= 0) {
+  console.error(`--days must be a positive integer, got ${args.days}`)
+  process.exit(1)
+}
 
 // cwd=server（DB 同 db/index.ts 的 resolve(process.cwd(),'data/aiji.db')）。
 const db = new Database(resolve(process.cwd(), 'data/aiji.db'))
@@ -35,6 +41,14 @@ function genCode() {
   const seg = () => randomBytes(2).toString('hex').toUpperCase()
   return `AIJI-${seg()}-${seg()}-${seg()}`
 }
+const exists = db.prepare(`SELECT 1 FROM redeem_codes WHERE code = ?`)
+function uniqueCode() {
+  for (let i = 0; i < 20; i++) {
+    const code = genCode()
+    if (!exists.get(code)) return code
+  }
+  throw new Error('failed to generate a unique redeem code')
+}
 
 const now = new Date().toISOString()
 const expiresAt = expiresDays ? new Date(Date.now() + expiresDays * 86400_000).toISOString() : null
@@ -43,9 +57,9 @@ const insert = db.prepare(
 )
 const codes = []
 for (let i = 0; i < count; i++) {
-  const code = genCode()
-  insert.run(code, planId, DURATION[planId], maxUses, expiresAt, note, now)
+  const code = uniqueCode()
+  insert.run(code, planId, days, maxUses, expiresAt, note, now)
   codes.push(code)
 }
-console.log(`生成 ${count} 个 ${planId} 兑换码（${DURATION[planId]} 天, 单码 ${maxUses} 次${expiresAt ? ', 码有效期至 ' + expiresAt : ''}）:`)
+console.log(`生成 ${count} 个 ${planId} 兑换码（${days} 天, 单码 ${maxUses} 次${expiresAt ? ', 码有效期至 ' + expiresAt : ''}）:`)
 codes.forEach((c) => console.log('  ' + c))

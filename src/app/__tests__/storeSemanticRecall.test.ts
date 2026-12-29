@@ -1,8 +1,8 @@
-// P-B（2026-10-03 spec §1）store 语义召回集成测试：
-// 语义臂合并进 cites / embed 缺席·抛错防回归（与纯关键词逐字节一致）/ 问句向量 LRU /
-// 惰性回填每轮 ≤20 / processEntry 成功后增量嵌。
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+// 直接验证查询取消与向量有效性，并通过 store 覆盖合并、降级、缓存、回填和增量嵌入。
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import type { ChatAnswer, ChatCite, ChatQuery, Conversation, Entry, EntryAi, EntryEmbedding } from '@/domain/types'
+
+type Embed = (texts: string[], signal?: AbortSignal) => Promise<number[][] | null>
 
 const mocks = vi.hoisted(() => ({
   parseChatIntent: vi.fn(),
@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   classify: vi.fn(),
   aggregate: vi.fn(),
   // null = di.llm 无 embed 方法（builtin 路径）——getter 透传，模拟方法缺席。
-  embedFn: null as ((texts: string[]) => Promise<number[][] | null>) | null,
+  embedFn: null as Embed | null,
   listEmbeddings: vi.fn(),
   saveEmbedding: vi.fn(),
   getSettings: vi.fn(),
@@ -35,6 +35,7 @@ vi.mock('@/app/di', () => ({
       },
     },
     storage: {
+      noteTransaction: async (work: () => Promise<unknown>) => work(),
       saveConversation: async (c: Conversation) => {
         const i = mocks.conversations.findIndex((x) => x.id === c.id)
         if (i >= 0) mocks.conversations[i] = c
@@ -85,6 +86,7 @@ vi.mock('@/data/embeddings', async (importOriginal) => {
 })
 
 import { useUiStore } from '@/app/store'
+import { withSemanticArm } from '@/app/chatHelpers'
 import { queryVectorCache } from '@/app/semanticRecall'
 import { buildEmbeddingText, textHash } from '@/data/embeddings'
 
@@ -157,17 +159,93 @@ describe('防回归：embed 缺席/失败 → 与纯关键词召回逐字节一�
   })
 })
 
+describe('withSemanticArm 查询向量', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  it.each(['超时', '父信号取消'])('%s后即使 embed 忽略取消也立即退回关键词，晚到的结果不入缓存', async (reason) => {
+    vi.useFakeTimers()
+    const parent = new AbortController()
+    const cites = [KW_CITE]
+    let finish!: (vectors: number[][]) => void
+    const pending = new Promise<number[][]>(resolve => { finish = resolve })
+    const embed = vi.fn<Embed>().mockResolvedValue(null).mockReturnValueOnce(pending)
+    mocks.embedFn = embed
+    const done = vi.fn()
+    void withSemanticArm('问句', cites, [], {}, [], [], parent.signal).then(done)
+
+    await vi.advanceTimersByTimeAsync(reason === '超时' ? 1999 : 10)
+    expect(done).not.toHaveBeenCalled()
+    const child = embed.mock.calls[0][1]
+    expect(child?.aborted).toBe(false)
+    if (reason === '父信号取消') parent.abort()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(done.mock.calls[0]?.[0]).toBe(cites)
+    expect(child?.aborted).toBe(true)
+    expect(parent.signal.aborted).toBe(reason === '父信号取消')
+    expect(vi.getTimerCount()).toBe(0)
+
+    finish([[1, 0]])
+    await vi.advanceTimersByTimeAsync(0)
+    await withSemanticArm('问句', cites, [], {})
+    expect(embed).toHaveBeenCalledTimes(2)
+    expect(mocks.listEmbeddings).not.toHaveBeenCalled()
+  })
+
+  it('父信号已取消时不发起查询', async () => {
+    const parent = new AbortController()
+    parent.abort()
+    mocks.embedFn = vi.fn().mockResolvedValue([[1, 0]])
+    const cites = [KW_CITE]
+    expect(await withSemanticArm('问句', cites, [], {}, [], [], parent.signal)).toBe(cites)
+    expect(mocks.getSettings).not.toHaveBeenCalled()
+    expect(mocks.embedFn).not.toHaveBeenCalled()
+  })
+
+  it('查询正常完成后清除超时计时器并解除父信号监听', async () => {
+    vi.useFakeTimers()
+    const parent = new AbortController()
+    const embed = vi.fn<Embed>().mockResolvedValue([[1, 0]])
+    mocks.embedFn = embed
+    await withSemanticArm('问句', [], [], {}, [], [], parent.signal)
+    expect(vi.getTimerCount()).toBe(0)
+    parent.abort()
+    expect(embed.mock.calls[0][1]?.aborted).toBe(false)
+  })
+})
+
 describe('语义臂合并', () => {
+  it('仅靠向量找到图片时仍引用图片说明，旧向量失效后按新说明回填', async () => {
+    const entry = mkEntry('photo', '当天在商店买了水。')
+    entry.parts.push({ type: 'video', ref: 'photo-1', durationSec: 0 })
+    const data: EntryAi = {
+      id: 'ai', entryId: entry.id, version: 1, category: '', tags: [], facets: {}, modelUsed: 'test',
+      createdAt: entry.createdAt, mediaDescription: { images: '金色的银杏树。' },
+    }
+    mocks.getSettings.mockResolvedValue({ embeddingModel: 'm' })
+    mocks.embedFn = vi.fn<Embed>().mockResolvedValue([[1, 0]])
+    mocks.listEmbeddings.mockResolvedValue([{
+      entryId: entry.id, ownerId: 'local', vector: [1, 0], model: 'm',
+      textHash: textHash(buildEmbeddingText(entry, data)), updatedAt: 't',
+    }])
+    const [hit] = await withSemanticArm('秋景照片', [], [entry], { photo: data }, [entry], ['秋景'])
+    expect(hit.mediaExcerpt).toEqual({ media: { ref: 'photo-1', kind: 'ai', group: 'images' }, text: '金色的银杏树。' })
+    const updated = { ...data, mediaDescription: { images: '红色的枫树。' } }
+    expect(await withSemanticArm('秋景照片', [], [entry], { photo: updated })).toEqual([])
+    await vi.waitFor(() => expect(mocks.saveEmbedding).toHaveBeenCalledWith(expect.objectContaining({
+      entryId: entry.id, textHash: textHash(buildEmbeddingText(entry, updated)),
+    })))
+  })
+
   it('语义新命中追加在关键词 cites 后（保序），trace.recalled 记录合并后列表', async () => {
+    mocks.getSettings.mockResolvedValue({ embeddingModel: 'm' })
     // 问句向量 [1,0]：e1 正交（sim=0 出局），e2 同向（sim=1 命中追加）。
     mocks.embedFn = vi.fn().mockImplementation((texts: string[]) => Promise.resolve(texts.map(() => [1, 0])))
-    mocks.listEmbeddings.mockResolvedValue([
-      { entryId: 'e1', ownerId: 'local', vector: [0, 1], model: 'm', textHash: 'x', updatedAt: 't' },
-      { entryId: 'e2', ownerId: 'local', vector: [1, 0], model: 'm', textHash: 'x', updatedAt: 't' },
-    ] as EntryEmbedding[])
-    useUiStore.setState({
-      entries: [mkEntry('e1', '关键词命中条目'), mkEntry('e2', '街角那家手冲咖啡店')],
-    })
+    const entries = [mkEntry('e1', '关键词命中条目'), mkEntry('e2', '街角那家手冲咖啡店')]
+    mocks.listEmbeddings.mockResolvedValue(entries.map((entry, i) => ({
+      entryId: entry.id, ownerId: 'local', vector: i === 0 ? [0, 1] : [1, 0],
+      model: 'm', textHash: textHash(buildEmbeddingText(entry, undefined)), updatedAt: 't',
+    })))
+    useUiStore.setState({ entries })
     await useUiStore.getState().sendMessage('我记过的那家咖啡店-sa1')
     const cites = lastAnswerCites()
     expect(cites.map((c) => c.id)).toEqual(['e1', 'e2'])
@@ -179,11 +257,33 @@ describe('语义臂合并', () => {
     expect(lastMsg.trace?.recalled?.map((r) => r.id)).toEqual(['e1', 'e2'])
   })
 
-  it('问句向量 LRU：同问（entries 签名变了绕过答案缓存）不再调 embed 问句', async () => {
+  it('同模型的过期向量不参与本轮排序，按当前正文和 AI 摘要回填', async () => {
+    const entry = mkEntry('edited', '相同正文')
+    const ai: EntryAi = {
+      id: 'ai', entryId: entry.id, version: 2, category: '', tags: [], facets: {},
+      summary: '新摘要', modelUsed: 'm', createdAt: 't',
+    }
+    mocks.getSettings.mockResolvedValue({ embeddingModel: 'm' })
+    mocks.embedFn = vi.fn().mockResolvedValue([[1, 0]])
+    mocks.listEmbeddings.mockResolvedValue([{
+      entryId: entry.id, ownerId: 'local', vector: [1, 0], model: 'm', updatedAt: 't',
+      textHash: textHash(buildEmbeddingText(entry, { ...ai, summary: '旧摘要' })),
+    }])
+    const cites = [KW_CITE]
+    const result = await withSemanticArm('问句', cites, [entry], { [entry.id]: ai })
+    expect(result).toBe(cites)
+    const text = buildEmbeddingText(entry, ai)
+    expect(mocks.embedFn).toHaveBeenCalledWith([text])
+    await vi.waitFor(() => expect(mocks.saveEmbedding).toHaveBeenCalledWith(
+      expect.objectContaining({ entryId: entry.id, textHash: textHash(text) }),
+    ))
+  })
+
+  it('问句向量 LRU：同问（entries 引用变了绕过答案缓存）不再调 embed 问句', async () => {
     mocks.embedFn = vi.fn().mockImplementation((texts: string[]) => Promise.resolve(texts.map(() => [1, 0])))
     useUiStore.setState({ entries: [mkEntry('e1', '关键词命中条目', '2026-10-01T08:00:00+08:00')] })
     await useUiStore.getState().sendMessage('同一句问题-lru1')
-    // 改 entries 签名（updatedAt）→ chatAnswerCache 失效 → 召回重跑；问句向量应命中 LRU。
+    // 替换 entries 快照使答案缓存失效，召回重跑时问句向量应命中 LRU。
     useUiStore.setState({ entries: [mkEntry('e1', '关键词命中条目', '2026-10-02T08:00:00+08:00')] })
     await useUiStore.getState().sendMessage('同一句问题-lru1')
     const questionCalls = (mocks.embedFn as ReturnType<typeof vi.fn>).mock.calls.filter(
@@ -197,7 +297,7 @@ describe('语义臂合并', () => {
     mocks.getSettings.mockResolvedValue({ embeddingModel: 'embed-a' })
     useUiStore.setState({ entries: [mkEntry('e1', '关键词命中条目', '2026-10-01T08:00:00+08:00')] })
     await useUiStore.getState().sendMessage('同一句问题-lru2')
-    // 换模型 + 改 entries 签名 → 旧模型问句向量不得命中，必须重新 embed。
+    // 换模型并替换 entries 快照，旧模型问句向量不得命中。
     mocks.getSettings.mockResolvedValue({ embeddingModel: 'embed-b' })
     useUiStore.setState({ entries: [mkEntry('e1', '关键词命中条目', '2026-10-02T08:00:00+08:00')] })
     await useUiStore.getState().sendMessage('同一句问题-lru2')
@@ -209,11 +309,16 @@ describe('语义臂合并', () => {
 })
 
 describe('惰性回填', () => {
-  it('每轮最多 20 条，本轮不等（saveEmbedding ≤20 次）', async () => {
+  it('每轮最多回填 20 条，尚未轮到回填的旧向量也不能命中', async () => {
     mocks.embedFn = vi.fn().mockImplementation((texts: string[]) => Promise.resolve(texts.map(() => [0.5, 0.5])))
     const entries = Array.from({ length: 25 }, (_, i) => mkEntry(`b${i}`, `条目内容 ${i}`))
+    mocks.listEmbeddings.mockResolvedValue([{
+      entryId: 'b24', ownerId: 'local', vector: [0.5, 0.5], model: 'text-embedding-3-small',
+      textHash: textHash('修改前的正文'), updatedAt: 't',
+    }])
     useUiStore.setState({ entries })
     await useUiStore.getState().sendMessage('触发回填-bf1')
+    expect(lastAnswerCites()).toEqual([KW_CITE])
     await vi.waitFor(() => expect(mocks.saveEmbedding).toHaveBeenCalled())
     const embedCalls = (mocks.embedFn as ReturnType<typeof vi.fn>).mock.calls
     const batchCall = embedCalls.find((c) => (c[0] as string[]).length > 1)

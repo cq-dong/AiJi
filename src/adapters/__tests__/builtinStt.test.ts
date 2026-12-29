@@ -59,6 +59,7 @@ describe('builtinStt', () => {
   it('200 但非 JSON/缺 text → throws 响应格式异常（防守卫被移除）', async () => {
     globalThis.fetch = vi.fn(async () => new Response('not json', { status: 200 })) as never
     await expect(builtinStt.transcribe('ref1')).rejects.toThrow('响应格式异常')
+    expect(consumeFn).not.toHaveBeenCalled()
     globalThis.fetch = vi.fn(async () =>
       new Response(JSON.stringify({ text: 123 }), { status: 200 })
     ) as never
@@ -98,7 +99,7 @@ describe('builtinStt', () => {
     expect(refreshFn).toHaveBeenCalledOnce()
   })
   it('refresh fails → SessionExpiredError + session cleared', async () => {
-    refreshFn.mockRejectedValueOnce(new Error('AUTH_401'))
+    refreshFn.mockRejectedValueOnce(new SessionExpiredError())
     globalThis.fetch = vi.fn(async () => new Response('', { status: 401 })) as never
     await expect(builtinStt.transcribe('ref1')).rejects.toBeInstanceOf(SessionExpiredError)
     expect(localSession.get()).toBeNull()
@@ -107,6 +108,16 @@ describe('builtinStt', () => {
     okText('ok')
     await builtinStt.transcribe('ref1')
     expect(consumeFn).toHaveBeenCalledWith('stt', 5)
+  })
+  it('uses the measured duration returned by a compatible server', async () => {
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ text: 'ok', durationSec: 47 }))) as never
+    await builtinStt.transcribe('ref1')
+    expect(consumeFn).toHaveBeenCalledWith('stt', 47)
+  })
+  it('preserves structured failure codes for localized, actionable feedback', async () => {
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ error: 'STT_TOO_LONG', message: '音频过长' }), { status: 413 })) as never
+    await expect(builtinStt.transcribe('ref1')).rejects.toThrow('STT_TOO_LONG:音频过长')
+    expect(consumeFn).not.toHaveBeenCalled()
   })
   it('blob not found → throws', async () => {
     const { di } = await import('@/app/di')

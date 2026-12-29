@@ -141,7 +141,7 @@ describe('updateChatMessage（流式 flush 原语）', () => {
 })
 
 describe('sendMessage 流式编排', () => {
-  it('全链路：占位 streaming → 节流 flush（content+reasoning）→ finalize 原位替换 → 落库', async () => {
+  it('全链路：占位 streaming → 节流 flush（仅显示回答）→ finalize 原位替换 → 落库', async () => {
     let resolveAnswer!: (a: ChatAnswer) => void
     mocks.answerChat.mockImplementation((_o: unknown, onEvent: (ev: ChatStreamEvent) => void) => {
       onEvent({ type: 'reasoning', delta: '先想一步' })
@@ -167,17 +167,17 @@ describe('sendMessage 流式编排', () => {
     expect(useUiStore.getState().chatLoading).toBe('answer')
 
     // 推进过节流窗口 → 一次 flush：content=可见文本（extractPartialAnswer 提封包内文本）、
-    // trace.reasoning 累积全文；其余消息引用不变
+    // 不展示内部推理；其余消息引用不变
     const userMsgRef = useUiStore.getState().conversation!.messages[0]
     await vi.advanceTimersByTimeAsync(100)
     const mid = useUiStore.getState().conversation!.messages.at(-1)!
     expect(mid.streaming).toBe(true)
     expect(mid.content).toBe('你好呀')
-    expect(mid.trace?.reasoning).toBe('先想一步，再想一步')
+    expect(mid.trace?.reasoning).toBeUndefined()
     expect(useUiStore.getState().conversation!.messages[0]).toBe(userMsgRef)
 
     // finalize：原位替换（同 id/createdAt），content=最终全文 + citedEntryIds + streaming:false，
-    // reasoning 留 trace 可回看；chatLoading 归 idle
+    // 内部推理不落库；chatLoading 归 idle
     resolveAnswer({ answer: '你好呀！', citedEntryIds: ['e1'] })
     await p
     const done = useUiStore.getState().conversation!.messages.at(-1)!
@@ -185,7 +185,7 @@ describe('sendMessage 流式编排', () => {
     expect(done.content).toBe('你好呀！')
     expect(done.citedEntryIds).toEqual(['e1'])
     expect(done.streaming).toBe(false)
-    expect(done.trace?.reasoning).toBe('先想一步，再想一步')
+    expect(done.trace?.reasoning).toBeUndefined()
     expect(useUiStore.getState().chatLoading).toBe('idle')
 
     // 落库收口：末次 saveConversation 含最终消息（占位创建 + finalize 各一次，流式期间无落库）
@@ -241,7 +241,8 @@ describe('sendMessage 流式编排', () => {
     const ai = msgs.at(-1)!
     expect(ai.error).toBe(true)
     expect(ai.streaming).not.toBe(true)
-    expect(ai.content).toContain('boom-s4')
+    expect(ai.content).not.toContain('boom-s4')
+    expect(ai.retryable).toBe(true)
     expect(useUiStore.getState().chatLoading).toBe('idle')
   })
 
@@ -405,8 +406,7 @@ describe('sendMessage 流式编排', () => {
     expect(savesA.at(-1)!.messages.at(-1)!.streaming).toBe(false)
   })
 
-  // m9：流式失败（无部分内容）时错误消息 trace 带上已累积 reasoning（便于排查思考模型断点）。
-  it('m9: 流式失败错误消息 trace 带已累积 reasoning', async () => {
+  it('失败时不持久化内部推理或原始服务商错误', async () => {
     mocks.answerChat.mockImplementation((_o: unknown, onEvent: (ev: ChatStreamEvent) => void) => {
       onEvent({ type: 'reasoning', delta: '已想了一半' })
       onEvent({ type: 'content', delta: '{"ans' }) // 信封未齐 → 无可见部分
@@ -415,9 +415,8 @@ describe('sendMessage 流式编排', () => {
     await useUiStore.getState().sendMessage('失败带推理-m9')
     const ai = useUiStore.getState().conversation!.messages.at(-1)!
     expect(ai.error).toBe(true)
-    expect(ai.trace?.error).toContain('boom-m9')
-    // 修复前 trace 只有 error，丢已累积 reasoning
-    expect(ai.trace?.reasoning).toBe('已想了一半')
+    expect(JSON.stringify(ai)).not.toMatch(/boom-m9|已想了一半/)
+    expect(ai.trace?.reasoning).toBeUndefined()
   })
 })
 

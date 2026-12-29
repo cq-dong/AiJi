@@ -44,6 +44,13 @@ vi.mock('@/app/di', () => ({
       aggregate: (...a: unknown[]) => mocks.aggregate(...a),
     },
     storage: {
+      noteTransaction: async (task: () => Promise<unknown>) => task(),
+      invalidateEmbedding: async () => {},
+      getConversation: async (id: string) => {
+        const current = useUiStore.getState().conversation
+        return current?.id === id ? current : mocks.conversations.find(c => c.id === id)
+      },
+      saveEntry: vi.fn().mockResolvedValue(undefined),
       saveConversation: async (c: Conversation) => {
         mocks.saveConversation(c)
         upsert(mocks.conversations, c)
@@ -67,7 +74,7 @@ vi.mock('@/app/di', () => ({
       purgeExpired: vi.fn().mockResolvedValue(0),
       listEntries: vi.fn().mockResolvedValue([]),
       getSettings: vi.fn().mockResolvedValue({}),
-      listCategories: vi.fn().mockResolvedValue([]),
+      listCategories: async () => useUiStore.getState().categories,
       listTags: vi.fn().mockResolvedValue([]),
       listAggregates: vi.fn().mockResolvedValue([]),
       listReminders: vi.fn().mockResolvedValue([]),
@@ -95,10 +102,6 @@ import { useUiStore } from '@/app/store'
 import { setCurrentLang } from '@/app/currentLang'
 import { t } from '@/app/i18n'
 
-async function flushMicro(ticks = 20): Promise<void> {
-  for (let i = 0; i < ticks; i++) await Promise.resolve()
-}
-
 function mkEntry(id: string, createdAt = '2026-09-28T10:00:00+08:00'): Entry {
   return { id, createdAt, updatedAt: createdAt, parts: [{ type: 'text', content: `${id} 原文` }], status: 'ready' }
 }
@@ -120,6 +123,8 @@ function fmtDue(iso: string): string {
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.conversations.length = 0
+  mocks.getEntry.mockImplementation(async (id: string) => useUiStore.getState().entries.find(e => e.id === id))
+  mocks.getEntryAi.mockImplementation(async (id: string) => useUiStore.getState().aiByEntry[id])
   window.localStorage.clear()
   // 断言中文文案（回执/模板追问），固定 zh（jsdom navigator.language=en-US）。
   setCurrentLang('zh')
@@ -199,9 +204,20 @@ describe('sendMessage · op=createReminder', () => {
       kind: 'action',
       action: { op: 'createReminder', entryHint: '给妈妈回电话', dueAt: DUE },
     } as ChatQuery)
-    await useUiStore.getState().sendMessage('提醒我-cr2')
+    await useUiStore.getState().sendMessage('明天三点提醒我-cr2')
     const card = useUiStore.getState().conversation!.messages.at(-1)!
     expect(card.action!.reminderLabel).toBe('给妈妈回电话')
+  })
+
+  it('只指定日期时，即使模型补齐九点也先追问具体时间', async () => {
+    mocks.parseChatIntent.mockResolvedValue({
+      scope: null, keywords: [], kind: 'action',
+      action: { op: 'createReminder', entryHint: '交书评', dueAt: '2099-05-01T09:00:00+08:00' },
+    })
+    await useUiStore.getState().sendMessage('明天提醒我交书评')
+    const reply = useUiStore.getState().conversation!.messages.at(-1)!
+    expect(reply.action).toBeUndefined()
+    expect(reply.content).toBe(t('chat.action.reminder.needTime', { label: '交书评' }))
   })
 
   it('dueAt 缺失 → needTime 模板追问（纯文本消息，无卡、不抛错）', async () => {
@@ -252,7 +268,9 @@ describe('sendMessage · op=deleteEntry', () => {
       op: 'deleteEntry',
       entryHint: '桂花拿铁',
       status: 'pending',
-      candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea' }],
+      candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea',
+        fromCategoryLabel: 'idea', createdAt: mkEntry('e1').createdAt, updatedAt: mkEntry('e1').updatedAt,
+        aiVersion: 1, analysisId: mkAi('e1').id, excerpt: '今天喝了桂花拿铁，很好喝' }],
       toCategorySlug: '',
       toCategoryLabel: '',
     })
@@ -350,7 +368,7 @@ const deleteAction = (patch?: Partial<NonNullable<ChatMessage['action']>>): NonN
   op: 'deleteEntry',
   entryHint: '桂花拿铁',
   status: 'pending',
-  candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea' }],
+  candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea', updatedAt: mkEntry('e1').updatedAt, aiVersion: 1, analysisId: mkAi('e1').id }],
   toCategorySlug: '',
   toCategoryLabel: '',
   ...patch,
@@ -359,7 +377,7 @@ const deleteAction = (patch?: Partial<NonNullable<ChatMessage['action']>>): NonN
 const changeCategoryAction = (patch?: Partial<NonNullable<ChatMessage['action']>>): NonNullable<ChatMessage['action']> => ({
   entryHint: '桂花拿铁',
   status: 'pending',
-  candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea' }],
+  candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea', updatedAt: mkEntry('e1').updatedAt, aiVersion: 1, analysisId: mkAi('e1').id }],
   toCategorySlug: 'food',
   toCategoryLabel: '美食',
   ...patch,

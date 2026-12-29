@@ -141,18 +141,19 @@ describe('mergeCites（关键词在前保序，语义追加去重，cap 12）', 
     ])
     expect(out).toEqual(['k1', 'k2', 's1'])
   })
-  it('cap 12：关键词占满则语义进不来', () => {
+  it('cap 12：关键词占满仍保留高分语义候选', () => {
     const kw = Array.from({ length: MERGED_CITES_CAP }, (_, i) => `k${i}`)
     const out = mergeCites(kw, [{ entryId: 's1', sim: 0.9 }])
     expect(out).toHaveLength(MERGED_CITES_CAP)
-    expect(out).not.toContain('s1')
+    expect(out).toContain('s1')
   })
   it('cap 12：总量截断', () => {
     const kw = Array.from({ length: 10 }, (_, i) => `k${i}`)
     const sem = Array.from({ length: 8 }, (_, i) => ({ entryId: `s${i}`, sim: 0.9 - i * 0.01 }))
     const out = mergeCites(kw, sem)
     expect(out).toHaveLength(MERGED_CITES_CAP)
-    expect(out.slice(10)).toEqual(['s0', 's1'])
+    expect(out.slice(9)).toEqual(['s0', 's1', 's2'])
+    expect(out[0]).toBe('k0')
   })
   it('关键词自身去重', () => {
     expect(mergeCites(['a', 'a', 'b'], [])).toEqual(['a', 'b'])

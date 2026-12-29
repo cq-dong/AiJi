@@ -9,7 +9,7 @@ import { useT } from '@/app/i18n/useT'
 export function JustSavedToast() {
   const t = useT()
   return (
-    <div className="flex h-[46px] items-center justify-between rounded-btn border border-pri/25 bg-priS/90 px-4 shadow-glowPriSm backdrop-blur-sm animate-scale-in">
+    <div role="status" className="flex min-h-10 items-center justify-between gap-3">
       <span className="flex items-center gap-2 text-[13px] font-medium text-pri">
         <span className="flex size-5 items-center justify-center rounded-full bg-pri text-white">
           <Check size={12} strokeWidth={3} />
@@ -51,7 +51,7 @@ export function FailBanner({ onRetry }: { onRetry?: () => void }) {
 export function OfflineBanner() {
   const t = useT()
   return (
-    <div className="flex h-[40px] items-center rounded-btn border border-brd/80 bg-brd/70 pl-4 backdrop-blur-sm animate-scale-in">
+    <div role="status" className="flex min-h-10 items-center">
       <span className="flex items-center gap-1.5 text-[12px] font-medium text-t2">
         <WifiOff size={13} strokeWidth={2} />
         {t('home.banner.offline')}

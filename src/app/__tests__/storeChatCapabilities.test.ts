@@ -45,6 +45,13 @@ vi.mock('@/app/di', () => ({
       aggregate: (...a: unknown[]) => mocks.aggregate(...a),
     },
     storage: {
+      noteTransaction: async (task: () => Promise<unknown>) => task(),
+      invalidateEmbedding: async () => {},
+      getConversation: async (id: string) => {
+        const current = useUiStore.getState().conversation
+        return current?.id === id ? current : mocks.conversations.find(c => c.id === id)
+      },
+      saveEntry: vi.fn().mockResolvedValue(undefined),
       saveConversation: async (c: Conversation) => {
         mocks.saveConversation(c)
         upsert(mocks.conversations, c)
@@ -65,7 +72,7 @@ vi.mock('@/app/di', () => ({
       purgeExpired: vi.fn().mockResolvedValue(0),
       listEntries: vi.fn().mockResolvedValue([]),
       getSettings: vi.fn().mockResolvedValue({}),
-      listCategories: vi.fn().mockResolvedValue([]),
+      listCategories: async () => useUiStore.getState().categories,
       listTags: vi.fn().mockResolvedValue([]),
       listAggregates: vi.fn().mockResolvedValue([]),
       listReminders: vi.fn().mockResolvedValue([]),
@@ -132,6 +139,8 @@ const weatherFixture = {
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.conversations.length = 0
+  mocks.getEntry.mockImplementation(async (id: string) => useUiStore.getState().entries.find(e => e.id === id))
+  mocks.getEntryAi.mockImplementation(async (id: string) => useUiStore.getState().aiByEntry[id])
   // 断言中文文案（降级块/回执/时间行），固定 zh（jsdom navigator.language=en-US）。
   setCurrentLang('zh')
   useUiStore.setState({
@@ -173,7 +182,7 @@ describe('weather 分支', () => {
     const p = useUiStore.getState().sendMessage('天气问题-w1')
     await flushMicro()
     // 相位：weather 数据获取中（getWeatherLive 挂起期间）
-    expect(mocks.getWeatherLive).toHaveBeenCalledWith('北京', 'gaode-key')
+    expect(mocks.getWeatherLive).toHaveBeenCalledWith('北京', 'gaode-key', expect.any(AbortSignal))
     expect(useUiStore.getState().chatLoading).toBe('weather')
 
     resolveWeather(weatherFixture)
@@ -182,7 +191,7 @@ describe('weather 分支', () => {
     const opts = mocks.answerChat.mock.calls[0][0] as { question: string; cites: unknown[]; extraSystem?: string }
     expect(opts.cites).toEqual([])
     expect(opts.extraSystem).toContain('天气数据（高德，2026-09-29 10:00 发布）：北京 晴，气温 26°C，东风 3 级，湿度 40%')
-    expect(mocks.getWeatherLive).toHaveBeenCalledWith('北京', 'gaode-key')
+    expect(mocks.getWeatherLive).toHaveBeenCalledWith('北京', 'gaode-key', expect.any(AbortSignal))
     expect(mocks.localRecall).not.toHaveBeenCalled() // 跳过本地召回
     expect(mocks.getLocation).not.toHaveBeenCalled() // query.city 优先于定位
     await p
@@ -204,7 +213,7 @@ describe('weather 分支', () => {
 
     await useUiStore.getState().sendMessage('天气问题-w2')
     expect(mocks.reverseGeocodeCity).toHaveBeenCalledWith(31.2, 121.5, 'gaode-key')
-    expect(mocks.getWeatherLive).toHaveBeenCalledWith('上海', 'gaode-key')
+    expect(mocks.getWeatherLive).toHaveBeenCalledWith('上海', 'gaode-key', expect.any(AbortSignal))
     const opts = mocks.answerChat.mock.calls[0][0] as { extraSystem?: string }
     expect(opts.extraSystem).toContain('上海 晴')
   })
@@ -257,7 +266,7 @@ describe('search 分支', () => {
     expect(opts.cites).toEqual([])
     expect(opts.extraSystem).toContain('网络搜索结果（回答时用 [标题](URL) 标注来源）')
     expect(opts.extraSystem).toContain('1. SpaceX 发射 — 星舰第九飞（https://example.com/1）')
-    expect(mocks.webSearch).toHaveBeenCalledWith('搜索问题-s1', 'tvly-key')
+    expect(mocks.webSearch).toHaveBeenCalledWith('搜索问题-s1', 'tvly-key', expect.any(AbortSignal))
     expect(mocks.localRecall).not.toHaveBeenCalled()
 
     mocks.webSearch.mockResolvedValue([{ title: 'SpaceX 发射', snippet: '星舰第九飞', url: 'https://example.com/1' }])
@@ -315,7 +324,9 @@ describe('action 分支（确认卡）', () => {
     expect(card.action).toEqual({
       entryHint: '桂花拿铁',
       status: 'pending',
-      candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea' }],
+      candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea',
+        fromCategoryLabel: 'idea', createdAt: mkEntry('e1').createdAt, updatedAt: mkEntry('e1').updatedAt,
+        aiVersion: 1, analysisId: mkAi('e1').id, excerpt: '今天喝了桂花拿铁，很好喝' }],
       toCategorySlug: 'food',
       toCategoryLabel: '美食',
       isNewCategory: false,
@@ -408,7 +419,7 @@ describe('resolveCategoryAction', () => {
           action: {
             entryHint: '桂花拿铁',
             status: 'pending',
-            candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea' }],
+            candidates: [{ entryId: 'e1', label: '桂花拿铁测评', fromCategory: 'idea', updatedAt: mkEntry('e1').updatedAt, aiVersion: 1, analysisId: mkAi('e1').id }],
             toCategorySlug: 'food',
             toCategoryLabel: '美食',
             ...patch,

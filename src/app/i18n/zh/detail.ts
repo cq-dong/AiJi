@@ -26,6 +26,8 @@ export const detail = {
   'detail.category': '类别',
   'detail.tags': '标签',
   'detail.title': '标题',
+  'detail.aiSuggestedTitle': 'AI 建议标题',
+  'detail.saveFailed': '保存失败，改动仍在，可以重试。',
   'detail.summary': '摘要',
   'detail.reprocess': '重处理',
   // AiPanel：多模态理解子卡标签（独立分区展示，不再拼进摘要段尾）
@@ -36,7 +38,8 @@ export const detail = {
   'detail.processingHint': '正在分类 · 已转写',
   'detail.processingHint2': '类别 / 标签 / 侧面 由 AI 自动涌现',
   // AiPanel：FailedBody（.includes 检查的是原始 error 文本，不本地化；仅输出文案本地化）
-  'detail.fail.noKey': 'AI 模型未配置 Key，去「设置 → AI 模型」填写后重试',
+  'detail.fail.noKey': '请在「设置 → 模型与服务 → 图文模型」填写 API Key 后重试。',
+  'detail.fail.image': '图片或视频帧未能识别，原记录已保存。请重试，或在「设置 → 模型与服务」检查图文模型是否支持图片输入。',
   'detail.fail.emptyText': '条目无可用文本，点「手动编辑」补转写文本后重试',
   'detail.fail.reason': '原因：{error}',
   'detail.fail.network': '网络或模型异常，原始条目已保存',
@@ -46,15 +49,15 @@ export const detail = {
   'detail.noAiResult': '暂无 AI 处理结果',
   // 上送行（PRD trust pack t1 隐私标识）：仅渲染已记录事实 modelUsed，不推断。
   'detail.uploadLine': '文本与转写已上送 {model}',
-  'detail.uploadMediaSuffix': '；语音/媒体按处理时的 STT/VLM 配置上送',
+  'detail.uploadMediaSuffix': '。语音由转写服务处理，图片和视频帧由处理时配置的 AI 模型识别。',
 
   // PartView：媒体不可用（样例）态 + aria
   'detail.aria.zoomImage': '缩放图片',
-  'detail.audioUnavailable': '音频不可用（样例）',
+  'detail.audioUnavailable': '音频暂不可用',
   'detail.aria.pause': '暂停',
   'detail.aria.play': '播放',
-  'detail.imageUnavailable': '图片不可用（样例）',
-  'detail.videoUnavailable': '视频不可用（样例）',
+  'detail.imageUnavailable': '图片暂不可用',
+  'detail.videoUnavailable': '视频暂不可用',
   'detail.locationNone': '地点：未记录（设置中可开启）',
 
   // index.tsx
@@ -111,4 +114,19 @@ export const detail = {
   'detail.viewRecord': '记录',
   'detail.viewSource': '原态',
   'detail.reminderSet': '已设提醒',
+  'detail.deleteFailed': '删除失败，条目仍保留，请重试。',
+  'detail.partChanged': '该片段已发生变化，改动仍保留，请复制后重新打开编辑。',
+  'detail.aiLoadFailed': 'AI 结果读取失败，请重试。',
+  'detail.reprocessFailed': '重处理未完成，原始记录仍保留，请重试。',
+  'detail.deleting': '删除中…',
+  'detail.playFailed': '暂时无法播放，请重试。',
+  'detail.editConflict': '记录已在其他位置更新，你的改动仍保留，请复制后重新编辑。',
+  'detail.saving': '保存中…',
+  'detail.editDraftRecovered': '已恢复未保存的编辑。',
+  'detail.editDraftNotice': '关闭会保留编辑，取消会丢弃改动。',
+  'detail.editDraftStorageFailed': '编辑副本未能保存，刷新或离开可能丢失改动。请先保存记录或复制文本。',
+  'detail.editDraftReadFailed': '未能读取上次编辑副本，请稍后重试。',
+  'detail.editDraftCleanupFailed': '记录已保存，但编辑副本未能清除；再次打开时可能仍会提示恢复。',
+  'detail.editDraftDiscardFailed': '编辑副本未能清除，改动仍保留，请重试。',
+  'detail.deletePartFailed': '删除失败，片段仍保留，请重试。',
 } as const

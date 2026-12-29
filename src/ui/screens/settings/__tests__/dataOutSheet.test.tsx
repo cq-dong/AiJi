@@ -118,4 +118,24 @@ describe('DataOutSheet 渲染', () => {
     })
     expect(container.textContent ?? '').toContain('尚无数据出门记录')
   })
+
+  it('英文列表保留完整长模型名，依最近记录排序并合并摘要计数', async () => {
+    setCurrentLang('en')
+    const name = 'provider/' + 'version'.repeat(50)
+    useUiStore.setState({
+      aiByEntry: {
+        e1: makeAi('e1', name, '2026-09-01T08:00:00Z'),
+        e2: makeAi('e2', 'older', '2026-09-02T08:00:00Z'),
+      },
+      aggregates: [makeAggregate('a1', name, '2026-09-03T08:00:00Z')],
+    })
+    await act(async () => {
+      root!.render(<DataOutSheet onClose={() => {}} />)
+    })
+    const rows = container.querySelectorAll('[role="dialog"] li')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].textContent).toContain(name)
+    expect(rows[0].textContent).toContain('2 items · last')
+    expect(rows[1].textContent).toContain('older')
+  })
 })

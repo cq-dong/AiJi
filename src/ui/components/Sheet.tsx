@@ -1,8 +1,9 @@
-import { type ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
 import { motion, useMotionValue, animate, useReducedMotion, type PanInfo } from 'framer-motion'
 import { X } from 'lucide-react'
 import { useT } from '@/app/i18n/useT'
 import { useBackDismiss } from './useBackDismiss'
+import { useDialogFocus } from './useDialogFocus'
 
 // 底部 sheet：编辑 AI 面板 / 手动编辑 parts 共用。fixed 覆盖整视口（含 statusbar，
 // iOS sheet 惯例），backdrop 点击 = 关闭 + 毛玻璃虚化背景。内容超高可滚。
@@ -17,38 +18,45 @@ export function Sheet({
   onClose,
   children,
   footer,
+  dismissible = true,
 }: {
   title: string
   onClose: () => void
   children: ReactNode
   footer?: ReactNode
+  dismissible?: boolean
 }) {
   const t = useT()
   const reduce = useReducedMotion()
   const y = useMotionValue(0)
+  const titleId = useId()
 
-  // 下拉超过阈值/快速下甩 → 先弹簧甩出屏外再回调关闭（避免卸载闪切）。
-  // y 是 MotionValue<number>，出屏目标用整屏高（面板 max-h 88vh，必然推到底）。
+  // AnimatePresence owns the exit animation. Do not move the panel offscreen
+  // before the parent accepts dismissal (a save can be in progress).
   const dismiss = () => {
-    if (reduce) return onClose()
-    animate(y, window.innerHeight, { type: 'spring', stiffness: 420, damping: 40 }).then(onClose)
+    if (!dismissible) return false
+    onClose()
   }
 
   // A1 ②：硬件返回键 = 收起 sheet（沿既有 dismiss 路径：下拉动画 + onClose 回调）。
   // 每个 Sheet 实例各注册一份——多开时栈顶=最后挂载的，天然 LIFO 序。
   // D1 收尾波：内联 latest-ref 模式抽成 useBackDismiss（行为零变化）。
   useBackDismiss(dismiss)
+  const dialog = useDialogFocus(dismiss)
 
   const handleDragEnd = (_: unknown, info: PanInfo) => {
-    if (info.offset.y > DISMISS_Y || info.velocity.y > DISMISS_VELOCITY) dismiss()
+    if (dismissible && (info.offset.y > DISMISS_Y || info.velocity.y > DISMISS_VELOCITY)) dismiss()
     else animate(y, 0, reduce ? { duration: 0 } : { type: 'spring', stiffness: 520, damping: 42 })
   }
 
   return (
     <motion.div
+      ref={dialog}
+      tabIndex={-1}
       className="fixed inset-0 z-50 flex flex-col justify-end"
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
       // root exit 只做整体淡出（面板自身 exit 下滑同时进行）；
       // AnimatePresence 等所有 exit 完成后才卸载。initial={false} 防双重入场。
       initial={false}
@@ -58,7 +66,8 @@ export function Sheet({
         type="button"
         aria-label={t('common.close')}
         tabIndex={-1}
-        onClick={onClose}
+        onClick={dismiss}
+        disabled={!dismissible}
         className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -75,7 +84,7 @@ export function Sheet({
         animate={{ y: 0 }}
         exit={{ y: '100%', transition: reduce ? { duration: 0 } : { type: 'tween', duration: 0.24, ease: [0.32, 0.72, 0, 1] } }}
         transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 380, damping: 38 }}
-        drag="y"
+        drag={dismissible ? 'y' : false}
         dragDirectionLock
         dragConstraints={{ top: 0, bottom: 0 }}
         dragElastic={{ top: 0, bottom: 0.5 }}
@@ -84,10 +93,11 @@ export function Sheet({
       >
         <div className="mx-auto mb-2 h-1 w-9 rounded-full bg-t3/40" />
         <div className="flex items-center justify-between px-4 pb-2">
-          <h2 className="text-[17px] font-bold text-ink">{title}</h2>
+          <h2 id={titleId} className="text-[17px] font-bold text-ink">{title}</h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={dismiss}
+            disabled={!dismissible}
             aria-label={t('common.close')}
             className="-mr-1 flex size-11 items-center justify-center rounded-full bg-page text-t2 transition duration-base ease-out hover:bg-brd active:scale-[0.97] cursor-pointer focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
           >

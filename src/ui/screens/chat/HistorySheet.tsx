@@ -1,22 +1,16 @@
 import { useEffect, useState } from 'react'
-import { Trash2 } from 'lucide-react'
-import { AnimatePresence } from 'framer-motion'
+import { History, MessageSquare, Pencil, Trash2 } from 'lucide-react'
 import { Sheet } from '@/ui/components'
+import { getCurrentOwner } from '@/app/currentOwner'
 import { useUiStore } from '@/app/store'
 import { t } from '@/app/i18n'
 import { useT } from '@/app/i18n/useT'
 import type { Conversation } from '@/domain/types'
 
-// 历史会话 sheet：chatList 按 updatedAt 倒序列出。标题=首条 user 消息前 24 字
-// （无则 chat.untitled）；副行=相对时间 + 消息数；点项→loadConversation+关 sheet；
-// 当前会话项 bg-priS 高亮；Trash2 删除带 confirm。空态 chat.historyEmpty。
-// helpers 走模块 t()，组件 useT() 订阅重渲（与 chat/index.tsx 的 citeLabel 同构）。
-// AnimatePresence 常驻 + open 条件渲染 → Sheet 退出动画（下滑淡出）完成后才卸载。
-
 function conversationTitle(conv: Conversation): string {
   const firstUser = conv.messages.find((m) => m.role === 'user')
   const text = (firstUser?.content ?? '').replace(/\s+/g, ' ').trim()
-  return text.slice(0, 24) || t('chat.untitled')
+  return Array.from(text).slice(0, 24).join('') || t('chat.untitled')
 }
 
 // 相对时间桶：<1min 刚刚 · <60min 分钟前 · <24h 小时前 · <7d 天前 · 其余本地日期
@@ -34,112 +28,131 @@ function ago(iso: string): string {
   return d.toLocaleDateString()
 }
 
-export function HistorySheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+interface HistorySheetProps {
+  open: boolean
+  onClose: () => void
+  drafts?: ReadonlyMap<string | null, string>
+  onDeleted?: (id: string) => void
+}
+
+export function HistorySheet({ open, ...props }: HistorySheetProps) {
+  // The selected conversation may mount a new timeline during the exit animation.
+  // Unmount the modal immediately so its transparent backdrop cannot intercept taps.
+  return open ? <HistoryContent {...props} /> : null
+}
+
+function HistoryContent({ onClose, drafts, onDeleted }: Omit<HistorySheetProps, 'open'>) {
   const t = useT()
   const chatList = useUiStore((s) => s.chatList)
-  const conversation = useUiStore((s) => s.conversation)
+  const currentId = useUiStore((s) => s.conversation?.id)
   const loadConversation = useUiStore((s) => s.loadConversation)
+  const newConversation = useUiStore((s) => s.newConversation)
   const deleteChatConversation = useUiStore((s) => s.deleteChatConversation)
   const refreshChatList = useUiStore((s) => s.refreshChatList)
-  // 行内两段删除确认（替代 window.confirm）：点 Trash2 行变确认态（删除/取消）。
-  // NN/g 破坏性操作需确认，但不打断——行内展开不遮罩、可撤销误点。
   const [confirmingId, setConfirmingId] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
 
-  // 打开时若 chatList 为空兜底刷新一次（hydrate 通常已载，此为失忆兜底）。
-  // 读 getState 避免 chatList.length 入依赖致空列表下循环刷新。
   useEffect(() => {
-    if (!open) return
-    setConfirmingId(null)
-    if (useUiStore.getState().chatList.length === 0) void refreshChatList()
-  }, [open, refreshChatList])
+    if (!useUiStore.getState().chatList.length) void refreshChatList()
+  }, [refreshChatList])
 
-  const currentId = conversation?.id
-
-  async function onSelect(id: string) {
-    await loadConversation(id)
-    onClose()
+  async function select(id: string) {
+    // 重载当前项会用落库快照覆盖尚在流式输出的消息。
+    if (id === currentId) return onClose()
+    setBusy(true)
+    setFailed(false)
+    try {
+      await loadConversation(id)
+      if (useUiStore.getState().conversation?.id === id) onClose()
+      else setFailed(true)
+    } catch {
+      setFailed(true)
+    } finally {
+      setBusy(false)
+    }
   }
 
+  async function remove(id: string) {
+    setBusy(true)
+    setFailed(false)
+    try {
+      await deleteChatConversation(id)
+      onDeleted?.(id)
+      setConfirmingId(null)
+    } catch {
+      setFailed(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const owner = getCurrentOwner()
+  const history = chatList.filter((c) => !c.ownerId || c.ownerId === owner)
+  const hasNewDraft = currentId && drafts?.get(null)?.trim()
+
   return (
-    <AnimatePresence>
-      {open && (
-        <Sheet title={t('chat.history')} onClose={onClose}>
-          {chatList.length === 0 ? (
-            <div className="py-8 text-center text-[13px] text-t3">{t('chat.historyEmpty')}</div>
-          ) : (
-            <div className="space-y-2 py-1">
-              {chatList.map((conv) => {
-                const isCurrent = conv.id === currentId
-                if (confirmingId === conv.id) {
-                  // 行内确认态：与 trash 屏 ConfirmDialog 同语义，但就地展开不遮罩。
-                  return (
-                    <div
-                      key={conv.id}
-                      className="flex items-center gap-2 rounded-card border border-catFail/30 bg-catFail/5 p-3 animate-fade-in"
-                    >
-                      <p className="min-w-0 flex-1 text-[12px] leading-snug text-catFail">
-                        {t('chat.deleteConfirm')}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmingId(null)}
-                        className="min-h-9 shrink-0 cursor-pointer rounded-btn border border-brd bg-card px-3 text-[12px] font-medium text-t2 transition duration-base ease-out active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40"
-                      >
-                        {t('common.cancel')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConfirmingId(null)
-                          void deleteChatConversation(conv.id)
-                        }}
-                        className="min-h-9 shrink-0 cursor-pointer rounded-btn bg-catFail px-3 text-[12px] font-medium text-white transition duration-base ease-out active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-catFail/40"
-                      >
-                        {t('common.delete')}
-                      </button>
-                    </div>
-                  )
-                }
-                return (
-                  <div
-                    key={conv.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => void onSelect(conv.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        void onSelect(conv.id)
-                      }
-                    }}
-                    className={`flex cursor-pointer items-center gap-3 rounded-card border border-brd/80 p-3 transition duration-base ease-out active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-pri/40 ${
-                      isCurrent ? 'bg-priS' : 'bg-card hover:bg-page'
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-[14px] font-medium text-ink">{conversationTitle(conv)}</p>
-                      <p className="mt-0.5 truncate text-[12px] text-t3">
-                        {ago(conv.updatedAt)} · {t('chat.msgCount', { count: conv.messages.length })}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setConfirmingId(conv.id)
-                      }}
-                      aria-label={t('chat.aria.delete')}
-                      className="flex size-9 shrink-0 items-center justify-center rounded-btn text-t3 transition duration-base ease-out hover:bg-page hover:text-catFail active:scale-[0.95] focus-visible:ring-2 focus-visible:ring-pri/40"
-                    >
-                      <Trash2 size={16} />
+    <Sheet title={t('chat.history')} onClose={onClose} dismissible={!busy}>
+      {failed && <p role="alert" className="text-[13px] text-catFail">{t('chat.shell.historyError')}</p>}
+      {hasNewDraft && (
+        <button type="button" disabled={busy} onClick={() => { newConversation(); onClose() }}
+          className="flex min-h-12 shrink-0 items-center gap-3 rounded-btn bg-page px-3 text-left text-[14px] text-ink">
+          <Pencil size={16} className="text-pri" />
+          {t('chat.untitled')}
+          <span className="ml-auto text-[12px] text-pri">{t('chat.shell.draft')}</span>
+        </button>
+      )}
+      {history.length === 0 && !hasNewDraft ? (
+        <div className="flex flex-col items-center gap-3 py-12 text-[14px] text-t2">
+          <History size={24} strokeWidth={1.5} className="text-pri" />
+          {t('chat.historyEmpty')}
+        </div>
+      ) : (
+        <ul className="space-y-1 pb-1" aria-busy={busy}>
+          {history.map((conv) => {
+            const current = conv.id === currentId
+            const title = conversationTitle(conv)
+            if (confirmingId === conv.id) {
+              return (
+                <li key={conv.id} className="rounded-card bg-catFail/5 p-3">
+                  <p className="truncate text-[14px] font-medium text-ink">{title}</p>
+                  <p className="mt-1 text-[13px] text-catFail" role="alert">{t('chat.deleteConfirm')}</p>
+                  <div className="mt-3 flex gap-2">
+                    <button type="button" autoFocus disabled={busy} onClick={() => { setConfirmingId(null); setFailed(false) }}
+                      className="min-h-11 flex-1 rounded-btn border border-brd bg-card text-[14px] text-t2">
+                      {t('common.cancel')}
+                    </button>
+                    <button type="button" disabled={busy} onClick={() => void remove(conv.id)}
+                      className="min-h-11 flex-1 rounded-btn bg-catFail text-[14px] font-medium text-white">
+                      {t('common.delete')}
                     </button>
                   </div>
-                )
-              })}
-            </div>
-          )}
-        </Sheet>
+                </li>
+              )
+            }
+            return (
+              <li key={conv.id} className={`flex items-center rounded-card pr-1 ${current ? 'bg-priS' : 'hover:bg-page'}`}>
+                <button type="button" disabled={busy} aria-current={current ? 'true' : undefined}
+                  onClick={() => void select(conv.id)} className="flex min-w-0 flex-1 items-center gap-3 rounded-btn px-3 py-3 text-left">
+                  <MessageSquare size={17} className={current ? 'shrink-0 text-pri' : 'shrink-0 text-t2'} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[15px] font-medium text-ink">{title}</span>
+                    <span className="mt-1 flex flex-wrap items-center gap-x-2 text-[12px] text-t2">
+                      {current && <span className="text-pri">{t('chat.shell.current')}</span>}
+                      {drafts?.get(conv.id)?.trim() && <span className="text-pri">{t('chat.shell.draft')}</span>}
+                      <span>{ago(conv.updatedAt)} · {t('chat.msgCount', { count: conv.messages.length })}</span>
+                    </span>
+                  </span>
+                </button>
+                <button type="button" disabled={busy} onClick={() => { setFailed(false); setConfirmingId(conv.id) }}
+                  aria-label={t('chat.aria.delete')} aria-description={title} className="chat-icon text-t2 hover:text-catFail">
+                  <Trash2 size={17} />
+                </button>
+              </li>
+            )
+          })}
+        </ul>
       )}
-    </AnimatePresence>
+    </Sheet>
   )
 }

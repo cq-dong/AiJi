@@ -1,29 +1,14 @@
 import type { AuthSession } from '@/domain/account'
-
-const KEY = 'aiji:auth'
+import { getIdentity, replaceSession } from './authIdentity'
 
 export const localSession = {
   get(): AuthSession | null {
-    try {
-      const raw = localStorage.getItem(KEY)
-      if (!raw) return null
-      return JSON.parse(raw) as AuthSession
-    } catch {
-      return null
-    }
+    return getIdentity().session
   },
   set(s: AuthSession): void {
-    try {
-      localStorage.setItem(KEY, JSON.stringify(s))
-    } catch {
-      // QuotaExceeded / 隐私模式 → 静默降级
-    }
+    replaceSession(s)
   },
   clear(): void {
-    try {
-      localStorage.removeItem(KEY)
-    } catch {
-      // 同上
-    }
+    replaceSession(null)
   },
 }

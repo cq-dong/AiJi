@@ -117,6 +117,52 @@ describe('iterateSse', () => {
 })
 
 describe('extractPartialAnswer', () => {
+  it('逐字符切开乱序字段时，只展示顶层 answer，不泄漏嵌套值、元数据或半个转义字符', () => {
+    const prefix = '```JSON\n' + JSON.stringify({
+      other: [{ answer: '嵌套答案' }, '伪字段 "answer":"假" }'],
+      followUps: ['先别显示'], citedEntryIds: ['e1'],
+    }).slice(0, -1) + ',"ans\\u0077er":"'
+    const encoded = '正文\\n\\"citedEntryIds\\"\\\\\\u4e2d\\ud83d\\ude00'
+    const suffix = '","more":{"answer":"隐藏"}}\n```'
+    const full = prefix + encoded + suffix
+    const answer = '正文\n"citedEntryIds"\\中😀'
+    for (let i = 0; i <= full.length; i++) {
+      const preview = extractPartialAnswer(full.slice(0, i))
+      if (i <= prefix.length) expect(preview, 'prefix ' + i).toBe('')
+      else if (i >= prefix.length + encoded.length) expect(preview, 'suffix ' + i).toBe(answer)
+      else {
+        expect(answer.startsWith(preview), 'body ' + i).toBe(true)
+        expect(preview).not.toMatch(/[\uD800-\uDBFF]$/)
+      }
+    }
+    expect(extractPartialAnswer(prefix + '正文')).toBe('正文')
+  })
+
+  it.each([
+    ['{"followUps":["不该显示"],"ci', ''],
+    ['{followUps ', ''],
+    ['{"meta":{"answer":"嵌套答案"}}', ''],
+    ['{"citedEntryIds":["e1"],"answer":"回', '回'],
+    ['{followUps: [], answer: "回', '回'],
+    ['{"answer":"a\\\\","followUps": ["隐藏"]}', 'a\\'],
+    ['{"answer":"正文讲 citedEntryIds 和 followUps","foo":1}', '正文讲 citedEntryIds 和 followUps'],
+    ['{"answer":"答复"}', '答复'],
+    ['{"other":{"answer":"嵌套答案"},"answer":null}', ''],
+    ['{\\"followUps\\":[],\\"answer\\":\\"答', '答'],
+    ['"{\\"citedEntryIds\\":[],\\"answer\\":\\"答', '答'],
+  ])('只提取顶层字符串 %s', (raw, expected) => {
+    expect(extractPartialAnswer(raw)).toBe(expected)
+  })
+
+  it('多编码一层的 JSON 按字符到达，也不能显示外壳或半个转义', () => {
+    const text = '正文\\\n"引号"'
+    const packet = JSON.stringify(JSON.stringify({ followUps: [], answer: text, other: '隐藏' }))
+    for (let end = 1; end <= packet.length; end++) {
+      expect(text.startsWith(extractPartialAnswer(packet.slice(0, end))), 'slice ' + end).toBe(true)
+    }
+    expect(extractPartialAnswer(packet)).toBe(text)
+  })
+
   it('完整封包 → answer 文本', () => {
     expect(extractPartialAnswer('{"answer": "你好，世界。","citedEntryIds": ["a"]}')).toBe('你好，世界。')
   })

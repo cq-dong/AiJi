@@ -13,17 +13,20 @@ function int(name: string, def: number): number {
   return Number.isFinite(n) ? n : def
 }
 
+const deepseekBase = process.env.DEEPSEEK_BASE ?? 'https://api.deepseek.com/v1'
+const configuredModel = process.env.DEEPSEEK_MODEL?.trim()
+const legacyFlash = ['deepseek-chat', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-v4.1-flash']
+const official = /^https:\/\/api[.]deepseek[.]com(?:\/|$)/i.test(deepseekBase)
+
 export const env = {
   jwtSecret: required('JWT_SECRET'),
   refreshSecret: required('REFRESH_SECRET'),
   deepseekKey: process.env.DEEPSEEK_KEY ?? '',
-  deepseekBase: process.env.DEEPSEEK_BASE ?? 'https://api.deepseek.com/v1',
-  deepseekModel: process.env.DEEPSEEK_MODEL ?? 'deepseek-chat',
+  deepseekBase,
+  deepseekModel: !configuredModel || (official && legacyFlash.includes(configuredModel)) ? 'deepseek-flash' : configuredModel,
   dashscopeKey: process.env.DASHSCOPE_KEY ?? '',
   dashscopeBase: process.env.DASHSCOPE_BASE ?? 'https://dashscope.aliyuncs.com',
   dashscopeModel: process.env.DASHSCOPE_MODEL ?? 'paraformer-realtime-v2',
-  // VLM 多模态模型（qwen-vl 系列）；不强制校验存在，缺省回落。
-  vlmModel: process.env.VLM_MODEL ?? 'qwen-vl-max',
   // 高德 web 服务 key（逆地理解码代理用）；不强制校验，缺省空串→路由返 503。
   gaodeKey: process.env.GAODE_KEY ?? '',
   corsOrigins: (process.env.CORS_ORIGINS ?? 'http://localhost:5173,https://localhost').split(',').map((s) => s.trim()).filter(Boolean),

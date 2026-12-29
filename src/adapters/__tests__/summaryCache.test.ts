@@ -1,3 +1,4 @@
+import { setCurrentOwner } from '@/app/currentOwner'
 // E2 eng-debt 测试补差（契约 docs/acceptance/e2-eng-debt.md §范围③）。
 // summaryCache.ts（87 行纯函数，localStorage 同步）此前零测试。覆盖：
 // - get：未命中 → null；命中 round-trip；腐坏 JSON → null（catch 分支）；detailLevel 键隔离（D27）。
@@ -9,7 +10,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { get, set, clear, shouldRefresh, type CachedSummary } from '@/adapters/summaryCache'
 
-const K = (type: string, dateKey: string, level: number) => `aiji:summary:${type}:${dateKey}:L${level}`
+const K = (type: string, dateKey: string, level: number) => `aiji:summary:v2:local:${type}:${dateKey}:L${level}`
 
 function summary(over: Partial<CachedSummary> = {}): CachedSummary {
   return {
@@ -130,4 +131,17 @@ describe('shouldRefresh', () => {
     set('month', '2026-10', 3, summary({ generatedAt: new Date(2026, 8, 29, 12, 0, 0).toISOString() }))
     expect(shouldRefresh('month', '2026-10', 2, 3)).toBe(true)
   })
+})
+
+it('does not expose older, unscoped caches or a different account’s digest', () => {
+  localStorage.setItem('aiji:summary:week:2026-W05:L3',JSON.stringify(summary()))
+  try {
+    setCurrentOwner('one')
+    expect(get('week','2026-W05',3)).toBeNull()
+    set('week','2026-W05',3,summary())
+    setCurrentOwner('two')
+    expect(get('week','2026-W05',3)).toBeNull()
+    setCurrentOwner('one')
+    expect(get('week','2026-W05',3)?.content).toBe('本期摘要')
+  } finally { setCurrentOwner('local') }
 })

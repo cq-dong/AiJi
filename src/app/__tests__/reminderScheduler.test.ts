@@ -80,6 +80,17 @@ afterEach(() => {
 })
 
 describe('scheduleReminders · 未来到点', () => {
+  it('一个月后的提醒不会因浏览器计时器溢出立即触发', () => {
+    const delay = 31 * 86400_000
+    const r = rem('r-month', new Date(NOW.getTime() + delay).toISOString())
+    fake.reminders = [r]
+    scheduleReminders()
+    vi.advanceTimersByTime(delay - 1)
+    expect(mocks.lnNotify).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(mocks.lnNotify).toHaveBeenCalledTimes(1)
+  })
+
   it('pending → 预约系统通知 + 到点 fire（notify/beep/弹窗/落库/状态 fired）', () => {
     const r = rem('r-future', new Date(NOW.getTime() + 5_000).toISOString(), 'pending', 'e1')
     fake.reminders = [r]

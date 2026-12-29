@@ -1,19 +1,22 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { MapPin } from 'lucide-react'
+import { isPhotoPart } from '@/domain/mediaRef'
 import type { EntryPart, GeoPoint } from '@/domain/types'
-import { Card } from '@/ui/components'
-import { acquireMediaUrl, releaseMediaUrl } from '@/app/mediaCache'
+import { acquireMediaUrl, invalidateMediaUrl, useMediaRevision } from '@/app/mediaCache'
 import { t } from '@/app/i18n'
 import { useT } from '@/app/i18n/useT'
 import { formatDateTime, formatDuration, partTypeLabel } from './helpers'
+import './detail.css'
 
-const BAR_HEIGHTS = [4, 11, 6, 13, 8, 15, 10, 5, 12, 7, 14, 9, 4, 11, 6, 13, 8, 15, 10, 5, 12, 7, 14, 9]
+// Decorative ticks for the seek control. Only the player determines progress.
+const BAR_HEIGHTS = [11, 23, 8, 5, 14, 10, 15, 25, 10, 7, 12, 20, 8, 7, 12, 27, 12, 9, 19, 6, 10, 14, 24, 8,
+  9, 17, 10, 25, 12, 8, 11, 17, 10, 29, 9, 21, 14, 7, 10, 18, 11, 23, 10, 16, 7, 14, 22, 12, 9]
 
 // 点击图片 → 显示边框 + 右下角拖拽手柄；拖手柄沿对角线自由缩放（30%~160%）。
 // Batch 8（调研 #20）补移动端标准手势：双指 pinch 缩放（30%~200%）+ 双击复位 100%。
 // touch-action: pan-y —— 纵向滚动不挡，浏览器 pinch-zoom 默认行为禁用、事件全归我们。
 // 外层 overflow-x-auto：放大超过容器宽时可横向滚动看全图，缩小则居中无留白。
-function ImageZoomable({ src }: { src: string }) {
+function ImageZoomable({ src, onError }: { src: string; onError: () => void }) {
   const t = useT()
   const [pct, setPct] = useState(100)
   const [active, setActive] = useState(false)
@@ -75,7 +78,7 @@ function ImageZoomable({ src }: { src: string }) {
       return
     }
     const now = e.timeStamp
-    const isDoubleTap = now - lastTapRef.current < 350
+    const isDoubleTap = lastTapRef.current > 0 && now - lastTapRef.current < 350
     lastTapRef.current = now
     if (isDoubleTap) {
       // 双击复位（active chrome 随两次 click 翻转回原态，无需额外处理）。
@@ -92,29 +95,50 @@ function ImageZoomable({ src }: { src: string }) {
         <img
           src={src}
           alt=""
+          role="button"
+          tabIndex={0}
+          aria-label={t('detail.aria.zoomImage')}
+          aria-pressed={active}
           loading="lazy"
           onClick={onImgClick}
+          onError={onError}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              setActive((value) => !value)
+            }
+          }}
           onPointerDown={onImgPointerDown}
           onPointerMove={onImgPointerMove}
           onPointerUp={onImgPointerUp}
           onPointerCancel={onImgPointerUp}
           style={{ touchAction: 'pan-y' }}
-          className="block w-full cursor-pointer rounded-[12px] object-cover"
+          className="detail-media-frame cursor-pointer object-cover"
         />
         {active && (
           <>
             <div className="pointer-events-none absolute inset-0 rounded-[12px] ring-2 ring-pri" />
             <div
               role="slider"
+              tabIndex={0}
               aria-label={t('detail.aria.zoomImage')}
               aria-valuenow={Math.round(pct)}
               aria-valuemin={30}
               aria-valuemax={200}
+              aria-valuetext={`${Math.round(pct)}%`}
+              onKeyDown={(event) => {
+                const delta = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? 10
+                  : event.key === 'ArrowLeft' || event.key === 'ArrowDown' ? -10 : 0
+                if (delta || event.key === 'Home' || event.key === 'End' || event.key === 'Enter') {
+                  event.preventDefault()
+                  setPct((value) => event.key === 'Home' ? 30 : event.key === 'End' ? 200 : event.key === 'Enter' ? 100 : clampPct(value + delta))
+                }
+              }}
               onPointerDown={onHandleDown}
               onPointerMove={onHandleMove}
               onPointerUp={onHandleUp}
               onPointerCancel={onHandleUp}
-              className="absolute -bottom-2 -right-2 size-6 cursor-nwse-resize rounded-full border-2 border-pri bg-card shadow touch-none"
+              className="absolute -bottom-2 -right-2 size-11 cursor-nwse-resize rounded-full border-2 border-pri bg-card touch-none focus-visible:ring-2 focus-visible:ring-pri/40"
             />
           </>
         )}
@@ -140,139 +164,183 @@ function PauseIcon({ className }: { className?: string }) {
   )
 }
 
-function Waveform() {
-  return (
-    <div className="flex items-center gap-[2px]" aria-hidden="true">
-      {BAR_HEIGHTS.map((h, i) => (
-        <span key={i} className="bg-pri rounded-[1px]" style={{ width: 4, height: h }} />
-      ))}
-    </div>
-  )
-}
-
-export function AudioPlayer({ mediaRef, durationSec }: { mediaRef: string; durationSec: number }) {
-  // Fetch the persisted blob from OPFS (A2). Seed parts have no blob → static/disabled.
-  const t = useT()
-  const [status, setStatus] = useState<'loading' | 'ready' | 'none'>('loading')
-  const [url, setUrl] = useState<string | null>(null)
-  const [playing, setPlaying] = useState(false)
-  const audioRef = useRef<HTMLAudioElement>(null)
-
+function useMediaSource(mediaRef: string) {
+  const revision = useMediaRevision(mediaRef)
+  const [attempt, setAttempt] = useState(0)
+  const [source, setSource] = useState<{ ref: string; revision: string; status: 'loading' | 'ready' | 'none'; url: string | null }>({ ref: mediaRef, revision, status: 'loading', url: null })
   useEffect(() => {
-    // settled 协议（accept-pa F1，2026-10-03）：cleanup 仅在 acquire settle 后 release。
     let cancelled = false
-    let settled = false
+    let release: (() => void) | undefined
     void (async () => {
       try {
-        const r = await acquireMediaUrl(mediaRef)
-        settled = true
-        if (cancelled) { releaseMediaUrl(mediaRef); return }
-        if (!r) { setStatus('none'); return }
-        setUrl(r.url)
-        setStatus('ready')
+        const result = await acquireMediaUrl(mediaRef)
+        release = result?.release
+        if (cancelled) { release?.(); return }
+        setSource({ ref: mediaRef, revision, status: result ? 'ready' : 'none', url: result?.url ?? null })
       } catch {
-        if (!cancelled) setStatus('none')
+        if (!cancelled) setSource({ ref: mediaRef, revision, status: 'none', url: null })
       }
     })()
     return () => {
       cancelled = true
-      if (settled) releaseMediaUrl(mediaRef)
+      release?.()
     }
-  }, [mediaRef])
+  }, [mediaRef, attempt, revision])
 
-  const toggle = () => {
+  const retry = () => {
+    invalidateMediaUrl(mediaRef)
+    setSource({ ref: mediaRef, revision, status: 'loading', url: null })
+    setAttempt((value) => value + 1)
+  }
+  const unavailable = () => setSource({ ref: mediaRef, revision, status: 'none', url: null })
+  // Do not render the old account/part's URL for even one effect frame.
+  return { ...(source.ref === mediaRef && source.revision === revision ? source : { status: 'loading' as const, url: null }), retry, unavailable }
+}
+
+export function AudioPlayer({ mediaRef, durationSec }: { mediaRef: string; durationSec: number }) {
+  const t = useT()
+  const { status, url, retry, unavailable } = useMediaSource(mediaRef)
+  const [playback, setPlayback] = useState<{ url: string | null; playing: boolean; pending: boolean; error: boolean }>({ url: null, playing: false, pending: false, error: false })
+  const { playing, pending: playPending, error: playError } = playback.url === url
+    ? playback : { playing: false, pending: false, error: false }
+  const audioRef = useRef<HTMLAudioElement>(null)
+  const [position, setPosition] = useState<{ url: string; time: number; duration: number }>()
+  const fallback = Number.isFinite(durationSec) ? Math.max(durationSec, 0) : 0
+  const current = position?.url === url ? position : undefined
+  const duration = current?.duration ?? fallback
+  const time = Math.min(current?.time ?? 0, duration)
+  const clock = `${formatDuration(time)} / ${formatDuration(Math.round(duration))}`
+  const updatePosition = (audio: HTMLAudioElement) => {
+    if (url && audio === audioRef.current) setPosition({
+      url, time: audio.currentTime,
+      duration: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : fallback,
+    })
+  }
+  const playRequest = useRef<object | null>(null)
+
+  useEffect(() => {
+    playRequest.current = null
+    const audio = audioRef.current
+    return () => {
+      playRequest.current = null
+      audio?.pause()
+    }
+  }, [url])
+
+  const toggle = async () => {
     const a = audioRef.current
-    if (!a || status !== 'ready') return
-    if (playing) { a.pause(); setPlaying(false) }
-    else { void a.play(); setPlaying(true) }
+    if (!a || status !== 'ready' || playRequest.current) return
+    if (playing) { a.pause(); setPlayback({ url, playing: false, pending: false, error: false }) }
+    else {
+      const request = {}
+      playRequest.current = request
+      setPlayback({ url, playing: false, pending: true, error: false })
+      try {
+        await a.play()
+        if (playRequest.current === request && audioRef.current === a) setPlayback({ url, playing: true, pending: false, error: false })
+      } catch {
+        if (playRequest.current === request && audioRef.current === a) {
+          setPlayback({ url, playing: false, pending: false, error: true })
+        }
+      } finally {
+        if (playRequest.current === request) {
+          playRequest.current = null
+          setPlayback((current) => current.url === url ? { ...current, pending: false } : current)
+        }
+      }
+    }
   }
 
-  const disabled = status !== 'ready'
+  const disabled = status !== 'ready' || playPending
   if (status === 'none') {
-    // seed parts 无 blob / OPFS 不可用 → 显式「音频不可用（样例）」静默态，别留一个点了没反应的按钮。
     return (
-      <div className="flex items-center gap-2 h-[28px] rounded-[14px] bg-page px-2 text-t3">
+      <div className="detail-media-error">
         <span className="flex size-3 items-center justify-center opacity-40">
           <PlayTriangle className="size-[10px]" />
         </span>
-        <span className="text-[11px] font-medium">{t('detail.audioUnavailable')}</span>
-        <span className="ml-auto text-[11px] font-medium tabular-nums">{formatDuration(durationSec)}</span>
+        <span>{t('detail.audioUnavailable')}</span>
+        <span className="detail-audio__duration">{formatDuration(durationSec)}</span>
+        <button type="button" onClick={retry}>{t('common.retry')}</button>
       </div>
     )
   }
   return (
-    <div className="flex items-center gap-2 h-[28px] rounded-[14px] bg-priS px-2">
-      <div className="relative flex items-center">
-        <span className={`flex size-3 items-center justify-center text-pri ${disabled ? 'opacity-40' : ''}`} aria-hidden="true">
-          {playing ? <PauseIcon className="size-[10px]" /> : <PlayTriangle className="size-[10px]" />}
-        </span>
+    <div className="flex flex-col gap-1">
+      <div className="detail-audio">
         <button
           type="button"
-          onClick={toggle}
+          onClick={() => void toggle()}
           disabled={disabled}
           aria-label={playing ? t('detail.aria.pause') : t('detail.aria.play')}
-          className="absolute left-1/2 top-1/2 size-11 -translate-x-1/2 -translate-y-1/2 cursor-pointer transition duration-base ease-out active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:cursor-not-allowed"
-        />
+          className="detail-audio__play"
+        >
+          {playing ? <PauseIcon className="size-[17px]" /> : <PlayTriangle className="size-[17px]" />}
+        </button>
+        <div className="detail-audio__wave">
+          {BAR_HEIGHTS.map((height, i) => (
+            <span key={i} aria-hidden="true" style={{ height }} className={i * duration < time * BAR_HEIGHTS.length ? 'played' : ''} />
+          ))}
+          <input
+            type="range"
+            min={0} max={duration} step="any" value={time}
+            disabled={status !== 'ready' || duration <= 0}
+            aria-label={t('detail.folio.seek')}
+            aria-valuetext={clock}
+            onChange={(event) => {
+              const audio = audioRef.current
+              if (!audio) return
+              audio.currentTime = Number(event.currentTarget.value)
+              updatePosition(audio)
+            }}
+          />
+        </div>
+        <span className="detail-audio__duration">{clock}</span>
+        {status === 'ready' && url && (
+          <audio
+            ref={audioRef}
+            src={url}
+            preload="metadata"
+            onLoadedMetadata={(event) => updatePosition(event.currentTarget)}
+            onDurationChange={(event) => updatePosition(event.currentTarget)}
+            onTimeUpdate={(event) => updatePosition(event.currentTarget)}
+            onPause={() => setPlayback((current) => ({ ...current, playing: false }))}
+            onEnded={() => setPlayback((current) => ({ ...current, playing: false }))}
+            onError={unavailable}
+            className="hidden"
+          />
+        )}
       </div>
-      <Waveform />
-      <span className="ml-auto text-[11px] font-medium tabular-nums text-pri">{formatDuration(durationSec)}</span>
-      {status === 'ready' && url && (
-        <audio ref={audioRef} src={url} onEnded={() => setPlaying(false)} className="hidden" />
-      )}
+      {playError && <p role="alert" className="text-[12px] text-catFail">{t('detail.playFailed')}</p>}
     </div>
   )
 }
 
-export function VideoThumb({ mediaRef, durationSec }: { mediaRef: string; durationSec: number }) {
+export function VideoThumb({ mediaRef, durationSec, photo = durationSec === 0 }: { mediaRef: string; durationSec: number; photo?: boolean }) {
   // 取真实媒体 blob：durationSec===0 → 图片（<img>）；>0 → 视频（<video controls>）。
-  // seed parts 无 blob → 显式「视频/图片不可用（样例）」静默态，与音频不可用一致。
   const t = useT()
-  const [status, setStatus] = useState<'loading' | 'ready' | 'none'>('loading')
-  const [url, setUrl] = useState<string | null>(null)
-
-  useEffect(() => {
-    // settled 协议（accept-pa F1，2026-10-03）：cleanup 仅在 acquire settle 后 release。
-    let cancelled = false
-    let settled = false
-    void (async () => {
-      try {
-        const r = await acquireMediaUrl(mediaRef)
-        settled = true
-        if (cancelled) { releaseMediaUrl(mediaRef); return }
-        if (!r) { setStatus('none'); return }
-        setUrl(r.url)
-        setStatus('ready')
-      } catch {
-        if (!cancelled) setStatus('none')
-      }
-    })()
-    return () => {
-      cancelled = true
-      if (settled) releaseMediaUrl(mediaRef)
-    }
-  }, [mediaRef])
+  const { status, url, retry, unavailable } = useMediaSource(mediaRef)
 
   if (status === 'none') {
     return (
-      <div className="flex aspect-video w-full items-center justify-center rounded-[12px] bg-page text-t3">
-        <span className="text-[11px] font-medium">
-          {durationSec === 0 ? t('detail.imageUnavailable') : t('detail.videoUnavailable')}
+      <div className="detail-media-error">
+        <span>
+          {photo ? t('detail.imageUnavailable') : t('detail.videoUnavailable')}
         </span>
+        <button type="button" onClick={retry}>{t('common.retry')}</button>
       </div>
     )
   }
 
   if (status === 'ready' && url) {
-    if (durationSec === 0) {
-      return <ImageZoomable src={url} />
+    if (photo) {
+      return <ImageZoomable key={url} src={url} onError={unavailable} />
     }
-    return <video controls src={url} className="w-full rounded-[12px]" />
+    return <video controls playsInline src={url} onError={unavailable} className="detail-media-frame" />
   }
 
-  // loading：保留占位渐变 + 播放钮（避免首屏跳）。
   return (
-    <div className="relative aspect-video w-full overflow-hidden rounded-[12px] bg-gradient-to-br from-brd to-page">
-      <span className="absolute left-1/2 top-1/2 flex size-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-pri text-card shadow">
+    <div className="detail-media-loading">
+      <span className="flex size-11 items-center justify-center rounded-full border border-pri/20">
         <PlayTriangle className="size-4" />
       </span>
     </div>
@@ -294,26 +362,14 @@ function mediaTypeLabel(part: EntryPart): string {
   if (part.type === 'text') return t('detail.partType.text')
   if (part.type === 'audio') return t('detail.partType.audio')
   // VideoPart with durationSec=0 is a photo; >0 is a video.
-  if (part.type === 'video') return part.durationSec === 0 ? t('detail.partType.image') : t('detail.partType.video')
+  if (part.type === 'video') return isPhotoPart(part) ? t('detail.partType.image') : t('detail.partType.video')
   return ''
 }
 
-// D7: media type badge — small colored chip distinguishing text/image/video/audio.
-// Helps the user (and visually signals to the LLM prompt builder) the modality.
 function MediaTypeBadge({ part }: { part: EntryPart }) {
-  const label = mediaTypeLabel(part)
-  // Color by modality: text=neutral, image=pri, video=teal, audio=amber.
-  const tone =
-    part.mediaType === 'image' || (part.mediaType === undefined && part.type === 'video' && part.durationSec === 0)
-      ? 'bg-priS text-pri'
-      : part.mediaType === 'video' || (part.mediaType === undefined && part.type === 'video' && part.durationSec > 0)
-        ? 'bg-teal-50 text-teal-600'
-        : part.mediaType === 'audio' || part.type === 'audio'
-          ? 'bg-amber-50 text-amber-600'
-          : 'bg-page text-t2'
   return (
-    <span className={`shrink-0 rounded-chip px-1.5 py-0.5 text-[10px] font-medium ${tone}`}>
-      {label}
+    <span className="shrink-0 text-pri">
+      {mediaTypeLabel(part)}
     </span>
   )
 }
@@ -326,17 +382,17 @@ export function LocationBadge({ location }: { location?: GeoPoint }) {
   const t = useT()
   if (!location) {
     return (
-      <p className="flex items-center gap-1 text-[11px] text-t3">
+      <p className="detail-location">
         <MapPin size={12} strokeWidth={2} />
-        {t('detail.locationNone')}
+        <span>{t('detail.locationNone')}</span>
       </p>
     )
   }
   const display = location.address ?? location.label ?? `${location.lat.toFixed(5)}, ${location.lng.toFixed(5)}`
   return (
-    <p className="flex items-center gap-1 text-[11px] text-t2">
-      <MapPin size={12} strokeWidth={2} className="shrink-0 text-pri" />
-      <span className="truncate">{display}</span>
+    <p className="detail-location">
+      <MapPin size={12} strokeWidth={2} className="text-pri" />
+      <span>{display}</span>
     </p>
   )
 }
@@ -346,33 +402,32 @@ export function PartView({ part, iso, location }: { part: EntryPart; iso: string
     part.type !== 'text' ? ' ' + formatDuration(part.durationSec) : ''
   }`
   return (
-    <Card className="flex flex-col gap-2">
-      <div className="flex items-center gap-2">
-        <p className="text-[11px] text-t3">{helper}</p>
-        {/* D7: media type badge — distinguishes photo/video/audio/text */}
+    <article className="detail-reading__media">
+      <div className="detail-source-part__meta flex items-center gap-3">
+        <p>{helper}</p>
         <MediaTypeBadge part={part} />
       </div>
       {part.type === 'text' && (
-        <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-ink">{part.content}</p>
+        <p className="detail-reading__text">{part.content}</p>
       )}
       {part.type === 'audio' && (
         <>
           {part.transcript && (
-            <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-ink">{part.transcript}</p>
+            <p className="detail-reading__text">{part.transcript}</p>
           )}
           <AudioPlayer mediaRef={part.ref} durationSec={part.durationSec} />
         </>
       )}
       {part.type === 'video' && (
         <>
-          <VideoThumb mediaRef={part.ref} durationSec={part.durationSec} />
+          <VideoThumb mediaRef={part.ref} durationSec={part.durationSec} photo={isPhotoPart(part)} />
           {part.transcript && (
-            <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-t2">{part.transcript}</p>
+            <p className="detail-transcript">{part.transcript}</p>
           )}
         </>
       )}
       {/* D5: show location on the first part's card (or wherever passed) */}
       {location && <LocationBadge location={location} />}
-    </Card>
+    </article>
   )
 }

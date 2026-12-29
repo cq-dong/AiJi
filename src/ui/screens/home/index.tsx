@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion, useTransform } from 'framer-motion'
-import { Mic, Trash2, X } from 'lucide-react'
-import { Button, EmptyState, SwipeableCard } from '@/ui/components'
+import { PenLine, Share2, Trash2, X } from 'lucide-react'
+import { Button, SwipeableCard } from '@/ui/components'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
 import type { Conversation, Entry } from '@/domain/types'
-import { dateKey, groupLabel, topDateLabel, windowGroups } from './helpers'
+import { dateKey, groupLabel, matchesFilter, windowGroups, type TimelineFilter } from './helpers'
+import { QuoteCard } from '@/ui/quoteCard'
 import { HomeHeader } from './HomeHeader'
 import { CompanionCard } from './CompanionCard'
 import { dismissGreeting, maybeGreeting } from '@/app/proactive'
@@ -16,6 +17,7 @@ import { di } from '@/app/di'
 import { JustSavedToast, OfflineBanner, PullIndicator } from './Banners'
 import { TimelineCard } from './TimelineCard'
 import { usePullToRefresh } from './usePullToRefresh'
+import './timeline.css'
 
 // 增量渲染页大小：首屏 30 条足够填满视口数倍，之后每次滚动到底再 +30。
 const PAGE = 30
@@ -43,7 +45,9 @@ export default function Home() {
   // 「今天」锚真实系统时钟（修复：曾锚最新条目日期——原型 seed 遗留，最新条目是几天前时
   // 其分组头/头部计数被错标「今天」）。空库同一天键，天然回落。
   const todayKey = dateKey(new Date().toISOString())
-  const todayCount = entries.filter((e) => dateKey(e.createdAt) === todayKey).length
+  const [filter, setFilter] = useState<TimelineFilter>('all')
+  const [category, setCategory] = useState('')
+  const issueCount = useMemo(() => entries.filter((e) => matchesFilter(e, 'issues')).length, [entries])
 
   const showOffline = !online
   const showJustSaved = justSaved
@@ -182,27 +186,34 @@ export default function Home() {
     [entries],
   )
 
+  // 先筛选再窗口化，图片等少见类型即使都在首屏以外也可找到。
+  const matching = useMemo(() => {
+    if (filter === 'all' && !category) return sorted
+    return sorted.filter((e) => (!category || aiByEntry[e.id]?.category === category) && matchesFilter(e, filter))
+  }, [sorted, aiByEntry, filter, category])
   const groups = useMemo(() => {
     const map = new Map<string, Entry[]>()
-    for (const e of sorted) {
+    for (const e of matching) {
       const k = dateKey(e.createdAt)
       const arr = map.get(k)
       if (arr) arr.push(e)
       else map.set(k, [e])
     }
-    return [...map.keys()]
-      .sort((a, b) => b.localeCompare(a))
-      .map((k) => ({ key: k, label: groupLabel(k, todayKey), entries: map.get(k)! }))
-  }, [sorted, todayKey])
+    return Array.from(map, ([key, entries]) => ({ key, entries }))
+  }, [matching])
+  const todayCount = groups.find((g) => g.key === todayKey)?.entries.length ?? 0
 
   const catMap = useMemo(() => new Map(categories.map((c) => [c.slug, c])), [categories])
-  const aiMap = useMemo(() => new Map(Object.entries(aiByEntry)), [aiByEntry])
 
   // P-A 性能（2026-10-03）：哨兵式增量渲染。首屏 PAGE 条，哨兵进视口再加载 PAGE 条；
   // 无 IntersectionObserver 的环境（老 WebView / jsdom）回落「加载更多」按钮。
+  const [blankDate, setBlankDate] = useState<string>()
+  const [sharingId, setSharingId] = useState<string | null>(null)
+  const pointerStart = useRef<{ x: number; y: number } | null>(null)
+  const sharing = sharingId ? entries.find((entry) => entry.id === sharingId) : undefined
   const [limit, setLimit] = useState(PAGE)
   const { visible, rendered } = windowGroups(groups, limit)
-  const hasMore = rendered < sorted.length
+  const hasMore = rendered < matching.length
   const sentinelRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const el = sentinelRef.current
@@ -218,10 +229,8 @@ export default function Home() {
   }, [hasMore])
 
   const banner = showOffline ? <OfflineBanner /> : showJustSaved ? <JustSavedToast /> : null
-  const hasTop = banner !== null
-
   return (
-    <div ref={ptrRef} className="px-4 pt-4 pb-6">
+    <div ref={ptrRef} className="folio-page home-timeline">
       {/* 下拉刷新指示器：高度随手势 pull 生长（0→阈值），refreshing 时停驻 48px。 */}
       <motion.div
         style={{ height: pull, opacity: indicatorOpacity }}
@@ -234,7 +243,20 @@ export default function Home() {
         </div>
       </motion.div>
 
-      <HomeHeader topDateLabel={topDateLabel(todayKey)} todayCount={todayCount} />
+      <HomeHeader
+        todayKey={todayKey}
+        todayCount={todayCount}
+        issueCount={issueCount}
+        categories={categories}
+        empty={isEmpty}
+        filter={filter}
+        category={category}
+        onFilter={(kind, slug) => {
+          setFilter(kind)
+          setCategory(slug)
+          setLimit(PAGE)
+        }}
+      />
 
       {/* P-D 伙伴问候卡：问候语区之下、横幅之上（spec §4）。点卡片跳 /chat；× 当日 dismiss。
           P-F ②：问候缺席时同槽位补「上周回顾」卡（二选一，不同时出现）。 */}
@@ -266,64 +288,81 @@ export default function Home() {
         </div>
       ) : null}
 
-      {hasTop && (
-        <div className="mt-3 flex flex-col gap-3">
-          {banner}
-        </div>
-      )}
+      {banner && <div className="mt-3">{banner}</div>}
 
       {/* Q6 ③ 配额警示卡：CompanionCard 之下、时间线之上。≥80% 当日可 dismiss，次日重出。 */}
       {showQuota && storageQuota && (
         <div
           role="alert"
-          className="mt-3 flex items-start gap-2 rounded-card border border-catPending/30 bg-catPending/10 px-4 py-3 text-[12px] leading-snug text-t2"
+          className="mt-3 flex items-center gap-2 text-[13px] leading-relaxed text-t2"
         >
           <span className="flex-1">{t('home.quota.body', { pct: Math.round(quotaRatio * 100) })}</span>
           <button
             type="button"
             aria-label={t('home.quota.dismiss')}
             onClick={dismissQuota}
-            className="shrink-0 text-t3 transition-colors duration-base hover:text-t2"
+            className="grid size-11 shrink-0 place-items-center text-t3 hover:text-t2"
           >
             <X size={14} />
           </button>
         </div>
       )}
 
-      <div className={hasTop ? 'mt-6' : 'mt-8'}>
+      <div className="mt-3">
         {isEmpty ? (
-          <EmptyState
-            icon={
-              <div className="flex size-24 items-center justify-center rounded-full bg-gradient-to-b from-priS to-priS/50 ring-1 ring-pri/10 shadow-glowPriSm">
-                <Mic size={36} className="text-pri" />
-              </div>
-            }
-            title={t('home.empty.title')}
-            subtitle={t('home.empty.subtitle')}
-            action={
-              <Button size="lg" onClick={() => navigate('/capture')}>
-                {t('home.empty.action')}
-              </Button>
-            }
-          />
+          <div className="flex flex-col items-center px-3 pt-[clamp(12px,5vh,60px)] text-center">
+            <div aria-hidden className="relative mb-7 h-[112px] w-[152px]">
+              <span className="absolute left-1 top-3 h-24 w-[76px] -rotate-[14deg] rounded-md border-[3px] border-white bg-[url('/print/night.webp')] bg-cover shadow-md" />
+              <span className="absolute right-1 top-3 h-24 w-[76px] rotate-[14deg] rounded-md border-[3px] border-white bg-[url('/print/bloom.webp')] bg-cover shadow-md" />
+              <span className="absolute inset-x-0 top-0 mx-auto h-[108px] w-[86px] rounded-md border-[3px] border-white bg-[url('/print/sail.webp')] bg-cover shadow-lg" />
+            </div>
+            <h2 className="font-print text-[22px] text-ink">{t('home.empty.title')}</h2>
+            <p className="mt-2 text-sm leading-relaxed text-t2">{t('home.empty.subtitle')}</p>
+            <Button size="lg" className="mt-6 min-w-36" onClick={() => navigate('/capture')}>
+              <PenLine size={17} />{t('home.empty.action')}
+            </Button>
+            <Button variant="ghost" size="lg" className="mt-1" onClick={() => setBlankDate(new Date().toISOString())}>
+              {t('home.empty.card')}
+            </Button>
+          </div>
+        ) : matching.length === 0 ? (
+          <div className="py-12 text-center" role="status">
+            <h2 className="font-print text-xl">{t('search.emptyTitle')}</h2>
+            <p className="mt-2 text-sm leading-relaxed text-t2">{t('search.emptyFilters')}</p>
+          </div>
         ) : (
-          <div className="flex flex-col gap-6">
-            {visible.map((g, gi) => (
+          <div
+            key={JSON.stringify([filter, category])}
+            className="home-days"
+            onPointerDownCapture={(e) => {
+              pointerStart.current = { x: e.clientX, y: e.clientY }
+            }}
+            onClickCapture={(e) => {
+              // 横滑结束时浏览器仍可能派发 click，避免误开详情、分享或删除。键盘点击不受影响。
+              const start = pointerStart.current
+              pointerStart.current = null
+              if (e.detail && start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
+                e.preventDefault()
+                e.stopPropagation()
+              }
+            }}
+          >
+            {visible.map((g) => (
               <section key={g.key}>
-                <h2 className="mb-2.5 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.08em] text-t3">
-                  {g.label}
-                  <span className="h-px flex-1 bg-gradient-to-r from-brd to-transparent" aria-hidden="true" />
+                <h2 className={g.key === todayKey && g === visible[0] ? 'sr-only' : 'home-day font-print'}>
+                  <time dateTime={g.key}>{groupLabel(g.key, todayKey)}</time>
                 </h2>
-                <div className="flex flex-col gap-2.5">
+                <div className="home-feed">
                   {/* 左滑删除（软删进回收站，30 天可恢复——非不可逆，swipe+点按两段确认）。
                       AnimatePresence 收移除退场（SwipeableCard 外层高度收拢+淡出）。 */}
                   <AnimatePresence initial={false}>
-                    {g.entries.map((e, ei) => {
-                      const ai = aiMap.get(e.id)
+                    {g.entries.map((e) => {
+                      const ai = aiByEntry[e.id]
                       const cat = ai ? catMap.get(ai.category) : undefined
                       return (
                         <SwipeableCard
                           key={e.id}
+                          className="home-swipe rounded-none"
                           rightActions={[
                             {
                               key: 'trash',
@@ -335,13 +374,16 @@ export default function Home() {
                             },
                           ]}
                         >
-                          <TimelineCard
-                            entry={e}
-                            ai={ai}
-                            catLabel={cat?.label}
-                            catAccent={cat?.accent}
-                            index={gi * 3 + ei}
-                          />
+                          <TimelineCard entry={e} ai={ai} catLabel={cat?.label} />
+                          <button
+                            type="button"
+                            className="home-share"
+                            aria-label={t('quote.open')}
+                            title={t('quote.open')}
+                            onClick={() => setSharingId(e.id)}
+                          >
+                            <Share2 size={15} strokeWidth={1.6} />
+                          </button>
                         </SwipeableCard>
                       )
                     })}
@@ -351,15 +393,17 @@ export default function Home() {
             ))}
           </div>
         )}
-          {hasMore &&
-            (typeof IntersectionObserver === 'undefined' ? (
-              <Button variant="ghost" size="sm" className="mx-auto" onClick={() => setLimit((l) => l + PAGE)}>
-                {t('home.loadMore')}
-              </Button>
-            ) : (
-              <div ref={sentinelRef} className="h-1" aria-hidden="true" />
-            ))}
+        {hasMore &&
+          (typeof IntersectionObserver === 'undefined' ? (
+            <Button variant="ghost" size="sm" className="mx-auto" onClick={() => setLimit((l) => l + PAGE)}>
+              {t('home.loadMore')}
+            </Button>
+          ) : (
+            <div ref={sentinelRef} className="h-1" aria-hidden="true" />
+          ))}
       </div>
+      {blankDate && <QuoteCard entry={{ createdAt: blankDate, parts: [] }} onClose={() => setBlankDate(undefined)} />}
+      {sharing && <QuoteCard key={sharing.id} entry={sharing} onClose={() => setSharingId(null)} />}
     </div>
   )
 }

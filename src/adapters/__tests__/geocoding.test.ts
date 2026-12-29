@@ -22,13 +22,13 @@ const state = vi.hoisted(() => ({
 }))
 vi.mock('@/app/di', () => ({ di: { auth: { refresh: state.refresh } } }))
 vi.mock('@/app/accountStore', () => ({ useAccountStore: { getState: () => ({ account: state.account }) } }))
-vi.mock('@/app/session', () => ({
-  localSession: { get: () => state.session, set: state.sessionSet, clear: state.sessionClear },
-}))
+import { localSession } from '@/app/session'
+import { SessionExpiredError } from '@/ports'
 
 import { reverseGeocode, enrichLocation } from '@/adapters/geocoding'
 
 beforeEach(() => {
+  localStorage.clear()
   state.account = null
   state.session = null
   state.refresh.mockReset()
@@ -43,7 +43,7 @@ afterEach(() => {
 // 按 URL 路由的假 fetch：高德 / Nominatim / 后端代理各自返回预定响应或抛错。
 type Res = Partial<Response> | (() => Promise<never>)
 function mockFetchRouter(routes: { gaode?: Res; nominatim?: Res; backend?: Res }) {
-  const fn = vi.fn(async (input: unknown) => {
+  const fn = vi.fn<typeof fetch>(async (input) => {
     const url = String(input)
     const pick = url.includes('amap.com') ? routes.gaode : url.includes('nominatim') ? routes.nominatim : routes.backend
     if (!pick) throw new Error('unexpected url: ' + url)
@@ -53,7 +53,7 @@ function mockFetchRouter(routes: { gaode?: Res; nominatim?: Res; backend?: Res }
   vi.stubGlobal('fetch', fn)
   return fn
 }
-const callsTo = (fn: ReturnType<typeof vi.fn>, marker: string) =>
+const callsTo = (fn: ReturnType<typeof mockFetchRouter>, marker: string) =>
   fn.mock.calls.filter((c) => String(c[0]).includes(marker))
 
 const GAODE_OK = {
@@ -108,7 +108,7 @@ describe('reverseGeocode · ① 高德直连（opts.key）', () => {
 describe('reverseGeocode · ② 后端代理（无 key + network 账号 + JWT + BASE）', () => {
   function asNetwork() {
     state.account = { type: 'network' }
-    state.session = { jwt: 'jwt-1' }
+    localSession.set({ jwt: 'jwt-1', refreshToken: 'r1', expiresAt: '2099-01-01' })
     vi.stubEnv('VITE_AIJI_BACKEND_BASE', 'https://api.test')
   }
 
@@ -117,16 +117,16 @@ describe('reverseGeocode · ② 后端代理（无 key + network 账号 + JWT + 
     const fn = mockFetchRouter({ backend: { ok: true, json: async () => ({ address: '上海市黄浦区' }) } as Response })
     expect(await reverseGeocode(31.23, 121.47)).toBe('上海市黄浦区')
     expect(fn).toHaveBeenCalledTimes(1)
-    const [url, init] = fn.mock.calls[0] as [string, RequestInit]
+    const [url, init] = fn.mock.calls[0]
     expect(url).toContain('https://api.test/api/geocode/reverse?')
     expect(url).toContain('lat=31.23')
     expect(url).toContain('lng=121.47')
-    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer jwt-1')
+    expect(init?.headers).toHaveProperty('Authorization', 'Bearer jwt-1')
   })
 
   it('401 → refresh 换新 JWT 重试一次 → 成功；localSession.set 被调', async () => {
     asNetwork()
-    state.refresh.mockResolvedValue({ jwt: 'jwt-2' })
+    state.refresh.mockResolvedValue({ jwt: 'jwt-2', refreshToken: 'r2', expiresAt: '2099-01-01' })
     const backend = vi
       .fn()
       .mockResolvedValueOnce({ ok: false, status: 401 })
@@ -134,16 +134,16 @@ describe('reverseGeocode · ② 后端代理（无 key + network 账号 + JWT + 
     vi.stubGlobal('fetch', vi.fn(async () => backend()))
     expect(await reverseGeocode(23.13, 113.26)).toBe('广州市天河区')
     expect(state.refresh).toHaveBeenCalledTimes(1)
-    expect(state.sessionSet).toHaveBeenCalledWith({ jwt: 'jwt-2' })
+    expect(localSession.get()?.jwt).toBe('jwt-2')
     expect(backend).toHaveBeenCalledTimes(2)
   })
 
   it('401 + refresh 失败 → 清 session，回落 Nominatim', async () => {
     asNetwork()
-    state.refresh.mockRejectedValue(new Error('refresh 401'))
+    state.refresh.mockRejectedValue(new SessionExpiredError())
     const fn = mockFetchRouter({ backend: { ok: false, status: 401 } as Response, nominatim: NOMINATIM_OK })
     expect(await reverseGeocode(39.99, 116.48)).toBe('望京街道, 朝阳区, 北京市')
-    expect(state.sessionClear).toHaveBeenCalledTimes(1)
+    expect(localSession.get()).toBeNull()
     expect(callsTo(fn, 'nominatim')).toHaveLength(1)
   })
 
@@ -157,7 +157,7 @@ describe('reverseGeocode · ② 后端代理（无 key + network 账号 + JWT + 
 
   it('BASE 为空串 → 后端通道空转（不发请求），直接 Nominatim', async () => {
     state.account = { type: 'network' }
-    state.session = { jwt: 'jwt-1' }
+    localSession.set({ jwt: 'jwt-1', refreshToken: 'r1', expiresAt: '2099-01-01' })
     // 显式置空：.env.local 里配了 VITE_AIJI_BACKEND_BASE，会经 vite env 加载渗入
     // import.meta.env，不 stub 就不是"未配置"分支。
     vi.stubEnv('VITE_AIJI_BACKEND_BASE', '')

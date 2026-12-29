@@ -55,7 +55,7 @@ describe('parseIntentJson · 新字段白名单', () => {
     expect(q.scope).toEqual({ type: 'day', range: '2026-09-29' })
     expect(q.keywords).toEqual(['跑步'])
     expect(q.categorySlugs).toEqual(['idea'])
-    expect((q as Record<string, unknown>).unknown).toBeUndefined()
+    expect(q).not.toHaveProperty('unknown')
     // 旧回归：categorySlugs 空数组 → undefined
     expect(parseIntentJson('{"scope":null,"keywords":[],"categorySlugs":[]}').categorySlugs).toBeUndefined()
     expect(parseIntentJson('{"scope":null,"keywords":[]}').kind).toBeUndefined()

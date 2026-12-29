@@ -7,12 +7,12 @@ import { createRoot, type Root } from 'react-dom/client'
 import type { Entry } from '@/domain/types'
 
 const { backStack } = vi.hoisted(() => {
-  const stack: Array<() => void> = []
+  const stack: Array<() => void | false> = []
   return { backStack: stack }
 })
 
 vi.mock('@/app/backButton', () => ({
-  pushBackHandler: (fn: () => void) => {
+  pushBackHandler: (fn: () => void | false) => {
     backStack.push(fn)
     return () => {
       const i = backStack.indexOf(fn)
@@ -48,12 +48,15 @@ const TRASHED_ENTRY: Entry = {
   deletedAt: '2026-10-01T08:00:00.000Z',
 }
 
-// 模拟真实 backButton：pop 栈顶后执行（先 pop 再调，与 initBackButton 一致）。
+// Match initBackButton: a busy dialog returns false and keeps its handler.
 async function pressBack() {
-  const top = backStack.pop()
+  const top = backStack.at(-1)
   expect(top, '栈里应有已注册的 handler').toBeDefined()
   await act(async () => {
-    top!()
+    if (top!() !== false) {
+      const index = backStack.indexOf(top!)
+      if (index !== -1) backStack.splice(index, 1)
+    }
   })
 }
 
@@ -111,7 +114,7 @@ describe('Trash 确认 dialog 硬件返回（D1）', () => {
     expect(backStack.length).toBe(1)
     await pressBack()
     // back = onClose = 取消语义：dialog 卸载、不发生删除
-    expect(container.textContent).not.toContain('永久删除')
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
     expect(deleteEntryMock).not.toHaveBeenCalled()
     expect(backStack.length).toBe(0)
   })
@@ -120,6 +123,24 @@ describe('Trash 确认 dialog 硬件返回（D1）', () => {
     await act(async () => {
       root!.render(<Trash />)
     })
+    expect(backStack.length).toBe(0)
+  })
+
+  it('pending 永久删除期间两次返回均不穿透，失败后可取消', async () => {
+    let reject!: (error: Error) => void
+    const deletion = new Promise<void>((_, rej) => { reject = rej })
+    deleteEntryMock.mockReturnValue(deletion)
+    await openConfirmDialog()
+    const dialog = container.querySelector('[role="dialog"]')!
+    const confirm = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === '永久删除')!
+    await click(confirm)
+    await pressBack()
+    await pressBack()
+    expect(backStack.length).toBe(1)
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull()
+    await act(async () => { reject(new Error('storage failed')); await deletion.catch(() => {}) })
+    await pressBack()
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
     expect(backStack.length).toBe(0)
   })
 })

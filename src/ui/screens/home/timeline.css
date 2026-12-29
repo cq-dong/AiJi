@@ -1,0 +1,230 @@
+/* AppShell 提供品牌和滚动容器。仅在时间线显示时让顶栏、内容和下方留白同色。 */
+.aji-frame:has(.home-timeline),
+.home-timeline .home-swipe > .bg-card {
+  background: var(--folio-paper);
+}
+
+.home-timeline {
+  --home-gutter: 24px;
+  --home-rail: 49px;
+  --home-gap: 16px;
+  --home-rule: rgb(var(--c-brd));
+  min-height: 100%;
+  padding: 12px var(--home-gutter) 24px;
+  overflow-wrap: anywhere;
+}
+.home-timeline :is(button, select, article) {
+  scroll-margin-top: 78px;
+  scroll-margin-bottom: max(calc(82px + var(--safe-bottom, 0px)), var(--safe-ime, 0px));
+}
+.home-timeline :is(button, select, article):focus-visible {
+  outline: 2px solid rgb(var(--c-pri));
+  outline-offset: -2px;
+}
+
+.home-date {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--folio-paper);
+  min-height: 70px;
+  padding-block: 8px 16px;
+  border-bottom: 1px solid var(--home-rule);
+  outline: none;
+}
+.home-date h1 {
+  font-size: 30px;
+  letter-spacing: -.018em;
+  line-height: 1.49;
+}
+.home-count {
+  margin-left: auto;
+  text-align: right;
+  font-size: 13px;
+  color: rgb(var(--c-t2));
+}
+.home-filter-toggle {
+  display: grid;
+  place-items: center;
+  margin-inline: -8px -12px;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  color: rgb(var(--c-t2));
+}
+.home-date[data-away="true"] {
+  padding-block: 12px;
+}
+.home-today {
+  margin-right: auto;
+  font-size: 14px;
+}
+.home-today, .home-selection button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  color: rgb(var(--c-pri));
+}
+.home-selection, .home-filters {
+  color: rgb(var(--c-t2));
+  font-size: 13px;
+  border-bottom: 1px solid var(--home-rule);
+}
+.home-selection, .home-kinds, .home-category {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.home-selection button {
+  min-width: 0;
+}
+.home-selection svg {
+  flex-shrink: 0;
+}
+.home-kinds button {
+  min-height: 44px;
+  min-width: 44px;
+}
+.home-category select {
+  min-height: 44px;
+  min-width: 0;
+  max-width: 70%;
+  text-align: right;
+  text-overflow: ellipsis;
+  color: rgb(var(--c-pri));
+  background-color: var(--folio-paper);
+}
+.home-timeline :is(button[aria-pressed="true"], .home-filter-toggle[data-active="true"], .home-filter-toggle[aria-expanded="true"]) {
+  color: rgb(var(--c-pri));
+  font-weight: 600;
+}
+.home-kinds [aria-pressed="true"], .home-selection [aria-pressed="true"] {
+  box-shadow: inset 0 -2px rgb(var(--c-pri));
+}
+
+.home-day {
+  margin-block: 22px 8px;
+  font-size: 22px;
+  line-height: 1.5;
+}
+.home-entry {
+  display: grid;
+  grid-template-columns: var(--home-rail) minmax(0, 1fr);
+  gap: var(--home-gap);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.home-rail {
+  position: relative;
+  padding-top: 22px;
+  color: rgb(var(--c-t2));
+  font-size: 12px;
+  line-height: 20px;
+}
+.home-rail::before, .home-rail::after {
+  position: absolute;
+  content: "";
+}
+.home-rail::before {
+  inset-block: 0;
+  right: 1px;
+  width: 1px;
+  background: var(--home-rule);
+}
+.home-rail::after {
+  top: 29px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgb(var(--c-pri) / .3);
+  box-shadow: 0 0 0 4px var(--folio-paper);
+}
+.home-swipe:first-child .home-rail::after {
+  background: rgb(var(--c-pri));
+}
+.home-flow {
+  min-width: 0;
+  padding-block: 22px;
+  border-bottom: 1px solid var(--home-rule);
+}
+.home-swipe:last-child .home-flow {
+  border-bottom: 0;
+}
+.home-meta, .home-audio, .home-video, .home-video > span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: rgb(var(--c-pri));
+  font-size: 12px;
+  line-height: 20px;
+}
+.home-meta {
+  padding-right: 44px;
+}
+.home-share {
+  position: absolute;
+  top: 10px;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 2px;
+  width: 44px;
+  height: 44px;
+  color: rgb(var(--c-t3));
+}
+.home-title, .home-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.home-title {
+  margin-top: 5px;
+  font-size: 20px;
+  line-height: 1.48;
+}
+.home-preview {
+  margin-top: 6px;
+  font-size: 16px;
+  line-height: 1.9;
+  color: rgb(var(--c-t2));
+}
+/* 有标题时是两行摘要。没有标题则直接展示正文。 */
+.home-title + .home-preview {
+  font-size: 14px;
+  line-height: 1.76;
+}
+.home-photos, .home-video {
+  margin-top: 11px;
+}
+.home-video {
+  gap: 12px;
+}
+.home-audio {
+  margin-top: 6px;
+}
+@media (hover: hover) {
+  .home-entry:hover .home-title, .home-share:hover, .home-filter-toggle:hover {
+    color: rgb(var(--c-pri));
+  }
+}
+@media (max-width: 369px) {
+  .home-timeline {
+    --home-gutter: 16px;
+    --home-rail: 46px;
+    --home-gap: 12px;
+  }
+  .home-date h1 {
+    font-size: 26px;
+  }
+  .home-count {
+    font-size: 12px;
+  }
+}

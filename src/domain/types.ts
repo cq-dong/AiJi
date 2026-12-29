@@ -29,6 +29,11 @@ export interface AudioPart {
 }
 
 export interface VideoPart {
+  // Photos retain their existing media references and position in Entry.parts.
+  // Optional metadata keeps older drafts, archives and synced notes readable.
+  caption?: string
+  width?: number
+  height?: number
   type: 'video'
   ref: string
   durationSec: number
@@ -75,9 +80,11 @@ export interface Entry {
   createdAt: string // ISO
   updatedAt: string // ISO
   parts: EntryPart[]
+  title?: string // Optional title supplied during capture
   moodSelf?: string // 可选用户自标情绪侧面
   location?: GeoPoint // 记录地点（settings.recordLocation 开时，采集时取一次）
   status: EntryStatus
+  mediaChangedAt?: string // Last change to the ordered photo/video set.
   aiId?: string // 指向当前 EntryAi
   // D25: 最近一次 AI 处理失败的具体原因（processEntry catch 块写入，成功时清空）。
   // 让 FailedBody 显示可操作信息（如「LLM BYOK 未配置」「内容为空」），而非泛泛「网络异常」，
@@ -88,9 +95,13 @@ export interface Entry {
   // Kept separate from EntryStatus (AI-processing state) so recover = clear field, no
   // need to remember pre-delete status.
   deletedAt?: string
+  // Private space timestamp. When set, the entry is hidden from home, search,
+  // categories, summaries, and AI chat until unlocked inside the Private Space.
+  privateAt?: string
 }
 
 export interface EntryAi {
+  manualFields?: ('summary' | 'titleSuggestion' | 'tags' | 'category')[]
   id: string
   entryId: string
   version: number
@@ -169,10 +180,11 @@ export interface Aggregate {
 }
 
 // Wave 4: multi-row persistent capture drafts. Lets a user pause multiple in-progress
-// entries and resume any later from the drafts view. title is UI-only (not on Entry).
-// Wave 3 used single-row key=1; v5 upgrade clears stale rows (dev data, acceptable loss).
+// entries and resume any later from the drafts view.
+// Legacy unowned/numeric-key drafts remain in a separate read-only recovery table.
 export interface Draft {
   id: string
+  ownerId?: string // Always set by the active StoragePort; optional for old exports.
   parts: EntryPart[]
   title?: string
   location?: GeoPoint
@@ -184,7 +196,7 @@ export interface Settings {
   llmProvider: string
   apiKeyRef?: string
   llmUrl?: string // BYOK endpoint (OpenAI-compatible chat completions)
-  llmModel?: string // e.g. 'deepseek-v4-flash'
+  llmModel?: string // e.g. 'deepseek-flash'
   // embedding 模型（2026-10-03 P-B 语义召回，BYOK 先行）：缺省 'text-embedding-3-small'。
   // 本期无设置页 UI，字段为未来留口；复用 BYOK baseUrl/key。
   embeddingModel?: string
@@ -194,6 +206,7 @@ export interface Settings {
   recordLocation: boolean
   dailyReminder: boolean
   theme: 'light' | 'dark' | 'system'
+  profileCover?: 'sail' | 'coast' | 'night' | 'bloom' | 'auto'
   // A2: 首次运行 onboarding gating。onboarding 完成 → true；absent/undefined 视为未完成（存量用户首次也会见一次 onboarding，符合引入 gating 的预期）。
   onboarded?: boolean
   // Wave 3: aggregate digest verbosity (1-5, default 3). Stored on Aggregate so
@@ -211,10 +224,8 @@ export interface Settings {
   // Vision: classify 附图/视频帧总开关（默认 true）；videoFrameIntervalSec=视频抽帧间隔（默认 10s）。
   videoVisionEnabled: boolean
   videoFrameIntervalSec: number
-  // 独立 VLM（vision-language model）走多模态 classify，文本 classify 仍走主 LLM（DeepSeek）。
-  // 典型：vlmModel=qwen3.5-flash on Aliyun PI。vlmKeyRef='vlm:key' → SecretStorePort。
-  // 未配（undefined）→ 含图条目 classify 回落主 LLM（若主 LLM 不支持 image_url 则 §5.2 降级纯文本）。
-  vlmProvider: string
+  // Historical rows only. Retain these fields during updates without using them for routing.
+  vlmProvider?: string
   vlmUrl?: string
   vlmModel?: string
   vlmKeyRef?: string
@@ -248,7 +259,21 @@ export type ChatIntentKind = 'recall' | 'weather' | 'search' | 'action'
 
 // LLM intent 轮解析问句→结构化 query。scope 为时间约束（null=不限时间）；
 // keywords 用于本地 substring 召回；categorySlugs 可选过滤。LLM 不参与检索，只解析意图。
+export interface ChatContext {
+  history: { role: ChatMessageRole; content: string; date?: string }[]
+  summary?: string
+  signal?: AbortSignal
+}
+
+export type NoteActionOp = 'changeCategory' | 'createReminder' | 'deleteEntry' | 'renameEntry' | 'appendText' | 'replaceText'
+
 export interface ChatQuery {
+  mode?: 'lookup' | 'review' | 'progress' | 'analysis' | 'conversation'
+  // The original question remains visible. Rewrite is used only for local recall.
+  standalone?: string
+  followUp?: boolean
+  clarification?: string
+
   scope: { type: AggregateScopeType; range: string } | null
   keywords: string[]
   categorySlugs?: string[]
@@ -264,7 +289,9 @@ export interface ChatQuery {
   // createReminder：reminderLabel=提醒文本原文；dueAt=intent 轮 LLM 直接解析自然语言时间为 ISO 8601
   // （prompt 给了 nowIso，「明天下午三点」→ 绝对时间戳；解析不出 → 缺省走模板追问，不落库）。
   action?: {
-    op?: 'changeCategory' | 'createReminder' | 'deleteEntry'
+    op?: NoteActionOp
+    text?: string
+    oldText?: string
     entryHint: string
     categorySlug?: string
     categoryLabel?: string
@@ -273,8 +300,28 @@ export interface ChatQuery {
   }
 }
 
-// 压缩传给 answer LLM 的召回条目（token 预算：top-8 × ≤120 字 excerpt ≈ 3-4K input）。
+// 旧的 AI 说明按图片/视频整组保存。没有单张依据时省略 ref。
+export interface MediaAnchor {
+  kind: 'caption' | 'ai' | 'transcript'
+  group: 'images' | 'videos'
+  ref?: string
+}
+
+export interface ChatSource {
+  id: string
+  excerpt: string
+  media?: MediaAnchor
+}
+
+// 压缩传给 answer LLM 的召回条目。ref 只供客户端定位，不拼入提示词。
 export interface ChatCite {
+  // Machine-generated descriptions of existing media, separate from user-authored text.
+  mediaDescription?: EntryAi['mediaDescription']
+  groupDescriptions?: MediaAnchor['group'][]
+  mediaExcerpt?: { text: string; media: MediaAnchor }
+  captions?: string[]
+  captionOrdinal?: string
+  title?: string
   id: string
   createdAt: string
   categorySlug: string
@@ -288,7 +335,7 @@ export type ChatMessageRole = 'user' | 'assistant'
 
 // 用户消息只存 content；AI 消息存 content + citedEntryIds（后校验剔非法后的子集）。
 // error 非空时 content 是失败文案、citedEntryIds 空。
-// trace：AI 消息的思维链/操作过程（理解→召回→组织），UI 默认折叠可展开。
+// trace 只记录意图与召回信息，供回答依据展示。
 export interface ChatTrace {
   intent?: {
     keywords: string[]
@@ -302,10 +349,18 @@ export interface ChatTrace {
   }
   recalled?: { id: string; label: string; score?: number }[]
   error?: string // 真实失败原因（error 消息才填）
-  // 思考模型推理全文（2026-09-28 流式输出）：流式期间逐帧累积实时渲染，结束后保留可回看。
+  // 仅兼容旧记录。新会话不显示或持久化模型推理。
   reasoning?: string
 }
 export interface ChatMessage {
+  replyToMessageId?: string
+  actionReceiptFor?: string
+  interrupted?: 'network' | 'stopped' | 'reload'
+  sources?: ChatSource[]
+  webSources?: { title: string; url: string }[]
+  followUps?: string[]
+  retryable?: boolean
+
   id: string
   role: ChatMessageRole
   content: string
@@ -326,10 +381,34 @@ export interface ChatMessage {
   // createReminder：无条目解析，candidates 空、reminderLabel/reminderDueAt 填好即 pending 卡。
   // deleteEntry：复用 changeCategory 的条目解析（entryHint→候选），确认后 trashEntry 软删。
   action?: {
-    op?: 'changeCategory' | 'createReminder' | 'deleteEntry'
+    op?: NoteActionOp
+    text?: string
+    oldText?: string
     entryHint: string
-    status: 'pending' | 'ambiguous' | 'done' | 'cancelled' | 'notFound'
-    candidates: { entryId: string; label: string; fromCategory: string }[]
+    status: 'pending' | 'ambiguous' | 'done' | 'cancelled' | 'notFound' | 'stale' | 'undone'
+    candidates: {
+      entryId: string
+      label: string
+      fromCategory: string
+      fromCategoryLabel?: string
+      updatedAt?: string
+      createdAt?: string
+      title?: string
+      excerpt?: string
+      aiVersion?: number
+      analysisId?: string
+    }[]
+    appliedEntryId?: string
+    undo?: {
+      updatedAt: string
+      aiVersion: number
+      analysisId?: string
+      partIndex?: number
+      offset?: number
+      deletedAt?: string
+      createdCategoryAt?: string
+      priorManualFields?: EntryAi['manualFields']
+    }
     toCategorySlug: string
     toCategoryLabel: string
     isNewCategory?: boolean
@@ -369,6 +448,8 @@ export interface EntryEmbedding {
 
 // LLM answer 轮返回。citedEntryIds 必须来自传入 cites 的 id 集——port 层后校验剔非法。
 export interface ChatAnswer {
+  followUps?: string[]
+  incomplete?: boolean
   answer: string
   citedEntryIds: string[]
 }
