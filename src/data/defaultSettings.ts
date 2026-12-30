@@ -22,4 +22,7 @@ export const seedSettings = {
   videoFrameIntervalSec: 10,
   geocodingKeyRef: undefined,
   keySource: 'byok' as const,
+  // Default cloud sync on for network accounts unless the user explicitly turns it off.
+  // With syncEnabled omitted, login never pulled cloud entries/media (photos/audio appeared missing).
+  syncEnabled: true,
 }

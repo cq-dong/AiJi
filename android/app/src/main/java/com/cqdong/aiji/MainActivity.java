@@ -30,6 +30,7 @@ public class MainActivity extends BridgeActivity {
         // 透出 splash 或主题色深色块，形成顶部黑条或页面断层。
         int paper = Color.rgb(0xff, 0xfe, 0xfa);
         getWindow().setBackgroundDrawable(new ColorDrawable(paper));
+        getWindow().getDecorView().setBackgroundColor(paper);
         getWindow().setStatusBarColor(paper);
         getWindow().setNavigationBarColor(paper);
         // 后端跑在 http://106.54.26.195（暂无域名/HTTPS）。WebView 起自 androidScheme:https

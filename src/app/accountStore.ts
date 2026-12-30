@@ -37,8 +37,10 @@ async function setKeySourceBuiltin(scope: IdentityScope): Promise<void> {
   try {
     const s = await di.storage.getSettings()
     if (!isIdentityCurrent(scope)) return
-    if (s.keySource !== 'builtin') {
-      await di.storage.saveSettings({ ...s, keySource: 'builtin' })
+    // Ensure syncEnabled is explicitly true for legacy users whose settings row predates
+    // the field (undefined previously disabled auto-pull of cloud entries & media).
+    if (s.keySource !== 'builtin' || s.syncEnabled === undefined) {
+      await di.storage.saveSettings({ ...s, keySource: 'builtin', syncEnabled: s.syncEnabled !== false })
     }
   } catch (e) {
     console.error('[accountStore] set keySource=builtin failed', e)

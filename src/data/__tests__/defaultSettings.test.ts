@@ -28,6 +28,7 @@ describe('defaultSettings module (d1-perf a)', () => {
         'sttModel',
         'sttProvider',
         'sttUrl',
+        'syncEnabled',
         'theme',
         'videoFrameIntervalSec',
         'videoVisionEnabled',
