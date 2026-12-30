@@ -3,7 +3,7 @@
     <!-- 系统 splash 背景色 = 开屏整图(splash.webp)平均色 #E5E3ED，让系统开屏(纯色块)→
          JS 整图 overlay 过渡无色差。整图层在 SplashOverlay.tsx，此色仅 Android 12+ 系统
          splash 那段 ~0.3s 顶白屏用。 -->
-    <color name="splash_bg">#E5E3ED</color>
+    <color name="splash_bg">#F3EFE6</color>
     <!-- styles.xml AppTheme 引用（补齐缺失定义）。 -->
     <color name="colorPrimary">#4F46E5</color>
     <color name="colorPrimaryDark">#3730A3</color>
