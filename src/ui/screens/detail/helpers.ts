@@ -1,13 +1,29 @@
+import { ALL_PRESET_CATEGORIES, getPresetCategory, presetLabel } from '@/domain/categoryCatalog'
+import { getCurrentLang } from '@/app/currentLang'
 import { t } from '@/app/i18n'
 import { isPhotoPart } from '@/domain/mediaRef'
+import { meetingTranscript } from '@/domain/meeting'
 import type { Category, EntryPart, Tag } from '@/domain/types'
 
 export type ChipTone = 'default' | 'idea' | 'project' | 'pending' | 'fail'
 
+// Some imported recordings only have timed turns. Use the same plain text
+// as the pipeline for editing and locating citations, without writing it back.
+export function detailText(part: EntryPart): string {
+  if (part.type === 'text') return part.content
+  if (!part.transcript && part.type === 'audio' && part.meeting?.turns?.length) {
+    return meetingTranscript(part.meeting, getCurrentLang())
+  }
+  return part.transcript ?? ''
+}
+
 // 接受 store 数据作参数（屏实现传 useUiStore 的 categories/tags）。
 // 不再依赖模块顶层 seed Map——涌现类别/标签由 LLM 落库后经 store 派发，此处只做纯查表。
 export function categoryLabel(slug: string, categories: Category[]): string {
-  return categories.find((c) => c.slug === slug)?.label ?? slug
+  const label = categories.find(c => c.slug === slug)?.label
+  if (label) return label
+  const preset = getPresetCategory(slug) ?? ALL_PRESET_CATEGORIES.find(c => c.aliases.includes(slug))
+  return preset ? presetLabel(preset, getCurrentLang()) : slug
 }
 
 export function categoryTone(slug: string, categories: Category[]): ChipTone {

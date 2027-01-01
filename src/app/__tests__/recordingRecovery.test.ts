@@ -42,6 +42,139 @@ beforeEach(() => {
 })
 
 describe('interrupted recording recovery', () => {
+  it('recovers each pending meeting with its own hint, even when the next snapshot lacks it', async () => {
+    const options = { draftId: 'draft-1', ownerId: 'owner-a', mime: 'audio/webm' }
+    beginRecordingCheckpoint({ ...options, sessionId: 'a', baseParts: [], meeting: { speakerCount: 4 } })
+    await writeRecordingChunk('a', 0, new Blob(['first']))
+    updateRecordingCheckpoint('a', { chunkCount: 2, durationSec: 2, bookmarks: [0, 1] })
+    beginRecordingCheckpoint({
+      ...options, sessionId: 'b', meeting: {},
+      baseParts: [{ type: 'audio', ref: 'audio-a', durationSec: 2 }],
+    })
+    await writeRecordingChunk('b', 0, new Blob(['second']))
+    updateRecordingCheckpoint('b', { chunkCount: 1, durationSec: 1 })
+    __resetRecordingCheckpointRuntimeForTests()
+    const { storage, drafts } = makeStorage()
+
+    await recoverInterruptedRecordings(storage, 'owner-a')
+    expect(drafts.get('draft-1')?.parts).toMatchObject([
+      { ref: 'audio-a', durationSec: 1, bookmarks: [0], meeting: { speakerCount: 4 } },
+      { ref: 'audio-b', durationSec: 1, meeting: {} },
+    ])
+  })
+
+  it('validates existing meeting results against the recovered prefix without losing transcripts', async () => {
+    const options = { draftId: 'draft-1', ownerId: 'owner-a', mime: 'audio/webm' }
+    const turn = { speaker: 1, startMs: 0, endMs: 3001, text: '保留' }
+    const meeting = { turns: [turn], names: { 1: ' 小林 ', 2: '未知' } }
+    const audio = { type: 'audio' as const, durationSec: 5, transcript: '原文' }
+    beginRecordingCheckpoint({ ...options, sessionId: 'a', baseParts: [], meeting: {} })
+    await writeRecordingChunk('a', 0, new Blob(['prefix']))
+    updateRecordingCheckpoint('a', { chunkCount: 5, durationSec: 5, finalized: '旧预览' })
+    beginRecordingCheckpoint({
+      ...options, sessionId: 'b', baseParts: [
+        { ...audio, ref: 'audio-a', meeting },
+        { ...audio, ref: 'resumed', meeting },
+        { type: 'text', content: '备注', meeting } as Entry['parts'][number],
+      ],
+    })
+    await writeRecordingChunk('b', 0, new Blob(['ordinary']))
+    updateRecordingCheckpoint('b', { chunkCount: 1, durationSec: 1 })
+    __resetRecordingCheckpointRuntimeForTests()
+    const { storage } = makeStorage()
+    const [draft] = await recoverInterruptedRecordings(storage, 'owner-a')
+    expect(draft.parts[0]).toMatchObject({ ref: 'audio-a', transcript: '原文', durationSec: 1 })
+    expect(draft.parts[0]).not.toHaveProperty('meeting')
+    expect(draft.parts[1]).toEqual({ ...audio, ref: 'resumed', meeting: { turns: [turn], names: { 1: '小林' } } })
+    expect(draft.parts[2]).toEqual({ type: 'text', content: '备注' })
+    expect(draft.parts[3]).not.toHaveProperty('meeting')
+  })
+
+  it('keeps the last fractional second and drops marks outside the recorded duration', async () => {
+    begin()
+    await writeRecordingChunk('session-1', 0, new Blob(['a']))
+    await writeRecordingChunk('session-1', 1, new Blob(['b']))
+    updateRecordingCheckpoint('session-1', { bookmarks: [1, 0, 1, -1, 0.5, 2] })
+    updateRecordingCheckpoint('session-1', { chunkCount: 2, durationSec: 1.2, finalized: '录音' })
+    __resetRecordingCheckpointRuntimeForTests()
+    const { storage } = makeStorage()
+
+    const [draft] = await recoverInterruptedRecordings(storage, 'owner-a')
+    expect(draft.parts[1]).toMatchObject({ type: 'audio', durationSec: 2, bookmarks: [0, 1], transcript: '录音' })
+  })
+
+  it('bounds each clip by its own contiguous prefix, including a longer base snapshot', async () => {
+    begin()
+    await writeRecordingChunk('session-1', 0, new Blob(['first']))
+    await writeRecordingChunk('session-1', 2, new Blob(['orphan']))
+    updateRecordingCheckpoint('session-1', { chunkCount: 3, durationSec: 3, bookmarks: [0, 1, 2] })
+    beginRecordingCheckpoint({
+      sessionId: 'session-2', draftId: 'draft-1', ownerId: 'owner-a', mime: 'audio/webm',
+      baseParts: [{
+        type: 'audio', ref: 'audio-session-1', durationSec: 3, transcript: '第一段', bookmarks: [0, 1, 2],
+      }],
+    })
+    await writeRecordingChunk('session-2', 0, new Blob(['second']))
+    await writeRecordingChunk('session-2', 1, new Blob(['-end']))
+    updateRecordingCheckpoint('session-2', {
+      chunkCount: 3, durationSec: 3, bookmarks: [1, 2], finalized: '第二', interim: '段',
+    })
+    __resetRecordingCheckpointRuntimeForTests()
+    const { storage, media } = makeStorage()
+
+    const [draft] = await recoverInterruptedRecordings(storage, 'owner-a')
+    expect(draft.parts).toMatchObject([
+      { ref: 'audio-session-1', durationSec: 1, bookmarks: [0], transcript: '第一段' },
+      { ref: 'audio-session-2', durationSec: 2, bookmarks: [1], transcript: '第二段' },
+    ])
+    expect(await media.get('audio-session-1')?.text()).toBe('first')
+    expect(await media.get('audio-session-2')?.text()).toBe('second-end')
+  })
+
+  it.each([0, 1])('prefers a saved original to %i surviving chunks or text alone', async count => {
+    begin()
+    if (count) await writeRecordingChunk('session-1', 0, new Blob(['a']))
+    updateRecordingCheckpoint('session-1', { chunkCount: 2, durationSec: 2, bookmarks: [1], finalized: '原文' })
+    __resetRecordingCheckpointRuntimeForTests()
+    const { storage, media } = makeStorage()
+    media.set('audio-session-1', new Blob(['ab']))
+
+    const [draft] = await recoverInterruptedRecordings(storage, 'owner-a')
+    expect(draft.parts[1]).toMatchObject({ type: 'audio', durationSec: 2, bookmarks: [1], transcript: '原文' })
+    expect(await media.get('audio-session-1')?.text()).toBe('ab')
+    expect(storage.saveMedia).not.toHaveBeenCalled()
+  })
+
+  it('does not extend the last durable chunk when stop reports a later time after a write failure', async () => {
+    begin()
+    await writeRecordingChunk('session-1', 0, new Blob(['first']))
+    updateRecordingCheckpoint('session-1', { chunkCount: 1, durationSec: 1 })
+    updateRecordingCheckpoint('session-1', { bookmarks: [0, 1, 3] })
+    updateRecordingCheckpoint('session-1', { chunkCount: 1, durationSec: 4, finalized: '全部转写' })
+    __resetRecordingCheckpointRuntimeForTests()
+    const { storage } = makeStorage()
+
+    const [draft] = await recoverInterruptedRecordings(storage, 'owner-a')
+    expect(draft.parts[1]).toMatchObject({ durationSec: 1, bookmarks: [0], transcript: '全部转写' })
+  })
+
+  it('validates marks in a resumed draft with no matching checkpoint for its earlier clip', async () => {
+    const previous = { type: 'audio' as const, ref: 'old.opus', durationSec: 2, transcript: '之前的录音' }
+    beginRecordingCheckpoint({
+      sessionId: 'session-2', draftId: 'draft-1', ownerId: 'owner-a', mime: 'audio/webm',
+      baseParts: [{ ...previous, bookmarks: [2, 0, 0, -1] }],
+      interim: '新内容', bookmarks: [0],
+    })
+    __resetRecordingCheckpointRuntimeForTests()
+    const { storage } = makeStorage()
+
+    const [draft] = await recoverInterruptedRecordings(storage, 'owner-a')
+    expect(draft.parts).toEqual([
+      { ...previous, bookmarks: [0] },
+      { type: 'text', content: '新内容', mediaType: 'text' },
+    ])
+  })
+
   it('rebuilds a draft, transcript, metadata and playable media after a kill without stopAudio', async () => {
     begin()
     await writeRecordingChunk('session-1', 0, new Blob(['aa']))
@@ -189,4 +322,16 @@ describe('interrupted recording recovery', () => {
     expect(drafts.size).toBe(0)
     expect(listRecordingCheckpoints('owner-a')).toEqual([])
   })
+})
+
+it.each([undefined, 'source-note'])('resumes the exact review link present when recording started (%s)', async reflectionOf => {
+  const { storage, drafts } = makeStorage()
+  drafts.set('d', { id: 'd', ownerId: 'owner-a', reflectionOf: 'old-link', parts: [],
+    createdAt: '2026-06-01T00:00:00Z', updatedAt: '2026-06-01T00:00:00Z' })
+  beginRecordingCheckpoint({ sessionId: 's', draftId: 'd', ownerId: 'owner-a', mime: 'audio/webm', baseParts: [], reflectionOf })
+  await writeRecordingChunk('s', 0, new Blob(['voice']))
+  updateRecordingCheckpoint('s', { chunkCount: 1, durationSec: 2 })
+  __resetRecordingCheckpointRuntimeForTests()
+  const [restored] = await recoverInterruptedRecordings(storage, 'owner-a')
+  expect(restored.reflectionOf).toBe(reflectionOf)
 })

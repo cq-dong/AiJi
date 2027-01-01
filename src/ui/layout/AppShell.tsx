@@ -21,8 +21,8 @@ function TopBar({ dockCapture, hidden }: { dockCapture: boolean; hidden: boolean
     >
       <div className="flex h-12 items-center gap-0.5 pl-4 pr-2.5">
         <div className="font-print mr-auto flex items-center gap-1.5 text-[23px] leading-none text-ink">
+          <img src="/favicon.svg" width="26" height="26" alt="" />
           AiJi
-          <span className="grid size-[17px] place-items-center rounded-[3px] bg-[#bf462b] text-[11px] text-white">{t('onboarding.brandMark')}</span>
         </div>
         <button
           type="button"

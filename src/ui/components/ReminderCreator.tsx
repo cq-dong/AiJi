@@ -1,230 +1,266 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
 import { getCurrentLang } from '@/app/currentLang'
 import type { I18nKey } from '@/app/i18n'
+import type { Reminder } from '@/domain/types'
 import { Button } from './Button'
 import { cn } from './cn'
-import type { Reminder } from '@/domain/types'
 
-// 统一的待办创建/编辑器：弹窗(ReminderPopup)与 detail 内联两处复用，修四问题——
-//   1) 旧「创建待办/提醒我」两按钮都建 Reminder 只差 dueAt 来源 → 合并成单按钮+时间选择。
-//   2) 旧 TodoConfirm 条件 `!reminderSuggestion` 在确认后反而为真 + 靠 local state 藏卡 → 重进重现；
-//      本组件不靠 local，confirmReminder/updateEntryAi 置持久 ai.todoDismissed 由父级条件 reactive 藏。
-//   3) 旧「创建待办」硬编码今日 23:59 丢检出时间 → 时间选择器：检出时间默认选中，无则给快捷选项+自定义。
-//   4) D4: 卡片 UI 按设计 tokens 美化 + 已设提醒可编辑（改时间/内容，调 store.editReminder 重新 schedule）。
-//
-// 两种模式：
-//   - 创建模式（mode='create'）：从 AI suggestion 或用户手建新 Reminder。
-//   - 编辑模式（mode='edit'）：传入 existing Reminder，改 dueAt/label 后调 editReminder。
+interface ReminderCreatorProps {
+  entryId?: string
+  /** 提醒内容的初始值，已有提醒或建议的文案优先。 */
+  title: string
+  suggestion?: { dueAt: string; label: string }
+  existing?: Reminder
+  /** 只接管创建。编辑始终使用 existing.id，未传回调时按 entryId 确认建议。 */
+  onCreate?: (dueAt: string, label: string) => Promise<void>
+  onDone: () => void
+  /** 外层弹层已提供标题和容器。 */
+  compact?: boolean
+}
 
-type TFn = (key: I18nKey, params?: Record<string, string | number>) => string
+const MINUTE = 60_000
+type TFn = ReturnType<typeof useT>
+type TimePick = { label: string; iso: string }
 
-function pad(n: number): string {
+function pad(n: number) {
   return String(n).padStart(2, '0')
 }
 
-function startOfDay(d: Date): Date {
-  const x = new Date(d)
-  x.setHours(0, 0, 0, 0)
-  return x
-}
-
-function atTime(base: Date, h: number, m: number): Date {
-  const x = new Date(base)
-  x.setHours(h, m, 0, 0)
-  return x
-}
-
-function locale(): string {
-  return getCurrentLang() === 'zh' ? 'zh-CN' : 'en-US'
-}
-
-// ISO → "今天 15:00" / "明天 09:00" / "后天 18:00" / "7/18 15:00"（相对词走 t()，数字日期走 Intl）
-function fmtRel(iso: string, t: TFn): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return t('comp.reminder.custom')
-  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
-  const diff = Math.round((startOfDay(d).getTime() - startOfDay(new Date()).getTime()) / 86400000)
-  if (diff === 0) return `${t('date.today')} ${hhmm}`
-  if (diff === 1) return `${t('comp.rel.tomorrow')} ${hhmm}`
-  if (diff === 2) return `${t('comp.rel.dayAfter')} ${hhmm}`
-  return `${new Intl.DateTimeFormat(locale(), { month: 'numeric', day: 'numeric' }).format(d)} ${hhmm}`
-}
-
-// ISO → datetime-local input value (YYYY-MM-DDTHH:MM, local)
-function isoToLocalInput(iso: string): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
+function localMinute(d: Date) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-function localInputToIso(local: string): string {
-  const d = new Date(local)
-  if (Number.isNaN(d.getTime())) {
-    const t = new Date()
-    t.setHours(23, 59, 0, 0)
-    return t.toISOString()
-  }
-  return d.toISOString()
+function localInputToIso(value: string) {
+  const date = new Date(value)
+  // 拒绝空值、溢出的日期和夏令时跳过的本地时刻。
+  return Number.isFinite(date.getTime()) && localMinute(date) === value ? date.toISOString() : undefined
 }
 
-type TimePick = { key: string; label: string; iso: string }
+function validTimestamp(iso?: string) {
+  // 建议来自模型。Date.parse 会把 2 月 30 日等输入自动进位，单独核对原时区的日历日期。
+  const timestamp = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i
+  if (!iso || !timestamp.test(iso) || !Number.isFinite(Date.parse(iso))) return
+  const day = iso.slice(0, 10)
+  if (new Date(day).toISOString().startsWith(day)) return iso
+}
 
-function buildPicks(detectedIso: string | undefined, t: TFn): TimePick[] {
-  const now = new Date()
-  const tomorrow = new Date(now)
-  tomorrow.setDate(tomorrow.getDate() + 1)
-  const dayAfter = new Date(now)
-  dayAfter.setDate(dayAfter.getDate() + 2)
-  // coming Saturday (0=Sun..6=Sat)
-  const sat = new Date(now)
-  sat.setDate(sat.getDate() + ((6 - sat.getDay() + 7) % 7))
+function relativeTime(iso: string, now: Date, t: TFn) {
+  const d = new Date(iso)
+  const time = localMinute(d).slice(-5)
+  const day = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+  const diff = (day(d) - day(now)) / 86_400_000
+  if (diff === 0) return `${t('date.today')} ${time}`
+  if (diff === 1) return `${t('comp.rel.tomorrow')} ${time}`
+  if (diff === 2) return `${t('comp.rel.dayAfter')} ${time}`
+  const date = d.toLocaleDateString(getCurrentLang() === 'zh' ? 'zh-CN' : 'en-US', {
+    year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+    month: 'numeric', day: 'numeric',
+  })
+  return `${date} ${time}`
+}
+
+function buildPicks(now: Date, original: string | undefined, editing: boolean, t: TFn) {
   const picks: TimePick[] = []
-  if (detectedIso) picks.push({ key: 'detected', label: `AI · ${fmtRel(detectedIso, t)}`, iso: detectedIso })
-  picks.push({ key: 'today', label: `${t('date.today')} 23:59`, iso: atTime(now, 23, 59).toISOString() })
-  picks.push({ key: 'tmw-am', label: `${t('comp.rel.tomorrow')} 09:00`, iso: atTime(tomorrow, 9, 0).toISOString() })
-  picks.push({ key: 'tmw-pm', label: `${t('comp.rel.tomorrow')} 18:00`, iso: atTime(tomorrow, 18, 0).toISOString() })
-  picks.push({ key: 'day-after', label: `${t('comp.rel.dayAfter')} 09:00`, iso: atTime(dayAfter, 9, 0).toISOString() })
-  picks.push({ key: 'weekend', label: `${t('comp.rel.saturday')} 09:00`, iso: atTime(sat, 9, 0).toISOString() })
+  const at = (days: number, hour: number, minute = 0) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() + days, hour, minute)
+  function add(d: Date, label: string) {
+    if (d > now && !picks.some(p => Date.parse(p.iso) === d.getTime())) {
+      picks.push({ iso: d.toISOString(), label: `${label} ${localMinute(d).slice(-5)}` })
+    }
+  }
+
+  if (original && Date.parse(original) > now.getTime()) {
+    const label = relativeTime(original, now, t)
+    picks.push({ iso: original, label: editing ? label : `AI · ${label}` })
+  }
+  add(at(0, 23, 59), t('date.today'))
+  add(at(1, 9), t('comp.rel.tomorrow'))
+  add(at(1, 18), t('comp.rel.tomorrow'))
+  add(at(2, 9), t('comp.rel.dayAfter'))
+  const saturday = at(6 - now.getDay(), 9)
+  if (saturday <= now) add(at(7, 9), t('comp.reminder.nextSaturday'))
+  else add(saturday, t('comp.rel.saturday'))
   return picks
 }
 
-interface ReminderCreatorProps {
-  entryId: string
-  title: string
-  suggestion?: { dueAt: string; label: string }
-  onDone: () => void
-  // D4: 编辑模式。传入 existing Reminder → 编辑其 dueAt/label（调 store.editReminder）。
-  // 不传 → 创建模式（调 store.confirmReminder 建新 Reminder）。
-  existing?: Reminder
+// 快捷选项和自定义输入都精确到分钟，已有提醒和建议可能精确到秒。
+function useReminderClock(original?: string) {
+  const [now, setNow] = useState(Date.now)
+  const nextMinute = now - now % MINUTE + MINUTE
+  const originalTime = original ? Date.parse(original) : 0
+  const nextRefresh = originalTime > now ? Math.min(originalTime, nextMinute) : nextMinute
+  useEffect(() => {
+    const refresh = () => setNow(Date.now())
+    const timer = window.setTimeout(refresh, Math.max(0, nextRefresh - Date.now()))
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [nextRefresh])
+  return { now, nextMinute, setNow }
 }
 
-export function ReminderCreator({
-  entryId,
-  title,
-  suggestion,
-  onDone,
-  existing,
-}: ReminderCreatorProps) {
+export function ReminderCreator(props: ReminderCreatorProps) {
+  const { existing, entryId, onCreate, suggestion, title } = props
+  // 同一个弹层可接连展示不同条目。切换目标时丢弃旧草稿和未完成请求的 UI 回调。
+  const target = existing
+    ? `edit:${existing.id}`
+    : JSON.stringify([entryId, !!onCreate, suggestion?.dueAt, suggestion?.label ?? title])
+  return <ReminderEditor key={target} {...props} />
+}
+
+function ReminderEditor({ entryId, title, suggestion, existing, onCreate, onDone, compact }: ReminderCreatorProps) {
   const t = useT()
-  // useT 已订阅 language；lang 入 useMemo 依赖，语言切换时快捷选项 label 重算（否则 stale）。
-  const lang = getCurrentLang()
-  const mode: 'create' | 'edit' = existing ? 'edit' : 'create'
-  const initialDueAt = existing?.dueAt ?? suggestion?.dueAt
-  const picks = useMemo(() => buildPicks(initialDueAt, t), [initialDueAt, lang, t])
-  const [selectedKey, setSelectedKey] = useState<string>(() => {
-    if (mode === 'edit' && initialDueAt) {
-      // 编辑模式：若初始时间不在快捷选项里，默认选 custom 并填入
-      const match = picks.find((p) => p.iso === initialDueAt)
-      return match?.key ?? 'custom'
-    }
-    return picks[0]?.key ?? 'custom'
+  const id = useId()
+  const editor = useRef<HTMLDivElement>(null)
+  const submitted = useRef(false)
+  const [status, setStatus] = useState<'idle' | 'saving' | 'done'>('idle')
+  const locked = status !== 'idle'
+  const [failure, setFailure] = useState<I18nKey>()
+  const [label, setLabel] = useState(existing?.label ?? suggestion?.label ?? title)
+  const [touched, setTouched] = useState(false)
+  const original = validTimestamp(existing?.dueAt ?? suggestion?.dueAt)
+  const { now, nextMinute, setNow } = useReminderClock(original)
+  const picks = buildPicks(new Date(now), original, !!existing, t)
+  // 存绝对时间，避免跨午夜后把“明天”静默推迟一天。null 表示自定义。
+  const [selected, setSelected] = useState<string | null>(() => {
+    if (existing && (!original || Date.parse(original) <= now)) return null
+    return picks[0]?.iso ?? null
   })
-  const [customLocal, setCustomLocal] = useState<string>(() =>
-    initialDueAt ? isoToLocalInput(initialDueAt) : '',
+  const [custom, setCustom] = useState(() =>
+    original && (existing || Date.parse(original) > now) ? localMinute(new Date(original)) : '',
   )
-  const [label, setLabel] = useState<string>(existing?.label ?? suggestion?.label ?? title)
-  const [busy, setBusy] = useState(false)
-  // confirmReminder/updateEntryAi/editReminder 置持久态 → 父级条件 reactive 卸载本组件；
-  // mounted ref 防 finally setBusy 打到已卸载实例。
-  const mounted = useRef(true)
-  useEffect(() => () => { mounted.current = false }, [])
+  const dueAt = selected ?? localInputToIso(custom)
+  const future = !!dueAt && Date.parse(dueAt) > now
+  if (selected && future && !picks.some(p => p.iso === selected)) {
+    picks.unshift({ iso: selected, label: relativeTime(selected, new Date(now), t) })
+  }
 
-  const resolvedIso =
-    selectedKey === 'custom'
-      ? localInputToIso(customLocal)
-      : picks.find((p) => p.key === selectedKey)?.iso ?? localInputToIso(customLocal)
+  const linkedEntry = !existing && !onCreate && entryId?.trim() ? entryId : undefined
+  let save = onCreate
+  if (existing) {
+    save = existing.id.trim() ? (iso, text) => useUiStore.getState().editReminder(existing.id, iso, text) : undefined
+  } else if (linkedEntry) {
+    save = (iso, text) => useUiStore.getState().confirmReminder(linkedEntry, iso, text)
+  }
+  const text = label.trim()
+  const missingText = touched && !text
 
-  const run = async (fn: () => Promise<void>) => {
-    setBusy(true)
+  async function run(action: () => Promise<void>, error: I18nKey) {
+    // 在 React 提交 disabled 之前同步拦截连点，成功后保持锁定直到外层关闭。
+    if (submitted.current) return
+    submitted.current = true
+    setStatus('saving')
+    setFailure(undefined)
     try {
-      await fn()
-    } finally {
-      if (mounted.current) setBusy(false)
+      await action()
+    } catch {
+      submitted.current = false
+      if (editor.current) {
+        setStatus('idle')
+        setFailure(error)
+      }
+      return
+    }
+    if (editor.current) {
+      setStatus('done')
       onDone()
     }
   }
 
-  const inputCls =
-    'w-full rounded-btn border border-brd bg-card px-3 py-2 text-[13px] text-ink outline-none focus:border-pri focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card'
+  function submit() {
+    if (!save || !text || !dueAt) return
+    // 后台定时器可能被挂起，写入前再读一次时钟。
+    const current = Date.now()
+    if (!(Date.parse(dueAt) > current)) {
+      setNow(current)
+      return
+    }
+    void run(() => save(dueAt, text), 'comp.reminder.saveFailed')
+  }
 
-  const headerLabel = mode === 'edit' ? t('comp.reminder.header.edit') : t('comp.reminder.header.create')
-  const submitLabel = mode === 'edit' ? t('comp.reminder.submit.edit') : t('comp.reminder.submit.create')
-  const submitAction =
-    mode === 'edit' && existing
-      ? () => useUiStore.getState().editReminder(existing.id, resolvedIso, label)
-      : () => useUiStore.getState().confirmReminder(entryId, resolvedIso, label)
+  const header = existing ? t('comp.reminder.header.edit')
+    : linkedEntry ? t('comp.reminder.header.create') : t('comp.reminder.header.manual')
+  const submitLabel = existing ? t('comp.reminder.submit.edit')
+    : linkedEntry ? t('comp.reminder.submit.create') : t('comp.reminder.submit.manual')
+  const inputCls = 'min-h-11 w-full min-w-0 rounded-btn bg-page px-3 py-2 text-base text-ink outline-none focus-visible:ring-2 focus-visible:ring-pri/50'
+  const errorCls = 'text-[13px] text-catFail dark:text-red-300'
 
   return (
-    <div className="flex flex-col gap-3 rounded-card border border-pri/15 bg-gradient-to-b from-priS to-priS/60 p-4 shadow-card animate-fade-in-up">
-      <div className="flex items-center gap-2">
-        <span className="size-2 rounded-full bg-pri shadow-glowPriSm" />
-        <p className="text-[12px] font-bold text-pri">{headerLabel}</p>
-      </div>
+    <div ref={editor} aria-busy={status === 'saving'} className={cn('flex min-w-0 flex-col gap-4', !compact && 'rounded-card bg-card p-4')}>
+      {!compact && <h3 className="text-[16px] font-semibold text-ink">{header}</h3>}
       <div className="flex flex-col gap-1.5">
-        <label className="text-[11px] text-t2">{t('comp.reminder.contentLabel')}</label>
-        <input type="text" value={label} onChange={(e) => setLabel(e.target.value)} className={inputCls} />
+        <label htmlFor={id} className="text-[13px] font-medium text-t2">{t('comp.reminder.contentLabel')}</label>
+        <input
+          id={id}
+          type="text"
+          required
+          disabled={locked}
+          value={label}
+          onBlur={() => setTouched(true)}
+          onChange={e => { setLabel(e.target.value); setTouched(true); setFailure(undefined) }}
+          aria-invalid={missingText}
+          aria-describedby={missingText ? `${id}-required` : undefined}
+          className={inputCls}
+        />
+        {missingText && <p id={`${id}-required`} className={errorCls}>{t('comp.reminder.required')}</p>}
       </div>
-      <div className="flex flex-col gap-1.5">
-        <label className="text-[11px] text-t2">{t('comp.reminder.timeLabel')}</label>
-        <div className="flex flex-wrap gap-1.5">
-          {picks.map((p) => (
+      <fieldset className="min-w-0 space-y-2" aria-describedby={!future ? `${id}-time` : undefined}>
+        <legend className="text-[13px] font-medium text-t2">{t('comp.reminder.timeLabel')}</legend>
+        <div className="flex flex-wrap gap-2">
+          {[...picks, { iso: null, label: t('comp.reminder.custom') }].map(p => (
             <button
-              key={p.key}
+              key={p.iso ?? 'custom'}
               type="button"
-              onClick={() => setSelectedKey(p.key)}
+              disabled={locked}
+              aria-pressed={selected === p.iso}
+              onClick={() => { setSelected(p.iso); setFailure(undefined) }}
               className={cn(
-                'rounded-chip px-3 py-1.5 text-[12px] font-medium transition-all duration-base ease-out active:scale-95',
-                selectedKey === p.key
-                  ? 'bg-pri text-white shadow-glowPriSm'
-                  : 'bg-card text-t2 border border-brd/80 shadow-sm hover:border-t3/40',
+                'min-h-10 rounded-chip px-3 py-2 text-[13px] font-medium tabular-nums transition-colors focus-visible:ring-2 focus-visible:ring-pri/50',
+                selected === p.iso ? 'bg-priS text-pri ring-1 ring-inset ring-pri/40' : 'bg-page text-t2 hover:text-ink',
               )}
             >
               {p.label}
             </button>
           ))}
-          <button
-            type="button"
-            onClick={() => setSelectedKey('custom')}
-            className={cn(
-              'rounded-chip px-3 py-1.5 text-[12px] font-medium transition-all duration-base ease-out active:scale-95',
-              selectedKey === 'custom'
-                ? 'bg-pri text-white shadow-glowPriSm'
-                : 'bg-card text-t2 border border-brd/80 shadow-sm hover:border-t3/40',
-            )}
-          >
-            {t('comp.reminder.custom')}
-          </button>
         </div>
-        {selectedKey === 'custom' && (
+        {selected === null && (
           <input
             type="datetime-local"
-            value={customLocal}
-            onChange={(e) => setCustomLocal(e.target.value)}
+            aria-label={t('comp.reminder.customTime')}
+            aria-invalid={!future}
+            aria-describedby={!future ? `${id}-time` : undefined}
+            required
+            min={localMinute(new Date(nextMinute))}
+            disabled={locked}
+            value={custom}
+            onChange={e => { setCustom(e.target.value); setFailure(undefined) }}
             className={inputCls}
           />
         )}
-      </div>
-      <div className="flex items-center gap-2 pt-1">
-        <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => run(submitAction)}>
+        {!future && <p id={`${id}-time`} className={errorCls}>{t('comp.reminder.futureTime')}</p>}
+      </fieldset>
+      {(!save || failure) && <p role="alert" className={errorCls}>{t(failure ?? 'comp.reminder.unavailable')}</p>}
+      <div className="flex items-center gap-2">
+        <Button type="button" size="lg" className="flex-1 !shadow-none" disabled={locked || !save || !text || !future} onClick={submit}>
           {submitLabel}
         </Button>
-        {mode === 'create' && (
+        {linkedEntry && (
           <Button
             type="button"
-            size="sm"
+            size="lg"
             variant="ghost"
-            className="text-t3"
-            disabled={busy}
-            onClick={() =>
-              run(async () => {
-                await useUiStore.getState().updateEntryAi(entryId, {
-                  reminderSuggestion: undefined,
-                  todoDismissed: true,
-                })
-              })
-            }
+            className="text-t2"
+            disabled={locked}
+            onClick={() => void run(() => useUiStore.getState().updateEntryAi(linkedEntry, {
+              reminderSuggestion: undefined,
+              todoDismissed: true,
+            }), 'comp.reminder.ignoreFailed')}
           >
             {t('comp.reminder.ignore')}
           </Button>

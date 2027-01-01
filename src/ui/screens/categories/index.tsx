@@ -1,6 +1,8 @@
+import { getOwnerRevision } from '@/app/currentOwner'
+import { ProjectLens } from './ProjectLens'
 import { useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Plus } from 'lucide-react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { FolderOpen, Star, Plus } from 'lucide-react'
 import { Button, EmptyState } from '@/ui/components'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
@@ -27,6 +29,19 @@ function latestSummaryFor(
   return latest ? (aiByEntry[latest.id]?.summary ?? '') : ''
 }
 
+function Collections() {
+  const t = useT()
+  const navigate = useNavigate()
+  return <div className="flex min-h-12 items-center gap-7 text-[14px] text-pri">
+    <button className="flex min-h-11 items-center gap-2" type="button" onClick={() => navigate('/library')}>
+      <FolderOpen size={17} strokeWidth={1.7} aria-hidden />{t('library.projects')}
+    </button>
+    <button className="flex min-h-11 items-center gap-2" type="button" onClick={() => navigate('/library?tab=favorites')}>
+      <Star size={16} strokeWidth={1.7} aria-hidden />{t('library.favorites')}
+    </button>
+  </div>
+}
+
 function HubIcon() {
   return (
     <div className="grid grid-cols-2 place-items-center gap-2 rounded-full bg-priS p-5 size-24">
@@ -44,7 +59,11 @@ export default function Categories() {
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null)
   const [editingSlug, setEditingSlug] = useState<string | null>(null)
   const [catalogOpen, setCatalogOpen] = useState(false)
-  const [view, setView] = useState<CategoryView>('category')
+  const location = useLocation()
+  const view: CategoryView = location.state?.categoryView ?? 'category'
+  const setView = (categoryView: CategoryView) => navigate(location.pathname + location.search, {
+    replace: true, state: { ...location.state, categoryView },
+  })
 
   const entries = useUiStore((s) => s.entries)
   const categories = useUiStore((s) => s.categories)
@@ -79,7 +98,7 @@ export default function Categories() {
     : 0
 
   return (
-    <div className="folio-screen">
+    <div className="folio-screen category-map">
       {isEmpty ? (
         <>
           <div className="folio-screen-head mb-4">
@@ -92,6 +111,7 @@ export default function Categories() {
               {t('categories.catalog.open')}
             </button>
           </div>
+          <Collections />
           {(drafts.length > 0 || trashed.length > 0 || privateCount > 0) && (
             <div className="mb-4">
               <PinnedCards draftCount={drafts.length} trashCount={trashed.length} />
@@ -160,7 +180,9 @@ export default function Categories() {
           {view === 'time' && (
             <TimeLens entries={entries} aiByEntry={aiByEntry} categories={categories} />
           )}
-          {(view === 'project' || view === 'person' || view === 'place') && (
+          {view === 'project' && <ProjectLens key={getOwnerRevision()} entries={entries}
+            aiByEntry={aiByEntry} categories={categories} />}
+          {(view === 'person' || view === 'place') && (
             <FacetLens
               kind={view}
               entries={entries}

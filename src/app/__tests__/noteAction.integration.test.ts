@@ -314,3 +314,57 @@ it('preserves prior manual edits written after classification by an older versio
   expect(await disk.getEntryAi('book')).toMatchObject({titleSuggestion:'手工标题',summary:'手工总结',tags:['手写']})
   expect((await disk.getEntryAi('book'))?.mediaDescription).toBeUndefined()
 })
+
+it('按当前可见且唯一的来源顺序解析第二条，不对已隐藏的记录执行旧操作', async () => {
+  const query: ChatQuery = { kind: 'action', scope: null, keywords: [], action: { op: 'deleteEntry', entryHint: '第二条' } }
+  const last: ChatMessage = { id: 'answer', createdAt: when, role: 'assistant', content: '几条相关记录',
+    citedEntryIds: ['gone', 'book', 'book', 'trip'] }
+  const prior = { id: 'dialog', messages: [last], updatedAt: when }
+  expect(noteProposal(query, get(), '删掉第二条', prior).action?.candidates.map(c => c.entryId)).toEqual(['trip'])
+  const id = await propose({ op: 'renameEntry', text: '旧预览' })
+  await disk.setEntryPrivate!('book', true)
+  await apply(id)
+  expect((await disk.getEntry('book'))?.title).toBe('海边书单')
+  expect(status(id)).toBe('notFound')
+})
+
+it('笔记转为私密后，后续请求不再引用旧回答、标题或对话摘要', async () => {
+  const marker = '只在私密里可见'
+  const last: ChatMessage = { id: 'answer', createdAt: when, role: 'assistant', content: marker + '（见 book）',
+    trace: { recalled: [{ id: 'book', label: marker }] }, sources: [{ id: 'book', excerpt: marker }] }
+  const conversation = { id: 'dialog', messages: [last], updatedAt: when, rollingSummary: marker }
+  await disk.saveConversation(conversation)
+  store.setState({ conversation })
+  expect(await get().moveToPrivate('book')).toBe(true)
+  const parse = vi.spyOn(di.llm, 'parseChatIntent').mockResolvedValue({ mode: 'conversation', kind: 'recall', keywords: [], scope: null })
+  const answer = vi.spyOn(di.llm, 'answerChat').mockResolvedValue({ answer: '你好', citedEntryIds: [] })
+  await get().sendMessage('你好')
+  expect(answer).toHaveBeenCalledOnce()
+  expect(JSON.stringify([parse.mock.calls, answer.mock.calls])).not.toContain(marker)
+})
+
+it('从回答保存的记录有可读标题，重新打开对话也能找到同一条记录', async () => {
+  const last: ChatMessage = { id: 'reply', role: 'assistant', content: '散步的声音地图\n风声与潮水', createdAt: when }
+  const conversation = { id: 'saved', messages: [last], updatedAt: when }
+  await disk.saveConversation(conversation)
+  store.setState({ conversation, online: false })
+  const id = await get().saveChatNote(last.content, last)
+  expect((await disk.getEntry(id))?.title).toBe('散步的声音地图')
+  get().newConversation()
+  await get().loadConversation('saved')
+  expect(get().conversation?.messages[0].savedEntryId).toBe(id)
+})
+
+it('旧引用不再可见时，用户仍可续写不依赖它的新话题', async () => {
+  const prior: ChatMessage = { id: 'old', createdAt: when, role: 'assistant', content: '不可见的那条', citedEntryIds: ['missing'] }
+  const question: ChatMessage = { id: 'q', createdAt: when, role: 'user', content: '讲个故事' }
+  const partial: ChatMessage = { id: 'reply', createdAt: when, role: 'assistant', content: '第一段。', interrupted: 'network', replyToMessageId: 'q' }
+  const conversation = { id: 'retry', messages: [prior, question, partial], updatedAt: when }
+  await disk.saveConversation(conversation)
+  store.setState({ conversation })
+  vi.spyOn(di.llm, 'parseChatIntent').mockResolvedValue({ kind: 'recall', mode: 'conversation', keywords: [], scope: null })
+  const answer = vi.spyOn(di.llm, 'answerChat').mockResolvedValue({ answer: '下一段。', citedEntryIds: [] })
+  await get().retryChat('reply', 'continue')
+  expect(get().conversation?.messages.at(-1)?.content).toBe('第一段。下一段。')
+  expect(JSON.stringify(answer.mock.calls)).not.toContain('不可见的那条')
+})

@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { MapPin } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { Bookmark, MapPin, RotateCcw, RotateCw } from 'lucide-react'
+import { normalizeBookmarks } from '@/domain/audioBookmarks'
 import { isPhotoPart } from '@/domain/mediaRef'
-import type { EntryPart, GeoPoint } from '@/domain/types'
+import type { AudioPart, EntryPart, GeoPoint } from '@/domain/types'
 import { acquireMediaUrl, invalidateMediaUrl, useMediaRevision } from '@/app/mediaCache'
 import { t } from '@/app/i18n'
 import { useT } from '@/app/i18n/useT'
 import { formatDateTime, formatDuration, partTypeLabel } from './helpers'
+import { MeetingStatus, MeetingTranscript, type Dialogue, type MeetingActions } from './MeetingTranscript'
+import { usePlaybackProgress } from './usePlaybackProgress'
 import './detail.css'
 
 // Decorative ticks for the seek control. Only the player determines progress.
@@ -194,82 +197,166 @@ function useMediaSource(mediaRef: string) {
   }
   const unavailable = () => setSource({ ref: mediaRef, revision, status: 'none', url: null })
   // Do not render the old account/part's URL for even one effect frame.
-  return { ...(source.ref === mediaRef && source.revision === revision ? source : { status: 'loading' as const, url: null }), retry, unavailable }
+  return { ...(source.ref === mediaRef && source.revision === revision ? source : { status: 'loading' as const, url: null }), revision, attempt, retry, unavailable }
 }
 
-export function AudioPlayer({ mediaRef, durationSec }: { mediaRef: string; durationSec: number }) {
+function finiteSeconds(value: number) {
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+type AudioProps = { mediaRef: string; durationSec: number; bookmarks?: number[]; dialogue?: Dialogue }
+
+export function AudioPlayer({ mediaRef, durationSec, bookmarks, dialogue }: AudioProps) {
   const t = useT()
-  const { status, url, retry, unavailable } = useMediaSource(mediaRef)
-  const [playback, setPlayback] = useState<{ url: string | null; playing: boolean; pending: boolean; error: boolean }>({ url: null, playing: false, pending: false, error: false })
-  const { playing, pending: playPending, error: playError } = playback.url === url
-    ? playback : { playing: false, pending: false, error: false }
-  const audioRef = useRef<HTMLAudioElement>(null)
-  const [position, setPosition] = useState<{ url: string; time: number; duration: number }>()
-  const fallback = Number.isFinite(durationSec) ? Math.max(durationSec, 0) : 0
-  const current = position?.url === url ? position : undefined
-  const duration = current?.duration ?? fallback
-  const time = Math.min(current?.time ?? 0, duration)
-  const clock = `${formatDuration(time)} / ${formatDuration(Math.round(duration))}`
-  const updatePosition = (audio: HTMLAudioElement) => {
-    if (url && audio === audioRef.current) setPosition({
-      url, time: audio.currentTime,
-      duration: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : fallback,
-    })
-  }
-  const playRequest = useRef<object | null>(null)
-
-  useEffect(() => {
-    playRequest.current = null
-    const audio = audioRef.current
-    return () => {
-      playRequest.current = null
-      audio?.pause()
-    }
-  }, [url])
-
-  const toggle = async () => {
-    const a = audioRef.current
-    if (!a || status !== 'ready' || playRequest.current) return
-    if (playing) { a.pause(); setPlayback({ url, playing: false, pending: false, error: false }) }
-    else {
-      const request = {}
-      playRequest.current = request
-      setPlayback({ url, playing: false, pending: true, error: false })
-      try {
-        await a.play()
-        if (playRequest.current === request && audioRef.current === a) setPlayback({ url, playing: true, pending: false, error: false })
-      } catch {
-        if (playRequest.current === request && audioRef.current === a) {
-          setPlayback({ url, playing: false, pending: false, error: true })
-        }
-      } finally {
-        if (playRequest.current === request) {
-          playRequest.current = null
-          setPlayback((current) => current.url === url ? { ...current, pending: false } : current)
-        }
-      }
-    }
-  }
-
-  const disabled = status !== 'ready' || playPending
-  if (status === 'none') {
-    return (
+  const { status, url, revision, attempt, retry, unavailable } = useMediaSource(mediaRef)
+  const fallback = status === 'none' && (
       <div className="detail-media-error">
         <span className="flex size-3 items-center justify-center opacity-40">
           <PlayTriangle className="size-[10px]" />
         </span>
         <span>{t('detail.audioUnavailable')}</span>
-        <span className="detail-audio__duration">{formatDuration(durationSec)}</span>
+        <span className="detail-audio__duration">{formatDuration(finiteSeconds(durationSec))}</span>
         <button type="button" onClick={retry}>{t('common.retry')}</button>
       </div>
-    )
+  )
+  // Reset on clip/owner changes or retry, keeping the transcript mounted while the
+  // media lease resolves (including missing media and deep-linked quotes).
+  return <AudioControls key={JSON.stringify([mediaRef, revision, attempt])} mediaRef={mediaRef} url={url} durationSec={durationSec}
+    bookmarks={bookmarks} unavailable={unavailable} fallback={fallback} dialogue={dialogue} />
+}
+
+// The detail can contain several recordings and native video controls. Claim
+// playback before awaiting play() so switching clips cancels pending sound too.
+let activePlayback: { media: HTMLMediaElement; stop: () => void } | undefined
+
+function claimPlayback(media: HTMLMediaElement, onStop?: () => void) {
+  activePlayback?.stop()
+  const request = {
+    media,
+    stop: () => {
+      activePlayback = undefined
+      media.pause()
+      onStop?.()
+    },
   }
-  return (
+  activePlayback = request
+  return request
+}
+
+function usePlayerRef<T extends HTMLMediaElement>(url: string | null) {
+  const ref = useRef<T>(null)
+  useLayoutEffect(() => {
+    const media = ref.current
+    return () => {
+      if (media && activePlayback?.media === media) {
+        activePlayback = undefined
+        media.pause()
+      }
+    }
+  }, [url])
+  return ref
+}
+
+const PLAYBACK_RATES = [1, 1.25, 1.5, 2, 0.75]
+
+function AudioControls({ mediaRef, url, durationSec, bookmarks, unavailable, fallback, dialogue }: AudioProps & {
+  url: string | null; unavailable: () => void; fallback: ReactNode
+}) {
+  const t = useT()
+  const audioRef = usePlayerRef<HTMLAudioElement>(url)
+  const sliderRef = useRef<HTMLInputElement>(null)
+  const [playback, setPlayback] = useState<'idle' | 'pending' | 'playing' | 'error'>('idle')
+  const [position, setPosition] = useState({ time: 0, duration: 0 })
+  // MediaRecorder WebM often reports Infinity until the first seek.
+  const duration = position.duration || finiteSeconds(durationSec)
+  const { long, resumeAt, canResume, record } = usePlaybackProgress(audioRef, mediaRef, url, duration)
+  const [rate, setRate] = useState(1)
+  const [rateFailed, setRateFailed] = useState(false)
+  const time = Math.min(position.time, duration)
+  const clock = `${formatDuration(time)} / ${formatDuration(Math.round(duration))}`
+  const marks = normalizeBookmarks(bookmarks, duration)
+  const playing = playback === 'playing'
+  const disabled = !url || playback === 'pending'
+
+  const updatePosition = (audio: HTMLAudioElement) => {
+    setPosition({ time: finiteSeconds(audio.currentTime), duration: finiteSeconds(audio.duration) })
+  }
+
+  const stopped = (audio: HTMLAudioElement) => {
+    if (activePlayback?.media !== audio) return
+    activePlayback = undefined
+    setPlayback('idle')
+  }
+
+  const seek = (audio: HTMLAudioElement, second: number) => {
+    try {
+      const limit = finiteSeconds(audio.duration) || duration
+      audio.currentTime = Math.max(0, Math.min(limit, second))
+      updatePosition(audio)
+      record(audio, 'seek')
+      return true
+    } catch {
+      if (activePlayback?.media === audio) activePlayback.stop()
+      setPlayback('error')
+      return false
+    }
+  }
+
+  const skip = (seconds: number) => {
+    const audio = audioRef.current
+    if (audio && !disabled) seek(audio, audio.currentTime + seconds)
+  }
+
+  const changeSpeed = () => {
+    const audio = audioRef.current
+    if (!audio || disabled) return
+    try {
+      audio.playbackRate = PLAYBACK_RATES[(PLAYBACK_RATES.indexOf(rate) + 1) % PLAYBACK_RATES.length]
+      setRate(audio.playbackRate)
+      setRateFailed(false)
+    } catch {
+      setRateFailed(true)
+    }
+  }
+
+  const play = async (second?: number) => {
+    const audio = audioRef.current
+    if (!audio || disabled) return
+    if (second !== undefined) {
+      // The decoded clip can be shorter than its stored duration. Playing
+      // after a seek to the very end may restart the recording at zero.
+      if (second >= (finiteSeconds(audio.duration) || duration)) {
+        updatePosition(audio)
+        return
+      }
+      if (!seek(audio, second)) return
+    }
+    if (activePlayback?.media === audio) {
+      // A bookmark moves a playing clip. Only the main button pauses it.
+      if (second === undefined && playing) activePlayback.stop()
+      return
+    }
+    const request = claimPlayback(audio, () => setPlayback('idle'))
+    setPlayback('pending')
+    try {
+      await audio.play()
+      if (activePlayback === request) {
+        record(audio, 'play')
+        setPlayback('playing')
+      }
+    } catch {
+      if (activePlayback !== request) return
+      activePlayback = undefined
+      setPlayback('error')
+    }
+  }
+
+  const controls = fallback || (
     <div className="flex flex-col gap-1">
       <div className="detail-audio">
         <button
           type="button"
-          onClick={() => void toggle()}
+          onClick={() => void play()}
           disabled={disabled}
           aria-label={playing ? t('detail.aria.pause') : t('detail.aria.play')}
           className="detail-audio__play"
@@ -281,44 +368,128 @@ export function AudioPlayer({ mediaRef, durationSec }: { mediaRef: string; durat
             <span key={i} aria-hidden="true" style={{ height }} className={i * duration < time * BAR_HEIGHTS.length ? 'played' : ''} />
           ))}
           <input
+            ref={sliderRef}
             type="range"
             min={0} max={duration} step="any" value={time}
-            disabled={status !== 'ready' || duration <= 0}
+            disabled={!url || duration <= 0}
             aria-label={t('detail.folio.seek')}
             aria-valuetext={clock}
             onChange={(event) => {
               const audio = audioRef.current
-              if (!audio) return
-              audio.currentTime = Number(event.currentTarget.value)
-              updatePosition(audio)
+              if (audio) seek(audio, Number(event.currentTarget.value))
             }}
           />
         </div>
         <span className="detail-audio__duration">{clock}</span>
-        {status === 'ready' && url && (
+        {url && (
           <audio
             ref={audioRef}
             src={url}
             preload="metadata"
             onLoadedMetadata={(event) => updatePosition(event.currentTarget)}
             onDurationChange={(event) => updatePosition(event.currentTarget)}
-            onTimeUpdate={(event) => updatePosition(event.currentTarget)}
-            onPause={() => setPlayback((current) => ({ ...current, playing: false }))}
-            onEnded={() => setPlayback((current) => ({ ...current, playing: false }))}
+            onTimeUpdate={({ currentTarget }) => {
+              updatePosition(currentTarget)
+              record(currentTarget, 'tick')
+            }}
+            onPause={({ currentTarget }) => {
+              if (!currentTarget.paused) return
+              record(currentTarget, 'flush')
+              stopped(currentTarget)
+            }}
+            onEnded={({ currentTarget }) => {
+              record(currentTarget, 'ended')
+              stopped(currentTarget)
+            }}
             onError={unavailable}
             className="hidden"
           />
         )}
       </div>
-      {playError && <p role="alert" className="text-[12px] text-catFail">{t('detail.playFailed')}</p>}
+      {long && (
+        <div className="detail-audio__tools">
+          <button type="button" disabled={disabled} onClick={() => skip(-10)} aria-label={t('detail.audio.back')}>
+            <RotateCcw size={28} strokeWidth={1.6} aria-hidden />
+            <span aria-hidden>10</span>
+          </button>
+          <button type="button" disabled={disabled} onClick={() => skip(10)} aria-label={t('detail.audio.forward')}>
+            <RotateCw size={28} strokeWidth={1.6} aria-hidden />
+            <span aria-hidden>10</span>
+          </button>
+          <button type="button" disabled={disabled} onClick={changeSpeed}
+            aria-label={t('detail.audio.speed', { rate })} aria-live="polite">
+            {rate}×
+          </button>
+          {resumeAt !== undefined && (
+            <button type="button" disabled={disabled} className="detail-audio__resume" onClick={event => {
+              const audio = audioRef.current
+              if (!audio) return
+              if (!canResume(finiteSeconds(audio.duration) || duration)) {
+                updatePosition(audio)
+                return
+              }
+              // The resume button disappears. Keep keyboard focus in this player.
+              if (event.detail === 0) sliderRef.current?.focus({ preventScroll: true })
+              void play(resumeAt)
+            }}>
+              {t('detail.audio.resume', { time: formatDuration(resumeAt) })}
+            </button>
+          )}
+        </div>
+      )}
+      {long && rateFailed && <p role="alert" className="text-[12px] text-catFail">{t('detail.audio.speedFailed')}</p>}
+      {marks.length > 0 && (
+        <div role="group" aria-label={t('detail.bookmarks')} className="flex min-w-0 gap-2 overflow-x-auto">
+          {marks.map((second) => (
+            <button
+              type="button"
+              key={second}
+              disabled={disabled}
+              aria-label={t('detail.playBookmark', { time: formatDuration(second) })}
+              onClick={() => void play(second)}
+              className="flex min-h-11 shrink-0 items-center rounded-chip text-pri focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pri disabled:opacity-50"
+            >
+              <span className="flex items-center gap-1 rounded-chip border border-pri/20 bg-card px-2 py-1 text-[13px] leading-5 tabular-nums">
+                <Bookmark size={13} aria-hidden="true" />
+                {formatDuration(second)}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      {playback === 'error' && <p role="alert" className="text-[12px] text-catFail">{t('detail.playFailed')}</p>}
     </div>
   )
+  return <>
+    {controls}
+    {dialogue && <MeetingTranscript {...dialogue} disabled={disabled} duration={duration}
+      playingMs={playing ? time * 1000 : undefined} onPlay={play} />}
+  </>
+}
+
+export function AudioRecording({ part, actions, highlight, children, original }: {
+  part: AudioPart
+  actions?: MeetingActions
+  highlight?: Dialogue['highlight']
+  children?: ReactNode
+  original?: boolean
+}) {
+  const dialogue = part.meeting?.turns?.length ? {
+    meeting: part.meeting, mediaRef: part.ref, highlight, actions,
+  } : undefined
+  return <>
+    {original && !dialogue && children}
+    <AudioPlayer mediaRef={part.ref} durationSec={part.durationSec} bookmarks={part.bookmarks} dialogue={dialogue} />
+    {part.meeting && !dialogue && <MeetingStatus {...actions} />}
+    {!original && !dialogue && children}
+  </>
 }
 
 export function VideoThumb({ mediaRef, durationSec, photo = durationSec === 0 }: { mediaRef: string; durationSec: number; photo?: boolean }) {
   // 取真实媒体 blob：durationSec===0 → 图片（<img>）；>0 → 视频（<video controls>）。
   const t = useT()
   const { status, url, retry, unavailable } = useMediaSource(mediaRef)
+  const videoRef = usePlayerRef<HTMLVideoElement>(photo ? null : url)
 
   if (status === 'none') {
     return (
@@ -335,7 +506,17 @@ export function VideoThumb({ mediaRef, durationSec, photo = durationSec === 0 }:
     if (photo) {
       return <ImageZoomable key={url} src={url} onError={unavailable} />
     }
-    return <video controls playsInline src={url} onError={unavailable} className="detail-media-frame" />
+    return (
+      <video
+        ref={videoRef} controls playsInline src={url} onError={unavailable} className="detail-media-frame"
+        onPlay={({ currentTarget }) => {
+          if (!currentTarget.paused && activePlayback?.media !== currentTarget) claimPlayback(currentTarget)
+        }}
+        onPause={({ currentTarget }) => {
+          if (currentTarget.paused && activePlayback?.media === currentTarget) activePlayback = undefined
+        }}
+      />
+    )
   }
 
   return (
@@ -399,7 +580,7 @@ export function LocationBadge({ location }: { location?: GeoPoint }) {
 
 export function PartView({ part, iso, location }: { part: EntryPart; iso: string; location?: GeoPoint }) {
   const helper = `${formatDateTime(iso)} · ${partTypeLabel(part)}${
-    part.type !== 'text' ? ' ' + formatDuration(part.durationSec) : ''
+    part.type !== 'text' ? ' ' + formatDuration(finiteSeconds(part.durationSec)) : ''
   }`
   return (
     <article className="detail-reading__media">
@@ -411,12 +592,11 @@ export function PartView({ part, iso, location }: { part: EntryPart; iso: string
         <p className="detail-reading__text">{part.content}</p>
       )}
       {part.type === 'audio' && (
-        <>
+        <AudioRecording part={part} original>
           {part.transcript && (
             <p className="detail-reading__text">{part.transcript}</p>
           )}
-          <AudioPlayer mediaRef={part.ref} durationSec={part.durationSec} />
-        </>
+        </AudioRecording>
       )}
       {part.type === 'video' && (
         <>

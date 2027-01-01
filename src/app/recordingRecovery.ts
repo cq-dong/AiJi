@@ -1,8 +1,10 @@
+import { normalizeBookmarks } from '@/domain/audioBookmarks'
+import { normalizeMeeting } from '@/domain/meeting'
 import type { Draft, Entry, EntryPart } from '@/domain/types'
 import {
   deleteRecordingCheckpoint,
   listRecordingCheckpoints,
-  readRecordingCheckpointBlob,
+  readRecordingCheckpointAudio,
   type RecordingCheckpointMeta,
 } from '@/adapters/recordingCheckpoint'
 
@@ -18,28 +20,28 @@ function transcriptOf(meta: RecordingCheckpointMeta): string {
   return `${meta.finalized}${meta.interim}`.trim()
 }
 
-function audioPartOf(meta: RecordingCheckpointMeta, transcript: string): EntryPart {
+function recoveredPartOf(
+  meta: RecordingCheckpointMeta,
+  previous?: Exclude<EntryPart, { type: 'text' }>,
+  durationLimitSec?: number,
+): EntryPart {
+  const bookmarks = meta.bookmarks ?? (previous?.type === 'audio' ? previous.bookmarks : undefined)
+  // Match normal capture: a tap in the last fractional second is still valid.
+  const round = bookmarks?.length ? Math.ceil : Math.round
+  const fullDuration = Math.max(1, round(meta.durationSec), previous?.durationSec ?? 0)
+  const durationSec = durationLimitSec === undefined
+    ? fullDuration : Math.min(fullDuration, Math.max(1, round(durationLimitSec)))
+  // The next capture may already hold a corrected transcript for this clip.
+  // Keep it even if a gap invalidates the accompanying turn timestamps.
+  const meetingText = previous?.type === 'audio' && previous.meeting ? previous.transcript : undefined
   return {
-    type: 'audio',
-    ref: meta.ref,
-    durationSec: Math.max(1, Math.round(meta.durationSec)),
-    transcript,
-    mime: meta.mime || 'audio/webm',
-    mediaType: 'audio',
-  }
-}
-
-function updateRecoveredPart(parts: EntryPart[], meta: RecordingCheckpointMeta): void {
-  const transcript = transcriptOf(meta)
-  const index = parts.findIndex((part) => (part.type === 'audio' || part.type === 'video') && part.ref === meta.ref)
-  if (index < 0) return
-  const part = parts[index]
-  if (!part || part.type === 'text') return
-  parts[index] = {
-    ...part,
-    durationSec: Math.max(part.durationSec, Math.max(1, Math.round(meta.durationSec))),
-    transcript: transcript || part.transcript,
-    mime: meta.mime || part.mime,
+    // A later capture snapshot can already contain a result for this ref.
+    ...(meta.meeting && { meeting: meta.meeting }),
+    ...(previous ?? { type: 'audio', ref: meta.ref }),
+    durationSec,
+    ...(bookmarks && { bookmarks }),
+    transcript: meetingText || transcriptOf(meta) || previous?.transcript || '',
+    mime: meta.mime || previous?.mime || 'audio/webm',
     mediaType: 'audio',
   }
 }
@@ -58,39 +60,42 @@ async function recoverGroup(storage: RecordingRecoveryStorage, group: RecordingC
     return undefined
   }
   const parts: EntryPart[] = [...latest.baseParts]
-  const latestTranscript = transcriptOf(latest)
-  let latestHasBlob = false
 
   // The newest checkpoint contains the capture state at the start of its recording,
   // including refs of earlier recordings from the same capture. Persist every
   // cluster-backed ref that snapshot actually references.
   for (const meta of ordered) {
-    const isLatest = meta.sessionId === latest.sessionId
-    const referenced = isLatest || parts.some((part) =>
-      (part.type === 'audio' || part.type === 'video') && part.ref === meta.ref,
-    )
-    if (!referenced) continue
-    const blob = await readRecordingCheckpointBlob(meta)
-    if (blob?.size) {
-      await storage.saveMedia(meta.ref, blob)
-      if (isLatest) latestHasBlob = true
+    const index = parts.findIndex(part => part.type !== 'text' && part.ref === meta.ref)
+    if (index < 0 && meta.sessionId !== latest.sessionId) continue
+    const previous = parts[index]
+    const audio = await readRecordingCheckpointAudio(meta)
+    // The full recording may already be durable if the process died during
+    // saveDraft. Never replace it with a shorter prefix (or text alone).
+    const savedSize = (await storage.getMedia(meta.ref))?.size ?? 0
+    if (audio && audio.blob.size > savedSize) await storage.saveMedia(meta.ref, audio.blob)
+    if (!audio && !savedSize && !previous) {
+      const transcript = transcriptOf(meta)
+      if (transcript) parts.push({ type: 'text', content: transcript, mediaType: 'text' })
+      continue
     }
-    if (!isLatest) updateRecoveredPart(parts, meta)
+    const limit = audio && savedSize <= audio.blob.size ? audio.durationLimitSec : undefined
+    const part = recoveredPartOf(meta, previous?.type === 'text' ? undefined : previous, limit)
+    if (index < 0) parts.push(part)
+    else parts[index] = part
   }
 
-  const latestAlreadyPresent = parts.some((part) =>
-    (part.type === 'audio' || part.type === 'video') && part.ref === latest.ref,
-  )
-  if (!latestAlreadyPresent) {
-    if (latestHasBlob) {
-      parts.push(audioPartOf(latest, latestTranscript))
-    } else if (latestTranscript) {
-      parts.push({ type: 'text', content: latestTranscript, mediaType: 'text' })
-    } else if (await storage.getMedia(latest.ref)) {
-      parts.push(audioPartOf(latest, latestTranscript))
+  // This also covers audio from a resumed draft without its own checkpoint.
+  for (const part of parts) {
+    if ('meeting' in part) {
+      const meeting = part.type === 'audio' ? normalizeMeeting(part.meeting, part.durationSec) : undefined
+      if (meeting) part.meeting = meeting
+      else delete part.meeting
     }
-  } else if (latestHasBlob) {
-    updateRecoveredPart(parts, latest)
+    if ('bookmarks' in part) {
+      const bookmarks = part.type === 'audio' ? normalizeBookmarks(part.bookmarks, part.durationSec) : []
+      if (bookmarks.length) part.bookmarks = bookmarks
+      else delete part.bookmarks
+    }
   }
 
   if (parts.length === 0) {
@@ -110,6 +115,7 @@ async function recoverGroup(storage: RecordingRecoveryStorage, group: RecordingC
   const draft: Draft = {
     id: latest.draftId,
     parts,
+    reflectionOf: latest.reflectionOf,
     title: latest.title ?? existing?.title,
     location: latest.location ?? existing?.location,
     createdAt: existing?.createdAt ?? new Date(ordered[0]!.startedAt).toISOString(),

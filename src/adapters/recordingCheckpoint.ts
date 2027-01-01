@@ -1,4 +1,6 @@
+import { normalizeBookmarks } from '@/domain/audioBookmarks'
 import type { EntryPart, GeoPoint } from '@/domain/types'
+import type { AudioRecordingCheckpointOptions } from '@/ports'
 
 // Durable recording checkpoints.
 //
@@ -13,32 +15,20 @@ const META_VERSION = 1
 const META_PREFIX = 'aiji:recording-checkpoint:v1:'
 const RECOVERY_DIR = 'aiji-recording-recovery-v1'
 
-export interface RecordingCheckpointInput {
-  sessionId: string
-  draftId: string
-  ownerId: string
+export interface RecordingCheckpointInput extends AudioRecordingCheckpointOptions {
   mime: string
-  baseParts: EntryPart[]
-  title?: string
-  location?: GeoPoint
-  finalized?: string
-  interim?: string
+  bookmarks?: number[]
 }
 
-export interface RecordingCheckpointMeta {
+export interface RecordingCheckpointMeta extends RecordingCheckpointInput {
   version: 1
-  sessionId: string
-  draftId: string
   ref: string
-  ownerId: string
-  mime: string
   startedAt: number
   updatedAt: number
   durationSec: number
+  // stopAudio can report a later time even after the chunk writer failed.
+  committedDurationSec?: number
   chunkCount: number
-  baseParts: EntryPart[]
-  title?: string
-  location?: GeoPoint
   finalized: string
   interim: string
 }
@@ -48,6 +38,7 @@ export interface RecordingCheckpointPatch {
   chunkCount?: number
   finalized?: string
   interim?: string
+  bookmarks?: number[]
   title?: string
   location?: GeoPoint
   updatedAt?: number
@@ -69,6 +60,23 @@ function isEntryPart(value: unknown): value is EntryPart {
   return (part.type === 'audio' || part.type === 'video') &&
     typeof part.ref === 'string' &&
     typeof part.durationSec === 'number'
+}
+
+// A tap can precede the OPFS write for its second. Apply the real duration
+// only on recovery, once the contiguous audio prefix is known.
+function pendingBookmarks(raw: unknown): number[] | undefined {
+  return Array.isArray(raw) ? normalizeBookmarks(raw, Number.MAX_VALUE) : undefined
+}
+
+// The first manifest has duration zero. Only the recording mode and optional
+// hint belong here, never a recognition result from an earlier clip.
+function pendingMeeting(raw: unknown): AudioRecordingCheckpointOptions['meeting'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || 'turns' in raw) return
+  if (!('speakerCount' in raw) || raw.speakerCount === undefined) return {}
+  const count = raw.speakerCount
+  if (typeof count === 'number' && Number.isInteger(count) && count >= 2 && count <= 100) {
+    return { speakerCount: count }
+  }
 }
 
 function parseMeta(raw: string | null): RecordingCheckpointMeta | null {
@@ -99,12 +107,17 @@ function parseMeta(raw: string | null): RecordingCheckpointMeta | null {
       startedAt: value.startedAt,
       updatedAt: value.updatedAt,
       durationSec: Math.max(0, value.durationSec),
+      committedDurationSec: typeof value.committedDurationSec === 'number' && value.committedDurationSec > 0
+        ? value.committedDurationSec : undefined,
       chunkCount: Math.max(0, Math.floor(value.chunkCount)),
       baseParts: value.baseParts,
+      reflectionOf: typeof value.reflectionOf === 'string' ? value.reflectionOf : undefined,
       title: typeof value.title === 'string' ? value.title : undefined,
       location: value.location && typeof value.location === 'object' ? value.location : undefined,
       finalized: typeof value.finalized === 'string' ? value.finalized : '',
       interim: typeof value.interim === 'string' ? value.interim : '',
+      bookmarks: pendingBookmarks(value.bookmarks),
+      meeting: pendingMeeting(value.meeting),
     }
   } catch {
     return null
@@ -170,9 +183,12 @@ export function beginRecordingCheckpoint(input: RecordingCheckpointInput): boole
     chunkCount: 0,
     baseParts: input.baseParts,
     title: input.title,
+    reflectionOf: input.reflectionOf,
     location: input.location,
     finalized: input.finalized ?? '',
     interim: input.interim ?? '',
+    bookmarks: pendingBookmarks(input.bookmarks),
+    meeting: pendingMeeting(input.meeting),
   }
   const ok = writeMeta(meta)
   if (ok) inProcessSessions.add(input.sessionId)
@@ -182,12 +198,15 @@ export function beginRecordingCheckpoint(input: RecordingCheckpointInput): boole
 export function updateRecordingCheckpoint(sessionId: string, patch: RecordingCheckpointPatch): void {
   const meta = readMeta(sessionId)
   if (!meta) return
+  const chunkCount = patch.chunkCount === undefined ? meta.chunkCount : Math.max(0, Math.floor(patch.chunkCount))
   writeMeta({
     ...meta,
     durationSec: patch.durationSec !== undefined ? Math.max(0, patch.durationSec) : meta.durationSec,
-    chunkCount: patch.chunkCount !== undefined ? Math.max(0, Math.floor(patch.chunkCount)) : meta.chunkCount,
+    committedDurationSec: chunkCount === meta.chunkCount ? meta.committedDurationSec : patch.durationSec,
+    chunkCount,
     finalized: patch.finalized ?? meta.finalized,
     interim: patch.interim ?? meta.interim,
+    bookmarks: pendingBookmarks(patch.bookmarks) ?? meta.bookmarks,
     title: patch.title ?? meta.title,
     location: patch.location ?? meta.location,
     updatedAt: patch.updatedAt ?? Date.now(),
@@ -230,7 +249,9 @@ export function listRecordingCheckpoints(
   return rows.sort((a, b) => a.startedAt - b.startedAt)
 }
 
-export async function readRecordingCheckpointBlob(meta: RecordingCheckpointMeta): Promise<Blob | undefined> {
+export async function readRecordingCheckpointAudio(
+  meta: RecordingCheckpointMeta,
+): Promise<{ blob: Blob; durationLimitSec?: number } | undefined> {
   const total = Math.min(Math.max(0, Math.floor(meta.chunkCount)), 100_000)
   if (total === 0) return undefined
   const dir = await sessionDir(meta.sessionId, false)
@@ -248,7 +269,15 @@ export async function readRecordingCheckpointBlob(meta: RecordingCheckpointMeta)
       break
     }
   }
-  return parts.length > 0 ? new Blob(parts, { type: meta.mime || 'audio/webm' }) : undefined
+  if (!parts.length) return undefined
+  // webCapture requests one-second clusters. Estimate the duration by count
+  // only when a gap makes the end time of the last committed chunk unusable.
+  const durationLimitSec = parts.length < meta.chunkCount ? parts.length : meta.committedDurationSec
+  return { blob: new Blob(parts, { type: meta.mime || 'audio/webm' }), durationLimitSec }
+}
+
+export async function readRecordingCheckpointBlob(meta: RecordingCheckpointMeta): Promise<Blob | undefined> {
+  return (await readRecordingCheckpointAudio(meta))?.blob
 }
 
 export async function deleteRecordingCheckpoint(sessionId: string): Promise<void> {

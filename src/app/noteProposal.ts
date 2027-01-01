@@ -1,3 +1,4 @@
+import { getCurrentOwner } from './currentOwner'
 import { noteReference } from '@/domain/noteReference'
 import type { ChatMessage, ChatQuery, Conversation, Entry, Category } from '@/domain/types'
 import { filterByScope, localRecall, resolveActionCategory, toCite } from '@/ui/screens/chat/helpers'
@@ -22,15 +23,20 @@ export function exactLocation(entry: Entry, phrase: string) {
 
 // Only a recent, displayed source may supply an implicit target. Never trust an ID
 // invented by a model or substitute a different note when a source has disappeared.
-function referencedIds(previous: Conversation | undefined, hint: string): string[] | undefined {
+function referencedIds(previous: Conversation | undefined, hint: string, entries: Entry[]): string[] | undefined {
   const reference = noteReference(hint)
   if (reference === undefined) return
   const prior = previous?.messages.findLast(m => !m.actionReceiptFor && m.kind !== 'memoryConfirm')
   if (!prior || prior.role !== 'assistant' || prior.error || prior.interrupted || prior.streaming) return []
   const card = prior.action
-  const ids = card?.status === 'done' && card.appliedEntryId ? [card.appliedEntryId]
+  const candidates = card?.status === 'done' && card.appliedEntryId ? [card.appliedEntryId]
     : card?.status === 'ambiguous' || card?.status === 'pending' ? card.candidates.map(c => c.entryId)
-      : prior.citedEntryIds ?? []
+      : [...prior.sources?.map(s => s.id) ?? [], ...prior.citedEntryIds ?? []]
+  const visible = new Set(entries.filter(e => !e.privateAt && !e.deletedAt &&
+    (!e.ownerId || e.ownerId === getCurrentOwner())).map(e => e.id))
+  const recalled = prior.trace?.recalled
+  const ids = [...new Set(candidates)].filter(id => visible.has(id) &&
+    (card || !recalled || recalled.some(c => c.id === id)))
   if (reference === 'all') return ids
   const index = reference === 'last' ? ids.length : reference
   return ids[index - 1] ? [ids[index - 1]] : []
@@ -76,7 +82,7 @@ export function noteProposal(q: ChatQuery, state: UiState, question: string, pre
   const cat = op === 'changeCategory' ? categoryFor(act, categories) : null
   if (noteReference(hint) !== undefined && body?.includes(hint) &&
       !question.replace(body, '').includes(hint)) return { content: t('chat.edit.which') }
-  const ids = referencedIds(previous, hint)
+  const ids = referencedIds(previous, hint, entries)
   const terms = (q.keywords ?? []).filter(k => k && k !== body && k !== act.categoryLabel && k !== act.categorySlug &&
     (hint.includes(k) || question.includes(k)))
   const keywords = [...new Set([...terms, hint].filter(Boolean))]

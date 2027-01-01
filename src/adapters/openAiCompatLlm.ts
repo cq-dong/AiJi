@@ -128,7 +128,7 @@ async function postChat(
 // 收口与非流式一致：parseAnswerJson（截断宽容）→ sanitizeInlineCites → validIds 过滤。
 // 中途断流：rawAccum 有内容 → 宽容解析返回部分答案（不打断对话）；空 → 抛错走现有 error 路径。
 async function answerChatStreaming(
-  opts: { signal?: AbortSignal; question: string; cites: ChatCite[]; conversation: { role: 'user' | 'assistant'; content: string; date?: string }[]; extraSystem?: string },
+  opts: { signal?: AbortSignal; selectedOnly?: boolean; question: string; cites: ChatCite[]; conversation: { role: 'user' | 'assistant'; content: string; date?: string }[]; extraSystem?: string },
   onEvent: (ev: ChatStreamEvent) => void,
 ): Promise<ChatAnswer> {
   const settings = await di.storage.getSettings()
@@ -137,7 +137,7 @@ async function answerChatStreaming(
   const model = aiModel(settings.llmUrl, settings.llmModel)
   if (!apiKey || !url) throw new Error('LLM BYOK 未配置（url/key 缺失）')
   // AI 记忆注入：与非流式分支一致（prompt 同源 buildAnswerPrompt）。
-  const memories = await loadEnabledMemoryContents()
+  const memories = opts.selectedOnly ? [] : await loadEnabledMemoryContents()
   const res = await postChat(url, {
     method: 'POST', signal: opts.signal,
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -415,17 +415,17 @@ export const openAiCompatLlm: LlmPort = {
   },
   // AI Chat answer 轮：基于本地召回 cites + 先前对话作答。防幻觉后校验——
   // citedEntryIds 必须来自传入 cites.id 集，LLM 臆造的 id 在此剔掉（即使 prompt 已约束，仍兜底）。
-  async answerChat({ question, cites, conversation, extraSystem, signal }, onEvent) {
+  async answerChat({ question, cites, conversation, extraSystem, signal, selectedOnly }, onEvent) {
     // 流式分支（2026-09-28）：onEvent 存在时委托流式实现；下方非流式路径逐字节不变
     // （回归安全——intent/extractMemory 等旧调用不传 onEvent）。
-    if (onEvent) return answerChatStreaming({ question, cites, conversation, extraSystem, signal }, onEvent)
+    if (onEvent) return answerChatStreaming({ question, cites, conversation, extraSystem, signal, selectedOnly }, onEvent)
     const settings = await di.storage.getSettings()
     const apiKey = await di.secrets.get(SECRET_KEY)
     const url = settings.llmUrl
     const model = aiModel(settings.llmUrl, settings.llmModel)
     if (!apiKey || !url) throw new Error('LLM BYOK 未配置（url/key 缺失）')
     // AI 记忆注入（2026-07-22 §3）：enabled 记忆 content 数组传入 buildAnswerPrompt。
-    const memories = await loadEnabledMemoryContents()
+    const memories = selectedOnly ? [] : await loadEnabledMemoryContents()
     const res = await postChat(url, {
       method: 'POST', signal,
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },

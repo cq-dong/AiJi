@@ -36,6 +36,16 @@ Port 端口 (接口)          CapturePort/SttPort/StoragePort/LlmPort/SecretStor
 
 **媒体归属与兼容**：`src/adapters/ownerMedia.ts` 用 v11 的 syncState 保存 owner、ref 到 OPFS 物理文件名的映射。历史文件按原条目和草稿归属建立索引，冲突或无归属时保留原件，禁止按任意 ref 回退读取。旧版客户端不理解新版物理文件名，降级前须从新版导出完整 ZIP。切换账号清空预览，草稿收养与媒体映射同事务。跨端删除和恢复协议见 AGENTS.md §5。
 
+**指定笔记问答**：`Conversation.focusEntryIds` 固定本次对话的 1–8 条普通记录。指定模式不可退回全库，跳过意图、长期记忆和外部工具，内置与 BYOK 适配器遵循 `selectedOnly`。隐私和功能约定见[语音书签与指定笔记问答](docs/design/2026-12-31-reading-and-bookmarks.md)。`AudioPart.bookmarks` 是相对本段录音的有序整秒，录音恢复时按可用时长裁剪，同步约定见 AGENTS.md §5。
+
+**速记与回听**。普通录音、相机和相册在 AI 额度用尽时仍可采集，原件本地落库优先。`Entry.status = offline-pending` 可以用 `deferredReason` 区分网络和额度。暂停同步冻结原声、预览、有效时长和书签，续录沿用原录音。续听进度仅保存在本机，按账号、笔记、音频隔离，私密记录不保存。
+
+**待办和提醒**。问答清单的勾选状态与提醒独立。显式确认后才创建提醒，`taskKey` 对应回复及行号，同一项只保留一条待触发提醒。多笔记提醒的所有来源必须都可见。关联键和运行时调度见 AGENTS.md §5。
+
+**会议录音**。首页先进入记录页，普通语音和会议各自显式启动。每段录音独立选择会议模式，保存后整段识别，按时间戳回听。发言人编号只在本段有效，禁止根据原文猜测身份或拼接分块编号。`AudioPart.meeting` 与原声、书签和可检索的普通转写共同保存。见[会议录音](docs/design/2026-12-31-meeting.md)及 AGENTS.md §5。
+
+**收藏、项目和智能回顾**。收藏时间 `Entry.favoriteAt`、手动项目 `Entry.projects` 和回顾关联 `Entry.reflectionOf` 随笔记保存。只通过当前账号仍可见的普通笔记解析成员、回顾和关联。手动项目独立于 AI 分类及自动提取的项目。智能回顾按本地日历日生成，默认不发模型请求。约定和验收见[收藏、项目与智能回顾](docs/design/2027-01-01-rediscovery.md)。
+
 ## 3. 目录布局
 
 ```
@@ -44,7 +54,7 @@ src/
     layout/        AppShell.tsx (MainLayout + BareLayout)
     components/    design-system 原语（共享，只读给屏实现）
     screens/       home/ capture/ detail/ categories/ summary/ search/ chat/ settings/
-                   onboarding/ drafts/ trash/ private/ reminders/ login/ feedback/
+                   onboarding/ drafts/ trash/ private/ library/ review/ reminders/ login/ feedback/
                    每个目录 index.tsx default-export 主组件（router lazy-import 目录）
   app/             router/store/query/di + i18n/ + session/accountStore/quotaStore
   domain/          types/account/plan/quota/dateRange（纯 TS，零 I/O）
@@ -59,7 +69,7 @@ src/
 类别强调色（涌现，仅原型示意，勿硬编码语义）：`catIdea` #4f46e5 · `catProject` #0d9488 · `catPending` #d97706 · `catFail` #dc2626。
 圆角：`rounded-card`(16) · `rounded-chip`(11) · `rounded-btn`(12) · `rounded-fab`(28) · `rounded-screen`(32)。
 正文用系统无衬线，时间线标题用本地宋体，详情与采集正文 16px。记录、详情与时间线使用 --folio-paper 和 src/ui/folio 的图文流；正文只并排相邻且比例适合的照片，保留 Entry.parts 原序和媒体引用。图注使用可选 VideoPart.caption，和 AI 图片识别区分。封面、页标题和句子卡用本地 Noto Serif SC 子集（`font-print`），屏内左右 16px 边距（`px-4`）。
-`src/ui/quoteCard/` 为首页和详情复用的弹层，非独立路由。预览与导出共用同一 PNG，所有卡面资源随包离线缓存。参见[卡片设计与素材清单](docs/design/2026-12-29-quote-cards.md)。
+`src/ui/quoteCard/` 为首页、详情和问答复用的弹层，非独立路由。预览与导出共用同一 PNG，所有卡面资源随包离线缓存。参见[卡片设计与素材清单](docs/design/2026-12-29-quote-cards.md)。
 
 ## 5. 共享 API（屏实现 import，勿改源文件）
 
@@ -81,7 +91,7 @@ src/
 AppShell 已提供 Statusbar（仅为系统栏留位，不模拟时钟与电量）、NavBottom（主 tab 路由底）、采集 FAB（主 tab 路由）。**屏只渲染内容，不要重复画 statusbar/nav/Fab。**
 - 主路由（有 nav+FAB）：`/`（home）、`/categories`、`/summary`、`/search`、`/reminders`、`/settings`
 - 首页时间线、设置页的采集按钮由 MainLayout 放在顶栏，点按进入采集，长按仍可选模式。其他主路由保留可拖动 FAB，位置互不影响。
-- 裸路由（仅 statusbar，无 nav/FAB）：`/capture`、`/detail/:id`、`/onboarding`、`/login`、`/drafts`、`/trash`、`/private`、`/chat`、`/feedback`
+- 裸路由（仅 statusbar，无 nav/FAB）：`/capture`、`/detail/:id`、`/onboarding`、`/login`、`/drafts`、`/trash`、`/private`、`/library`、`/review`、`/chat`、`/feedback`
 
 ## 8. 协作铁律（lead 视角）
 
@@ -127,7 +137,7 @@ git -c http.version=HTTP/1.1 -c http.proxy=http://127.0.0.1:7897 \
   push "https://cq-dong:$(gh auth token)@github.com/cq-dong/AiJi.git" <branch> <tag>
 ```
 
-**分支策略**：功能分支（`feat/*`）开发 → 发版分支（`vX.Y`）承载发布。
+**分支策略**：重大版本变更开始前新开功能分支并保留回退基线，见 AGENTS.md §8。功能分支（`feat/*`）开发 → 发版分支（`vX.Y`）承载发布。
 `feat/network-register → main` 的 PR 合并由用户控制，不擅自合。
 
 **后端部署**（腾讯云 106.54.26.195，**平铺** `/opt/aiji`，pm2 进程 `aiji-api`）：

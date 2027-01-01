@@ -5,16 +5,24 @@ import { AnimatePresence } from 'framer-motion'
 import { Button, EmptyState, ReminderCreator, Sheet, Skeleton, Toast, useBackDismiss } from '@/ui/components'
 import { useUiStore } from '@/app/store'
 import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
+import { isPendingMeeting } from '@/domain/meeting'
+import { focusedEntries, visibleNote } from '@/app/focusChat'
 import { di } from '@/app/di'
 import { t } from '@/app/i18n'
 import { useT } from '@/app/i18n/useT'
 import { enrichLocation } from '@/adapters/geocoding'
+import { clearEntryPlayback } from '@/adapters/playbackProgress'
 import { exportEntryZip, shareEntry, canShareEntry } from '@/adapters/zipExport'
 import { canShareFiles, type SaveResult } from '@/adapters/fileShare'
 import type { EntryAi, EntryPart, EntryStatus, Reminder } from '@/domain/types'
 import { isPhotoPart } from '@/domain/mediaRef'
+import { detailPath } from '@/domain/mediaEvidence'
+import { LibraryActions } from './LibraryActions'
+import { RelatedSection } from './RelatedSection'
 import { EditableParts, GrowingField, RecordView } from './FolioParts'
-import { AudioPlayer, VideoThumb, LocationBadge } from './PartView'
+import { AudioRecording, VideoThumb, LocationBadge } from './PartView'
+import { PlaybackEntry } from './usePlaybackProgress'
+import type { MeetingActions } from './MeetingTranscript'
 import { AiPanel, type AiState } from './AiPanel'
 import { QuoteCard } from '@/ui/quoteCard'
 import { useEditorViewport } from './useEditorViewport'
@@ -22,7 +30,7 @@ import { useDetailDialog } from './useDetailDialog'
 import { readCitation, useCitationHighlight, type Citation } from './useCitationHighlight'
 import { applyPartEdits, latestEditDraft, partEditValues, readEditDraft, useEditRecovery, type EditScope, type PartsEditValue } from './editDrafts'
 import { categoryLabel, formatTitle, formatDateTime, formatDuration, partTypeLabel, tagLabel } from './helpers'
-import { ArrowLeft, Columns2, Download, List, Lock, MoreHorizontal, Pencil, Rows2, Share2, SquareArrowOutUpRight, Trash2, Unlock, X } from 'lucide-react'
+import { ArrowLeft, Columns2, Download, List, Lock, MessageCircle, MoreHorizontal, Pencil, Rows2, Share2, SquareArrowOutUpRight, Trash2, Unlock, X } from 'lucide-react'
 import './detail.css'
 
 // Parts predate stable ids. Content signatures keep an inline editor attached to
@@ -70,15 +78,17 @@ function RecoveryNotice({ recovered, error }: { recovered: boolean; error: 'read
 }
 
 function statusToAiState(s: EntryStatus): AiState {
+  if (s === 'offline-pending') return 'waiting'
   if (s === 'processing') return 'processing'
   if (s === 'failed') return 'failed'
-  if (s === 'ready') return 'ready'
+  if (s === 'ready' || s === 'idle') return 'ready'
   return 'processing'
 }
 
-function TopBar({ title, onBack, onMore, onEdit, stacked, onStack, highlight, source, onRead, busy }: {
+function TopBar({ title, onBack, onAsk, onMore, onEdit, stacked, onStack, highlight, source, onRead, busy }: {
   title: string
   onBack: () => void
+  onAsk?: () => void
   onMore?: () => void
   onEdit?: () => void
   stacked?: boolean
@@ -92,9 +102,14 @@ function TopBar({ title, onBack, onMore, onEdit, stacked, onStack, highlight, so
   return (
     <header className="detail-toolbar">
       <div className="detail-toolbar__row">
-        <button type="button" onClick={onBack} aria-label={t('common.back')} className="detail-back">
+        <button type="button" onClick={onBack} aria-label={t('common.back')} className={onAsk && onStack ? 'detail-back detail-back--compact' : 'detail-back'}>
           <ArrowLeft size={20} /> <span>{title}</span>
         </button>
+        {onAsk && (
+          <button type="button" onClick={onAsk} className="detail-read detail-ask">
+            <MessageCircle size={16} aria-hidden="true" />{t('detail.askThis')}
+          </button>
+        )}
         {source && <button type="button" onClick={onRead} disabled={busy} aria-label={t('detail.viewRecord')} className="detail-read">{t('detail.folio.read')}</button>}
         {onStack && (
           <button type="button" onClick={onStack} aria-label={t(stacked ? 'detail.folio.pair' : 'detail.folio.stack')} className="detail-icon-button">
@@ -130,6 +145,7 @@ function TopBar({ title, onBack, onMore, onEdit, stacked, onStack, highlight, so
 // 原态视图的单片段卡：文本可 inline 编辑（确认→更新 content，取消→还原），所有片段可删除。
 function SourcePartView({
   part,
+  meeting,
   iso,
   onRemove,
   onEditText,
@@ -143,6 +159,7 @@ function SourcePartView({
   onWarning,
 }: {
   part: EntryPart
+  meeting: MeetingActions
   iso: string
   onRemove: () => Promise<void>
   onEditText: (content: string) => Promise<void>
@@ -287,12 +304,11 @@ function SourcePartView({
         )
       )}
       {part.type === 'audio' && (
-        <>
+        <AudioRecording part={part} actions={meeting} original>
           {part.transcript && (
             <p className="detail-source-part__text">{part.transcript}</p>
           )}
-          <AudioPlayer mediaRef={part.ref} durationSec={part.durationSec} />
-        </>
+        </AudioRecording>
       )}
       {part.type === 'video' && (
         <>
@@ -824,7 +840,8 @@ export default function Detail() {
   const citation = visit.ownerRevision === ownerRevision
     ? readCitation(key, search, state?.highlight)
     : undefined
-  return <DetailContent key={`${ownerRevision}:${id}`} id={id} citation={citation} />
+  return <DetailContent key={`${ownerRevision}:${id}`} id={id} citation={citation}
+    fromRelated={state?.fromRelated} fromLibrary={state?.fromLibrary === true} />
 }
 
 // A deep link can hydrate the entry before its analysis. This hook belongs
@@ -849,10 +866,28 @@ function useStoredAi(id?: string) {
   return { ...result, loading: !!id && !result, retry: () => setResult(undefined) }
 }
 
-function DetailContent({ id, citation }: { id: string | undefined; citation?: Citation }) {
+function DetailContent({ id, citation, fromRelated, fromLibrary }: {
+  id: string | undefined
+  citation?: Citation
+  fromRelated?: boolean
+  fromLibrary: boolean
+}) {
   const navigate = useNavigate()
   const t = useT()
   const [editScope] = useState<EditScope>(() => ({ ownerId: getCurrentOwner(), entryId: id ?? '' }))
+  const [playbackEntry] = useState(() => {
+    const revision = getOwnerRevision()
+    return {
+      ...editScope,
+      canRemember: (ref: string) => {
+        if (revision !== getOwnerRevision() || editScope.ownerId !== getCurrentOwner()) return false
+        const store = useUiStore.getState()
+        if (store.privateEntries?.some(e => e.id === id)) return false
+        return store.entries.some(e => e.id === id && visibleNote(e)
+          && e.parts.some(p => p.type === 'audio' && p.ref === ref))
+      },
+    }
+  })
   const [initialRecovery] = useState(() => id ? latestEditDraft(editScope) : { error: false, kind: undefined })
   const [recoveryReadFailed, setRecoveryReadFailed] = useState(initialRecovery.error)
   const active = useRef(true)
@@ -875,7 +910,7 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
       sourceFocusIndex.current = null
     }
   }, [sourceEdit])
-  // 编辑/删除 sheet 本地开关。编辑 AI 面板走 updateEntryAi；手动编辑 parts 走 updateEntry；删除走 deleteEntry + 返回首页。
+  // 编辑/删除 sheet 本地开关。编辑 AI 面板走 updateEntryAi，手动编辑 parts 走 updateEntry。
   const [editingAi, setEditingAi] = useState(initialRecovery.kind === 'ai')
   const [editingParts, setEditingParts] = useState(initialRecovery.kind === 'parts' || initialRecovery.kind === 'source')
   const [partsEditKind, setPartsEditKind] = useState<'parts' | 'source'>(initialRecovery.kind === 'source' ? 'source' : 'parts')
@@ -883,6 +918,8 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
   const [sharing, setSharing] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   const [setupVaultForMove, setSetupVaultForMove] = useState(false)
+  const [movingPrivate, setMovingPrivate] = useState(false)
+  const movePending = useRef(false)
   const [newVaultPass, setNewVaultPass] = useState('')
   const [confirmVaultPass, setConfirmVaultPass] = useState('')
   const [vaultError, setVaultError] = useState<string | null>(null)
@@ -913,14 +950,19 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
   const privateUnlocked = useUiStore((s) => s.privateUnlocked)
   const privateHasPasscode = useUiStore((s) => s.privateHasPasscode)
   const hydrated = useUiStore((s) => s.hydrated)
+  const online = useUiStore((s) => s.online)
   const aiByEntry = useUiStore((s) => s.aiByEntry)
   const reminders = useUiStore((s) => s.reminders)
-  const publicFound = id ? entries.find((e) => e.id === id && (e.ownerId === undefined || e.ownerId === editScope.ownerId)) : undefined
+  const publicFound = id ? entries.find((e) => e.id === id && visibleNote(e)) : undefined
   const privateFound = id && privateUnlocked
-    ? privateEntries.find((e) => e.id === id && (e.ownerId === undefined || e.ownerId === editScope.ownerId))
+    ? privateEntries.find((e) => e.id === id && !e.deletedAt && (e.ownerId === undefined || e.ownerId === editScope.ownerId))
     : undefined
   const found = publicFound ?? privateFound
   const isPrivateEntry = !!privateFound?.privateAt
+  const rememberPlayback = !!publicFound && !privateFound
+  useEffect(() => {
+    if (hydrated && id && !rememberPlayback && editScope.ownerId === getCurrentOwner()) clearEntryPlayback(editScope)
+  }, [hydrated, id, rememberPlayback, editScope])
   const lockedPrivateProbe = !!id && !found && !privateUnlocked && lockedPrivateEntryId === id
 
   useEffect(() => {
@@ -970,15 +1012,23 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
     return () => { cancelled = true }
   }, [foundId, foundLocation])
 
+  const revision = getOwnerRevision()
+  const currentVisit = () => active.current && getOwnerRevision() === revision
+
   const handleReprocess = async () => {
-    if (!id || reprocessRequest.current) return
+    if (!id || reprocessRequest.current || revision !== getOwnerRevision()) return
+    // A public recording can move into the vault before React replaces
+    // its retry controls. Check live visibility before starting any upload.
+    const store = useUiStore.getState()
+    if (hasAudio && !store.entries.some(e => e.id === id && visibleNote(e))) return
+    if (pendingMeeting && store.online === false) return
     const request = {}
     const ownerRevision = getOwnerRevision()
     reprocessRequest.current = request
     setReprocessing(true)
     setReprocessError(false)
     try {
-      await useUiStore.getState().processEntry(id)
+      await store.processEntry(id)
     } catch {
       if (reprocessRequest.current === request && getOwnerRevision() === ownerRevision) setReprocessError(true)
     } finally {
@@ -995,25 +1045,61 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
   const handleSaveParts = (parts: EntryPart[], title?: string) =>
     id ? useUiStore.getState().updateEntry(id, { parts, title }) : Promise.resolve()
 
+  // Library and review keep their own query and selection in the history entry.
+  // Otherwise trash pushes home, while moves replace the now-private detail.
+  const finishPublicRemoval = (replaceWith?: '/' | '/private') => {
+    if (getOwnerRevision() !== revision) return
+    clearEntryPlayback(editScope)
+    if (!active.current) return
+    if (fromLibrary) navigate(-1)
+    else if (replaceWith) navigate(replaceWith, { replace: true })
+    else navigate('/')
+  }
+
   const handleConfirmDelete = async () => {
-    if (!id) return
-    const ownerRevision = getOwnerRevision()
+    if (!id || !currentVisit()) return
     if (isPrivateEntry) {
       await useUiStore.getState().deletePrivateEntry(id)
-      if (active.current && getOwnerRevision() === ownerRevision) navigate('/private')
+      if (currentVisit()) navigate('/private')
     } else {
       await useUiStore.getState().trashEntry(id)
-      if (active.current && getOwnerRevision() === ownerRevision) navigate('/')
+      finishPublicRemoval()
+    }
+  }
+
+  const moveIntoVault = async (passcode?: string) => {
+    if (!id || movePending.current || !currentVisit()) return
+    movePending.current = true
+    setMovingPrivate(true)
+    let settingUp = passcode !== undefined
+    try {
+      if (passcode !== undefined) {
+        await useUiStore.getState().setupPrivatePasscode(passcode)
+        if (!currentVisit()) return
+        settingUp = false
+        setSetupVaultForMove(false)
+        setNewVaultPass('')
+        setConfirmVaultPass('')
+      }
+      const ok = await useUiStore.getState().moveToPrivate(id)
+      if (ok) finishPublicRemoval(passcode === undefined ? '/' : '/private')
+      else if (currentVisit()) showStorageWarning(t('detail.privateMoveFailed'))
+    } catch {
+      if (!currentVisit()) return
+      if (settingUp) setVaultError(t('detail.privateSetupFailed'))
+      else showStorageWarning(t('detail.privateMoveFailed'))
+    } finally {
+      movePending.current = false
+      setMovingPrivate(false)
     }
   }
 
   const handleTogglePrivate = async () => {
-    if (!id) return
+    if (!id || !currentVisit()) return
     setMoreOpen(false)
-    const ownerRevision = getOwnerRevision()
     if (isPrivateEntry) {
       const ok = await useUiStore.getState().moveFromPrivate(id)
-      if (ok && active.current && getOwnerRevision() === ownerRevision) {
+      if (ok && currentVisit()) {
         setExportToast({ msg: t('private.movedOut'), ok: true })
       }
       return
@@ -1025,10 +1111,7 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
       setSetupVaultForMove(true)
       return
     }
-    const ok = await useUiStore.getState().moveToPrivate(id)
-    if (ok && active.current && getOwnerRevision() === ownerRevision) {
-      navigate('/', { replace: true })
-    }
+    await moveIntoVault()
   }
 
   const handleSetupVaultAndMove = async (event: React.FormEvent) => {
@@ -1043,26 +1126,21 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
       setVaultError(t('private.errMismatch'))
       return
     }
-    const ownerRevision = getOwnerRevision()
-    try {
-      await useUiStore.getState().setupPrivatePasscode(newVaultPass)
-      const ok = await useUiStore.getState().moveToPrivate(id)
-      setSetupVaultForMove(false)
-      setNewVaultPass('')
-      setConfirmVaultPass('')
-      if (ok && active.current && getOwnerRevision() === ownerRevision) {
-        navigate('/private', { replace: true })
-      }
-    } catch {
-      setVaultError(t('private.errWrong'))
-    }
+    await moveIntoVault(newVaultPass)
+  }
+
+  const handleBack = () => {
+    if (fromLibrary) return navigate(-1)
+    if (!found) return navigate('/')
+    if (isPrivateEntry) return navigate('/private')
+    return window.history.length <= 1 ? navigate('/') : navigate(-1)
   }
 
   if (!found) {
     if (!hydrated) {
       return (
         <div className="folio-page detail-page">
-          <TopBar title={t('detail.entryDetail')} onBack={() => navigate('/')} />
+          <TopBar title={t('detail.entryDetail')} onBack={handleBack} />
           <div role="status" aria-label={t('common.loading')} className="space-y-3">
             <Skeleton className="h-24 w-full" />
             <Skeleton className="h-40 w-full" />
@@ -1072,13 +1150,13 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
     }
     return (
       <div className="folio-page detail-page">
-        <TopBar title={t('detail.entryDetail')} onBack={() => navigate('/')} />
+        <TopBar title={t('detail.entryDetail')} onBack={handleBack} />
         <EmptyState
           title={t(lockedPrivateProbe ? 'private.lockedDetailTitle' : 'detail.notFoundTitle')}
           subtitle={t(lockedPrivateProbe ? 'private.lockedDetailSubtitle' : 'detail.notFoundSubtitle')}
           action={
-            <Button type="button" variant="secondary" onClick={() => navigate(lockedPrivateProbe ? '/private' : '/')}>
-              {t(lockedPrivateProbe ? 'private.goUnlock' : 'detail.backToHome')}
+            <Button type="button" variant="secondary" onClick={lockedPrivateProbe ? () => navigate('/private') : handleBack}>
+              {t(lockedPrivateProbe ? 'private.goUnlock' : fromLibrary ? 'common.back' : 'detail.backToHome')}
             </Button>
           }
         />
@@ -1138,37 +1216,78 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
       : baseState
 
   const canStack = viewMode === 'record' && entry.parts.filter((p) => p.type === 'video' && isPhotoPart(p)).length > 1
+  const canAsk = viewMode === 'record' && !!publicFound && !isPrivateEntry
+  const hasAudio = entry.parts.some(part => part.type === 'audio')
+  const privateRecording = hasAudio && isPrivateEntry
+  const pendingMeeting = entry.parts.some(isPendingMeeting)
+  const ask = (...otherIds: string[]) => {
+    if (revision !== getOwnerRevision()) return
+    if (useUiStore.getState().startFocusChat([entry.id, ...otherIds]) === true) navigate('/chat')
+  }
+  const meeting: MeetingActions = {
+    status: reprocessing ? 'processing' : entry.status,
+    privateRecording,
+    online,
+    onRetry: privateRecording || sourceEdit || partsSaving ? undefined : handleReprocess,
+    onMinutes: canAsk ? () => ask() : undefined,
+    onRename: sourceEdit || partsSaving ? undefined : async (ref, speaker, name) => {
+      if (revision !== getOwnerRevision()) throw new PartChangedError()
+      await useUiStore.getState().renameMeetingSpeaker(entry.id, ref, speaker, name)
+    },
+    onCorrect: sourceEdit || partsSaving ? undefined : async (ref, index, expected, speaker, text) => {
+      if (revision !== getOwnerRevision()) throw new PartChangedError()
+      await useUiStore.getState().correctMeetingTurn(entry.id, ref, index, expected, speaker, text)
+    },
+  }
+  const openRelated = (otherId: string) => {
+    if (revision !== getOwnerRevision() || !focusedEntries([entry.id, otherId], useUiStore.getState().entries)) return
+    // BareLayout keeps the same scroll container when moving between notes.
+    const main = article.current?.closest('main')
+    if (main) main.scrollTop = 0
+    navigate(detailPath(otherId), { state: { fromRelated: true } })
+  }
   const sourceVersion = viewMode === 'source' ? partsRecoveryVersion(displayedParts, entry.title) : ''
   const sourceValues = { title: entry.title ?? '', parts: viewMode === 'source' ? partEditValues(displayedParts) : [] }
+  const busy = movingPrivate || partsSaving || sourceEdit !== null
+  const backTitle = isPrivateEntry && !fromLibrary ? 'private.title'
+    : fromLibrary || citation || fromRelated ? 'common.back' : 'nav.home'
   return (
     <div className="folio-page detail-page">
       <TopBar
-        title={t(isPrivateEntry ? 'private.title' : citation ? 'common.back' : 'nav.home')}
-        onBack={() => (isPrivateEntry ? navigate('/private') : window.history.length <= 1 ? navigate('/') : navigate(-1))}
+        title={t(backTitle)}
+        onBack={handleBack}
+        onAsk={canAsk ? () => ask() : undefined}
         onEdit={openPartsEditor}
         onMore={() => setMoreOpen(true)}
         stacked={stacked}
         onStack={canStack ? () => setStacked((value) => !value) : undefined}
         source={viewMode === 'source'}
         onRead={() => setViewMode('record')}
-        busy={partsSaving || sourceEdit !== null}
+        busy={busy}
         highlight={highlight}
       />
       {sharing && <QuoteCard entry={entry} onClose={() => setSharing(false)} />}
       <article className="detail-original" ref={article}>
-        <div className="detail-eyebrow">
-          {ai?.category && <><span>{categoryLabel(ai.category, categories)}</span><i aria-hidden="true" /></>}
-          <time dateTime={entry.createdAt}>{formatTitle(entry.createdAt)}</time>
+        <div className="detail-byline">
+          <div className="detail-eyebrow">
+            {ai?.category && <><span>{categoryLabel(ai.category, categories)}</span><i aria-hidden="true" /></>}
+            <time dateTime={entry.createdAt}>{formatTitle(entry.createdAt)}</time>
+          </div>
+          {publicFound && !isPrivateEntry && (
+            <LibraryActions entry={publicFound} disabled={busy} onError={showStorageWarning} />
+          )}
         </div>
         {entry.title && <h1 className="detail-original__title font-print">{entry.title}</h1>}
+        <PlaybackEntry.Provider key={String(rememberPlayback)} value={rememberPlayback ? playbackEntry : undefined}>
         {viewMode === 'record' ? (
-          <RecordView parts={entry.parts} highlight={highlight} stacked={stacked} />
+          <RecordView parts={entry.parts} highlight={highlight} stacked={stacked} meeting={meeting} />
         ) : (
           <div ref={sourceGrid} className="detail-source-list">
             {sourceParts.map(({ part, index, key }) => (
               <SourcePartView
                 key={key}
                 part={part}
+                meeting={meeting}
                 iso={entry.createdAt}
                 scope={editScope}
                 version={sourceVersion}
@@ -1197,20 +1316,24 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
             ))}
           </div>
         )}
+        </PlaybackEntry.Provider>
       </article>
 
-      <AiPanel
+      {/* The generic processing panel assumes transcription is complete.
+          Offer paid retries only beside the meeting's upload notice. */}
+      {!(pendingMeeting && (state === 'processing' || state === 'waiting' || entry.status === 'idle')) && <AiPanel
         state={state}
         ai={ai}
         processError={entry.processError}
-        onReprocess={handleReprocess}
+        deferredReason={entry.deferredReason}
+        onReprocess={privateRecording || pendingMeeting ? undefined : handleReprocess}
         onEdit={openAiEditor}
         onManualEdit={openPartsEditor}
         onDelete={() => setConfirmingDelete(true)}
       >
         {state === 'ready' && ai && <AiUploadLine model={ai.modelUsed} hasMedia={mediaCount > 0} />}
         {!entry.location && <LocationBadge />}
-      </AiPanel>
+      </AiPanel>}
       {reprocessError && <p role="alert" className="text-[12px] text-catFail">{t('detail.reprocessFailed')}</p>}
       {recoveryReadFailed && <p role="alert" className="text-[12px] text-catFail">{t('detail.editDraftReadFailed')}</p>}
       {aiLoadError && (
@@ -1247,6 +1370,7 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
       )}
 
       {entry.location && <LocationBadge location={entry.location} />}
+      {canAsk && <RelatedSection entry={entry} storedAi={storedAi} onOpen={openRelated} onAsk={ask} />}
 
       {/* The editor must release focus immediately after a save; an exiting
           copy would observe the saved content as a foreign version change. */}
@@ -1273,11 +1397,12 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
         />
       )}
       {setupVaultForMove && (
-        <Sheet title={t('private.setupTitle')} onClose={() => setSetupVaultForMove(false)}>
+        <Sheet title={t('private.setupTitle')} dismissible={!movingPrivate} onClose={() => setSetupVaultForMove(false)}>
           <p className="text-[13px] leading-relaxed text-t2">{t('private.setupBeforeMove')}</p>
           <form onSubmit={handleSetupVaultAndMove} className="mt-3 space-y-3 pb-2">
             <input
               type="password"
+              disabled={movingPrivate}
               value={newVaultPass}
               onChange={(event) => setNewVaultPass(event.target.value)}
               placeholder={t('private.passcodePlaceholder')}
@@ -1287,6 +1412,7 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
             />
             <input
               type="password"
+              disabled={movingPrivate}
               value={confirmVaultPass}
               onChange={(event) => setConfirmVaultPass(event.target.value)}
               placeholder={t('private.confirmPlaceholder')}
@@ -1294,8 +1420,8 @@ function DetailContent({ id, citation }: { id: string | undefined; citation?: Ci
               className="h-12 w-full rounded-btn border border-brd bg-card px-3.5 text-[15px] text-ink placeholder:text-t3 focus:border-pri focus:outline-none"
             />
             {vaultError && <p role="alert" className="text-[12px] text-catFail">{vaultError}</p>}
-            <Button type="submit" size="lg" className="w-full" disabled={!newVaultPass || !confirmVaultPass}>
-              {t('private.moveTo')}
+            <Button type="submit" size="lg" className="w-full" disabled={movingPrivate || !newVaultPass || !confirmVaultPass}>
+              {t(movingPrivate ? 'detail.saving' : 'private.moveTo')}
             </Button>
           </form>
         </Sheet>

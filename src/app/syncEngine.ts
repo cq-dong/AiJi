@@ -1,3 +1,4 @@
+import { libraryFields, rebaseLibrary } from '@/domain/library'
 import { clearEntryPeriods } from '@/adapters/summaryCache'
 import { differentMedia } from './contentRevision'
 import { getPresetCategory } from '@/domain/categoryCatalog'
@@ -22,7 +23,17 @@ import { hasPendingRecording, mediaUploadStatus, queueMediaUploads, retryMediaUp
 import { collectUnusedMedia, conflictKey, mediaRetryPrefix, mediaRefs, stageMediaCleanup } from './syncMediaCleanup'
 import type { MediaUploadScope } from '@/app/syncMediaUploads'
 import { TRASH_RETENTION_MS, type EntryPayload, type EntryRemoval, type OutboxRow, type SyncChange } from '@/domain/sync'
-import type { Category, Draft, Reminder, Tag } from '@/domain/types'
+import type { Category, Draft, Entry, Reminder, Tag } from '@/domain/types'
+
+type Conflict = true | { libraryBase: NonNullable<OutboxRow['libraryBase']>; preserveBody: boolean }
+
+// Several pushes can lose before a pull runs. Keep the earliest membership
+// base, and never downgrade a rejected content edit to a curation-only one.
+function conflictMarker(previous: Conflict | undefined, row: OutboxRow): Conflict {
+  const base = previous && previous !== true ? previous.libraryBase : row.libraryBase
+  if (!base) return true
+  return { libraryBase: base, preserveBody: !row.libraryBase || previous === true || !!previous?.preserveBody }
+}
 
 const FLUSH_BATCH = 200
 const DEBOUNCE_MS = 2000
@@ -86,7 +97,8 @@ async function assemblePayload(row: OutboxRow): Promise<SyncChange | null> {
         return new Date(b.createdAt).getTime() > new Date(a.createdAt).getTime() ? b : a
       })
     }
-    const payload: EntryPayload = { entry, ai, baseUpdatedAt: row.baseUpdatedAt }
+    const payload: EntryPayload = { entry, ai, baseUpdatedAt: row.baseUpdatedAt,
+      ...(row.libraryBase && { libraryOnly: true }) }
     return { kind: 'entry', id: row.id, updatedAt: row.updatedAt, payload }
   }
   if (row.kind === 'category') {
@@ -186,13 +198,19 @@ async function flushFor(scope: Scope): Promise<void> {
         const latest = await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, ch.kind, ch.id]).first()
         if (!latest || latest.tombstone || latest.baseUpdatedAt !== row.baseUpdatedAt) continue
         const version = ch.kind === 'entry' ? (ch.payload as EntryPayload).entry.updatedAt : (ch.payload as Draft).updatedAt
-        await db.syncOutbox.update(latest.seq!, { baseUpdatedAt: version })
+        await db.syncOutbox.update(latest.seq!, {
+          baseUpdatedAt: version,
+          libraryBase: latest.libraryBase && ch.kind === 'entry' ? libraryFields((ch.payload as EntryPayload).entry) : undefined,
+        })
       }
       for (const row of rows) {
         if (row.kind !== 'entry' && row.kind !== 'draft') continue
         const key = conflictKey(owner, row.kind, row.id)
         if (result.rejected.some(r => row.kind === r.kind && row.id === r.id)) {
-          if (!row.tombstone) await db.syncState.put({ key, value: true })
+          if (!row.tombstone) {
+            const previous = (await db.syncState.get(key))?.value as Conflict | undefined
+            await db.syncState.put({ key, value: conflictMarker(previous, row) })
+          }
           await db.syncState.delete(`lastPullSeq:${owner}`)
         } else await db.syncState.delete(key)
       }
@@ -264,6 +282,8 @@ async function applyChange(scope: Scope, ch: SyncChange): Promise<boolean> {
     const existing = kind === 'entry' ? await db.entries.get(id)
       : kind === 'reminder' ? await db.reminders.get(id) : undefined
     if (existing && existing.ownerId !== owner) throw new Error('Cloud record ID collides with another local account')
+    let libraryBase: OutboxRow['libraryBase']
+    let keepPrivate: string | undefined
     if (kind === 'entry' || kind === 'draft') {
       const prior = kind === 'entry' ? await db.entries.get(id) : await db.ownedDrafts.get([owner, id])
       const next = deletedAt ? undefined : kind === 'draft' ? payload as Draft : (payload as EntryPayload).entry
@@ -272,15 +292,35 @@ async function applyChange(scope: Scope, ch: SyncChange): Promise<boolean> {
       const key = conflictKey(owner, kind, id)
       const rejected = await db.syncState.get(key)
       const uploading = await hasPendingRecording(owner, { kind, id }, lost)
-      const conflict = rejected && prior && (!next || prior.title !== next.title ||
+      const marker = rejected?.value as Conflict | undefined
+      if (kind === 'entry') {
+        if (marker && marker !== true) libraryBase = marker.libraryBase
+        const before = prior as Entry | undefined
+        const after = next as Entry | undefined
+        if (rejected && before?.privateAt && after && !after.privateAt) keepPrivate = before.privateAt
+        if (before && (!after || after.privateAt || after.deletedAt || keepPrivate)) {
+          withdrawn = before.createdAt
+          await db.embeddings.delete(id)
+          await db.aggregates.where('ownerId').equals(owner).filter(a => a.entryIds.includes(id)).delete()
+        }
+      }
+      const conflict = marker && (marker === true || marker.preserveBody) && prior && (!next || prior.title !== next.title ||
         JSON.stringify(prior.parts) !== JSON.stringify(next.parts))
-      // The winner may have removed the only copy of an offline edit. Keep
-      // it as a separate draft, never resurrect the tombstoned source ID.
       if (prior && (uploading || conflict)) {
-        const copyId = `draft-${crypto.randomUUID()}`
-        await db.ownedDrafts.add({ id: copyId, ownerId: owner, parts: prior.parts, title: prior.title,
-          location: prior.location, createdAt: prior.createdAt, updatedAt: new Date().toISOString() })
-        await enqueue(owner, 'draft', copyId)
+        const privateAt = kind === 'entry' && ((prior as Entry).privateAt || (next as Entry | undefined)?.privateAt)
+        if (privateAt) {
+          // Never expose either side of a private conflict through Drafts.
+          // Keep a recoverable private copy under a fresh ID for real edits.
+          const copy: Entry = { ...prior, id: crypto.randomUUID(), ownerId: owner, privateAt,
+            status: 'idle', aiId: undefined, deletedAt: undefined, updatedAt: new Date().toISOString() }
+          await db.entries.add(copy)
+          await enqueue(owner, 'entry', copy.id)
+        } else {
+          const copyId = `draft-${crypto.randomUUID()}`
+          await db.ownedDrafts.add({ id: copyId, ownerId: owner, parts: prior.parts, title: prior.title,
+            location: prior.location, createdAt: prior.createdAt, updatedAt: new Date().toISOString() })
+          await enqueue(owner, 'draft', copyId)
+        }
       }
       if (rejected) await db.syncState.delete(key)
       await stageMediaCleanup(owner, lost)
@@ -308,10 +348,17 @@ async function applyChange(scope: Scope, ch: SyncChange): Promise<boolean> {
     } else if (kind === 'entry') {
       const p = payload as EntryPayload
       const previous = await db.entries.get(id)
-      const entry = { ...p.entry, ownerId: owner }
-      if (entry.privateAt) {
-        await db.embeddings.delete(id)
+      const entry = { ...p.entry, ...libraryFields(p.entry), ownerId: owner }
+      const rebased = libraryBase && previous && rebaseLibrary(libraryBase, previous, entry)
+      if (rebased || keepPrivate) {
+        const baseUpdatedAt = entry.updatedAt
+        const oldFields = libraryFields(entry)
+        Object.assign(entry, rebased)
+        if (keepPrivate) entry.privateAt = keepPrivate
+        entry.updatedAt = new Date(Math.max(Date.now(), Date.parse(baseUpdatedAt) + 1)).toISOString()
+        await enqueue(owner, 'entry', id, { baseUpdatedAt, libraryBase: rebased ? oldFields : undefined, after: ch.updatedAt })
       }
+      if (entry.privateAt) await db.embeddings.delete(id)
       if (previous && differentMedia(previous, entry)) {
         withdrawn = previous.createdAt
         entry.mediaChangedAt ??= entry.updatedAt

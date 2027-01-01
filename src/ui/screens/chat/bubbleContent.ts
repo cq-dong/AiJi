@@ -1,43 +1,57 @@
+import { meetingHeading } from '@/domain/meeting'
 import type { ChatMessage, ChatSource, Entry, EntryAi } from '@/domain/types'
-import { entryTexts, liveMediaExcerpt } from '@/domain/mediaEvidence'
+import { detailPath, entryTexts, liveMediaExcerpt } from '@/domain/mediaEvidence'
 import { getCurrentOwner } from '@/app/currentOwner'
 import { sourcePreview, toCite } from './helpers'
+import { currentAnswer } from '@/domain/chatTasks'
+import { rewriteCitations } from '@/domain/replyCitations'
 
 // Keep the wire markers out of Markdown, including the unfinished tail of a stream.
 // Inline references and the structured response describe the same set of notes.
 export function cleanReplyText(text: string, ids: ReadonlySet<string>, found?: (id: string) => void) {
-  return text
-    .replace(/<(think|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
-    .replace(/[ \t　]?[（(]\s*(?:同见\s*|参见\s*|见\s*|see(?: also)?\s+)([\w\-,，、<>\x60*[\]\s]+)([）)]|$)/gi,
-      (marker, list: string, end: string) => {
-        const refs = list.replace(/[<>\x60*[\]]/g, '').split(/[、,，]/).map(id => id.trim())
-        if (refs.some(id => /\s/.test(id))) return marker
-        if (end && found) refs.filter(Boolean).forEach(found)
-        return ''
-      })
-    .replace(/\[([\w-]+)\](?!\()|\x60([\w-]+)\x60/g, (marker, bracket, code) => ids.has(bracket || code) ? '' : marker)
-    .replace(/\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/gi, id => {
-      if (!ids.has(id)) return id
-      found?.(id)
-      return ''
-    })
-    .trimEnd()
+  return rewriteCitations(text, ids, refs => {
+    if (found) refs.forEach(found)
+    return ''
+  })
 }
 
-export function answerContent(msg: ChatMessage) {
-  const ids = new Set(msg.sources?.map(source => source.id))
-  for (const id of msg.citedEntryIds ?? []) ids.add(id)
+export function answerContent(msg: ChatMessage, entries: Entry[] = []) {
   const recalled = new Set(msg.trace?.recalled?.map(item => item.id))
-  const legacy = !msg.sources && !msg.citedEntryIds && !msg.trace?.recalled
-  const markdown = msg.error ? '' : cleanReplyText(msg.content, ids, id => {
-    if (legacy || recalled.has(id)) ids.add(id)
-  })
-  return { markdown, ids, matched: recalled.size }
+  const ids = new Set([...(msg.sources?.map(s => s.id) ?? []), ...(msg.citedEntryIds ?? [])]
+    .filter(id => !msg.trace?.recalled || recalled.has(id)))
+  const legacy = !msg.sources && !msg.citedEntryIds && !msg.trace?.recalled && !msg.replyToMessageId
+  const allowed = legacy ? new Set(entries.map(e => e.id)) : msg.trace?.recalled ? recalled : ids
+  const citations = new Map<number, string[]>()
+  const markdown = msg.error ? '' : rewriteCitations(currentAnswer(msg), allowed, (refs, offset) => {
+    for (const id of refs) ids.add(id)
+    // Only the exact source positions created here are internal links. No
+    // model-supplied URL, label or HTML can grant access to another entry.
+    citations.set(offset, refs)
+    return '[]()'
+  }, !!msg.streaming || !!msg.interrupted)
+  return { markdown, ids, citations, matched: recalled.size }
 }
 
 export interface NoteSource extends ChatSource {
   title: string
   date: string
+  stale?: boolean
+}
+
+export function noteDestination({ id, media, excerpt, stale }: NoteSource) {
+  return { to: detailPath(id, media), state: !media && !stale && excerpt ? { highlight: excerpt } : undefined }
+}
+
+function excerptTitle(text: string, id: string) {
+  const line = text.split(/\r?\n/).map(s => s.trim().replace(/^#{1,6}\s+/, ''))
+    .find(s => s !== id && /[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(s))
+  if (!line) return ''
+  const chars = Array.from(line)
+  return chars.length > 32 ? chars.slice(0, 32).join('') + '…' : line
+}
+
+export function citationTitle(note: NoteSource) {
+  return note.title || excerptTitle(note.excerpt, note.id)
 }
 
 export function noteSources(
@@ -50,16 +64,18 @@ export function noteSources(
   if (!ids.size) return []
   const owner = getCurrentOwner()
   const found = new Map(entries
-    .filter(e => ids.has(e.id) && !e.deletedAt && (!e.ownerId || e.ownerId === owner))
+    .filter(e => ids.has(e.id) && !e.privateAt && !e.deletedAt && (!e.ownerId || e.ownerId === owner))
     .map(e => [e.id, e]))
   const notes: NoteSource[] = []
   for (const id of ids) {
     const entry = found.get(id)
     if (!entry) continue
-    const title = entry.title?.trim() || ai[id]?.titleSuggestion?.trim() || ''
+    const analysis = ai[id]?.entryId === id && (!entry.aiId || ai[id].id === entry.aiId) ? ai[id] : undefined
+    const title = [entry.title, analysis?.titleSuggestion, meetingHeading(entry.parts)].map(s => s?.trim())
+      .find(s => s && s !== id && !/^(?:无标题|未命名|untitled)$/i.test(s)) ?? ''
     const note = { id, title, date: entry.createdAt }
     const source = sources?.find(s => s.id === id)
-    const blocks = entryTexts(entry, ai[id])
+    const blocks = entryTexts(entry, analysis)
     if (source?.media) {
       const hit = liveMediaExcerpt(blocks, source)
       // A removed/edited photo must not turn into an unrelated body quotation.
@@ -73,16 +89,17 @@ export function noteSources(
     if (blocks.some(b => b.media)) {
       const direct = hint?.trim() && !original.includes(hint)
         ? blocks.filter(b => b.media && b.text.includes(hint)) : []
-      const recovered = keywords.length || !original ? toCite(entry, ai[id], keywords).mediaExcerpt : undefined
+      const recovered = keywords.length || !original ? toCite(entry, analysis, keywords).mediaExcerpt : undefined
       const hit = direct.length === 1 ? { media: direct[0].media, text: hint! } : recovered
       if (hit?.media) {
         notes.push({ ...note, media: hit.media, excerpt: sourcePreview(hit.text, keywords) })
         continue
       }
     }
-    const excerpt = hint?.trim() && original.includes(hint) ? hint
-      : original.trim().slice(0, 160).replace(/[\uD800-\uDBFF]$/, '')
-    notes.push({ ...note, title: title || ai[id]?.summary?.trim() || '', excerpt })
+    const stale = !!hint?.trim() && !original.includes(hint)
+    const excerpt = hint?.trim() && !stale ? hint
+      : keywords.length ? sourcePreview(original, keywords) : original.trim().slice(0, 160).replace(/[\uD800-\uDBFF]$/, '')
+    notes.push({ ...note, title: title || excerptTitle(analysis?.summary ?? '', id), excerpt, ...(stale ? { stale } : {}) })
   }
   return notes
 }
@@ -110,7 +127,7 @@ export function webLinks(sources: ChatMessage['webSources']) {
 // on layout and loses table/list boundaries in WebViews with hidden ancestors.
 export function answerText(body: HTMLElement): string {
   const copy = body.cloneNode(true) as HTMLElement
-  copy.querySelectorAll('aside, svg').forEach(node => node.remove())
+  copy.querySelectorAll('aside, svg, .reply-task-reminder').forEach(node => node.remove())
   copy.querySelectorAll('input').forEach(box => box.replaceWith(box.checked ? '☑' : '☐'))
   copy.querySelectorAll('br').forEach(node => node.replaceWith('\n'))
   copy.querySelectorAll('td, th').forEach(cell => cell.append('\t'))

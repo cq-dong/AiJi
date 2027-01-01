@@ -13,6 +13,9 @@ const RETRYABLE_CHUNK_ERRORS = new Set([
   'STT_PROVIDER_FAILED:NO_INPUT_AUDIO_ERROR',
 ])
 export const MAX_AUDIO_SECONDS = 30 * 60
+export const MAX_MEETING_SECONDS = 60 * 60
+const PCM_BYTES_PER_SEC = RATE * 2
+const MP3_OUTPUT = ['-c:a', 'libmp3lame', '-b:a', '32k', '-f', 'mp3', 'pipe:1']
 
 type StreamAudioFormat = 'pcm' | 'mp3'
 interface EncodedChunk { data: Buffer; format: StreamAudioFormat }
@@ -22,98 +25,111 @@ interface SpeechOptions {
   compressChunk?: (pcm: Buffer, options: { signal?: AbortSignal; timeoutMs?: number }) => Promise<EncodedChunk>
 }
 
-/** Bound CPU time and decoded memory independently of the compressed upload size. */
-export function transcodeToPcm(input: Buffer, options: SpeechOptions & { maxDurationSec?: number } = {}): Promise<{ pcm: Buffer; durationSec: number }> {
+type TranscodeOptions = Pick<SpeechOptions, 'signal' | 'timeoutMs'> & { maxDurationSec?: number }
+
+interface FfmpegOptions {
+  signal?: AbortSignal
+  timeoutMs: number
+  maxOutputBytes?: number
+  // If supplied, fd 3 receives decoded PCM for counting only.
+  maxPcmBytes?: number
+  failureCode?: string
+}
+
+function runFfmpeg(input: Buffer, args: string[], options: FfmpegOptions): Promise<{ data: Buffer; pcmBytes: number }> {
   return new Promise((resolve, reject) => {
-    if (options.signal?.aborted) return reject(options.signal.reason)
+    const { signal, maxPcmBytes } = options
+    if (signal?.aborted) return reject(signal.reason)
     if (!ffmpegPath) return reject(new Error('STT_FFMPEG_UNAVAILABLE'))
-    const maxBytes = (options.maxDurationSec ?? MAX_AUDIO_SECONDS) * RATE * 2
     const output: Buffer[] = []
     let size = 0
+    let pcmBytes = 0
     let stderr = Buffer.alloc(0)
     let settled = false
     const process = spawn(ffmpegPath, [
-      '-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', 'pipe:0',
-      '-map', '0:a:0', '-vn', '-ar', String(RATE), '-ac', '1', '-f', 's16le', 'pipe:1',
-    ], { stdio: ['pipe', 'pipe', 'pipe'] })
+      '-hide_banner', '-loglevel', 'error', '-threads', '1', ...args,
+    ], { stdio: maxPcmBytes === undefined ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', 'pipe'] })
     const settle = (error?: unknown, failed = error !== undefined) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      options.signal?.removeEventListener('abort', abort)
+      signal?.removeEventListener('abort', abort)
       if (failed) {
         // SIGKILL also handles malformed input that leaves ffmpeg blocked on stdin.
         process.kill('SIGKILL')
         process.stdin.destroy()
         output.length = 0
         reject(error)
-      } else if (size === 0) {
+      } else if (size === 0 || (maxPcmBytes !== undefined && pcmBytes === 0)) {
         reject(new Error('STT_EMPTY'))
       } else {
-        resolve({ pcm: Buffer.concat(output, size), durationSec: Math.ceil(size / 2 / RATE) })
+        resolve({ data: Buffer.concat(output, size), pcmBytes })
       }
     }
-    const abort = () => settle(options.signal!.reason, true)
-    const timer = setTimeout(() => settle(new Error('STT_TRANSCODE_TIMEOUT')), options.timeoutMs ?? 60_000)
-    options.signal?.addEventListener('abort', abort, { once: true })
+    const abort = () => settle(signal!.reason, true)
+    const timer = setTimeout(() => settle(new Error('STT_TRANSCODE_TIMEOUT')), options.timeoutMs)
+    signal?.addEventListener('abort', abort, { once: true })
     process.stdin.on('error', (e) => settle(e))
     process.on('error', (e) => settle(e))
+    process.stdout.on('error', (e) => settle(e))
     process.stdout.on('data', (data: Buffer) => {
       if (settled) return
       size += data.length
-      if (size > maxBytes) return settle(new Error('STT_TOO_LONG'))
+      if (options.maxOutputBytes !== undefined && size > options.maxOutputBytes) return settle(new Error('STT_TOO_LONG'))
       output.push(data)
     })
+    if (maxPcmBytes !== undefined) {
+      const counter = process.stdio[3]!
+      counter.on('error', (e) => settle(e))
+      counter.on('data', (data: Buffer) => {
+        pcmBytes += data.length
+        if (pcmBytes > maxPcmBytes) settle(new Error('STT_TOO_LONG'))
+      })
+    }
     process.stderr.on('data', (data: Buffer) => { stderr = Buffer.concat([stderr, data]).subarray(-2048) })
-    process.on('close', (code) => settle(code === 0 ? undefined : new Error(`STT_TRANSCODE_FAILED:${code}:${stderr.toString()}`)))
+    process.on('close', (code) => {
+      const failure = options.failureCode ?? 'STT_TRANSCODE_FAILED'
+      settle(code === 0 ? undefined : new Error(`${failure}:${code}:${stderr.toString()}`))
+    })
     process.stdin.end(input)
   })
 }
 
-/** Compress a 16 kHz mono PCM segment to 32 kbps MP3 (~8x smaller) to prevent outbound bandwidth starvation. */
-export function encodePcmToMp3(pcm: Buffer, options: Pick<SpeechOptions, 'signal' | 'timeoutMs'> = {}): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    if (options.signal?.aborted) return reject(options.signal.reason)
-    if (!ffmpegPath) return reject(new Error('STT_FFMPEG_UNAVAILABLE'))
-    const output: Buffer[] = []
-    let size = 0
-    let stderr = Buffer.alloc(0)
-    let settled = false
-    const process = spawn(ffmpegPath, [
-      '-hide_banner', '-loglevel', 'error', '-threads', '1',
-      '-f', 's16le', '-ar', String(RATE), '-ac', '1', '-i', 'pipe:0',
-      '-c:a', 'libmp3lame', '-b:a', '32k', '-f', 'mp3', 'pipe:1',
-    ], { stdio: ['pipe', 'pipe', 'pipe'] })
-    const settle = (error?: unknown, failed = error !== undefined) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      options.signal?.removeEventListener('abort', abort)
-      if (failed) {
-        process.kill('SIGKILL')
-        process.stdin.destroy()
-        output.length = 0
-        reject(error)
-      } else if (size === 0) {
-        reject(new Error('STT_EMPTY'))
-      } else {
-        resolve(Buffer.concat(output, size))
-      }
-    }
-    const abort = () => settle(options.signal!.reason, true)
-    const timer = setTimeout(() => settle(new Error('STT_TRANSCODE_TIMEOUT')), options.timeoutMs ?? 30_000)
-    options.signal?.addEventListener('abort', abort, { once: true })
-    process.stdin.on('error', (e) => settle(e))
-    process.on('error', (e) => settle(e))
-    process.stdout.on('data', (data: Buffer) => {
-      if (settled) return
-      size += data.length
-      output.push(data)
-    })
-    process.stderr.on('data', (data: Buffer) => { stderr = Buffer.concat([stderr, data]).subarray(-2048) })
-    process.on('close', (code) => settle(code === 0 ? undefined : new Error(`STT_MP3_ENCODE_FAILED:${code}:${stderr.toString()}`)))
-    process.stdin.end(pcm)
+/** Bound CPU time and decoded memory independently of the compressed upload size. */
+export async function transcodeToPcm(input: Buffer, options: TranscodeOptions = {}): Promise<{ pcm: Buffer; durationSec: number }> {
+  const { data: pcm } = await runFfmpeg(input, [
+    '-i', 'pipe:0', '-map', '0:a:0', '-vn', '-ar', String(RATE), '-ac', '1', '-f', 's16le', 'pipe:1',
+  ], {
+    signal: options.signal, timeoutMs: options.timeoutMs ?? 60_000,
+    maxOutputBytes: (options.maxDurationSec ?? MAX_AUDIO_SECONDS) * PCM_BYTES_PER_SEC,
   })
+  return { pcm, durationSec: Math.ceil(pcm.length / PCM_BYTES_PER_SEC) }
+}
+
+/** Count samples before MP3 padding, without retaining up to 115 MB of decoded audio. */
+export async function transcodeMeetingToMp3(input: Buffer, options: TranscodeOptions = {}): Promise<{ mp3: Buffer; durationSec: number }> {
+  const limit = Math.min(options.maxDurationSec ?? MAX_MEETING_SECONDS, MAX_MEETING_SECONDS)
+  const { data: mp3, pcmBytes } = await runFfmpeg(input, [
+    '-i', 'pipe:0', '-filter_complex_threads', '1', '-filter_complex',
+    `[0:a:0]aresample=${RATE},aformat=sample_fmts=s16:channel_layouts=mono,asplit[audio][count]`,
+    '-map', '[audio]', '-map_metadata', '-1', '-flush_packets', '0', ...MP3_OUTPUT,
+    '-map', '[count]', '-flush_packets', '0', '-f', 's16le', 'pipe:3',
+  ], {
+    signal: options.signal, timeoutMs: options.timeoutMs ?? 120_000,
+    maxPcmBytes: limit * PCM_BYTES_PER_SEC,
+    maxOutputBytes: (limit + 1) * 4000, // 32 kbps plus room for headers and encoder delay
+  })
+  return { mp3, durationSec: Math.ceil(pcmBytes / PCM_BYTES_PER_SEC) }
+}
+
+/** Compress a 16 kHz mono PCM segment to 32 kbps MP3 (~8x smaller) to prevent outbound bandwidth starvation. */
+export async function encodePcmToMp3(pcm: Buffer, options: Pick<SpeechOptions, 'signal' | 'timeoutMs'> = {}): Promise<Buffer> {
+  const { data } = await runFfmpeg(pcm, [
+    '-f', 's16le', '-ar', String(RATE), '-ac', '1', '-i', 'pipe:0', ...MP3_OUTPUT,
+  ], {
+    signal: options.signal, timeoutMs: options.timeoutMs ?? 30_000, failureCode: 'STT_MP3_ENCODE_FAILED',
+  })
+  return data
 }
 
 async function defaultCompressChunk(pcm: Buffer, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<EncodedChunk> {
@@ -142,7 +158,7 @@ export function streamAsr(pcm: Buffer, apiKey: string, model: string, options: S
         let payload: EncodedChunk
         try {
           payload = await compressChunk(chunk, { signal })
-        } catch (error) {
+        } catch {
           if (signal.aborted) throw signal.reason
           payload = { data: chunk, format: 'pcm' }
         }

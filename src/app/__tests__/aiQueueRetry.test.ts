@@ -87,6 +87,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   __resetAiQueueRetryForTests()
   mocks.listEntries.mockResolvedValue([])
+  mocks.getEntry.mockImplementation(async (id: string) => useUiStore.getState().entries.find(e => e.id === id))
   mocks.saveEntry.mockResolvedValue(undefined)
   mocks.processEntry.mockReset().mockResolvedValue(undefined)
   useUiStore.setState({
@@ -301,4 +302,25 @@ describe('hydrate 集成：boot 链 sweep → retry', () => {
     await job
     expect(useUiStore.getState().entries.find((e) => e.id === 'live-1')?.status).toBe('ready')
   })
+})
+
+it('收藏和项目整理不打断正在进行的分类，也不被分类覆盖', async () => {
+  let current = mkEntry('live-curation', 'processing')
+  mocks.getEntry.mockImplementation(async () => current)
+  mocks.listEntries.mockImplementation(async () => [current])
+  mocks.saveEntry.mockImplementation(async (entry: Entry) => { current = entry })
+  let finish!: () => void
+  mocks.classify.mockReturnValue(new Promise<void>(resolve => { finish = resolve }).then(() => ({
+    id: 'result', entryId: current.id, version: 1, category: 'ideas', tags: [], facets: {},
+    modelUsed: 'fixture', createdAt: new Date().toISOString(),
+  })))
+  useUiStore.setState({ entries: [current] })
+  const job = realProcessEntry(current.id, true)
+  await flush()
+  expect(mocks.classify).toHaveBeenCalledOnce()
+  await useUiStore.getState().setFavorite(current.id, true)
+  await useUiStore.getState().editProject({ type: 'create', name: '新书', ids: [current.id] })
+  finish()
+  await job
+  expect(current).toMatchObject({ status: 'ready', aiId: 'result', favoriteAt: expect.any(String), projects: ['新书'] })
 })

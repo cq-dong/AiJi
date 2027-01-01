@@ -1,5 +1,5 @@
 import { useId, type ReactNode } from 'react'
-import { motion, useMotionValue, animate, useReducedMotion, type PanInfo } from 'framer-motion'
+import { motion, useDragControls, useMotionValue, animate, useReducedMotion, type PanInfo } from 'framer-motion'
 import { X } from 'lucide-react'
 import { useT } from '@/app/i18n/useT'
 import { useBackDismiss } from './useBackDismiss'
@@ -29,6 +29,7 @@ export function Sheet({
   const t = useT()
   const reduce = useReducedMotion()
   const y = useMotionValue(0)
+  const drag = useDragControls()
   const titleId = useId()
 
   // AnimatePresence owns the exit animation. Do not move the panel offscreen
@@ -85,24 +86,33 @@ export function Sheet({
         exit={{ y: '100%', transition: reduce ? { duration: 0 } : { type: 'tween', duration: 0.24, ease: [0.32, 0.72, 0, 1] } }}
         transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 380, damping: 38 }}
         drag={dismissible ? 'y' : false}
+        dragListener={false}
+        dragControls={drag}
         dragDirectionLock
         dragConstraints={{ top: 0, bottom: 0 }}
         dragElastic={{ top: 0, bottom: 0.5 }}
         dragMomentum={false}
         onDragEnd={handleDragEnd}
       >
-        <div className="mx-auto mb-2 h-1 w-9 rounded-full bg-t3/40" />
-        <div className="flex items-center justify-between px-4 pb-2">
-          <h2 id={titleId} className="text-[17px] font-bold text-ink">{title}</h2>
-          <button
-            type="button"
-            onClick={dismiss}
-            disabled={!dismissible}
-            aria-label={t('common.close')}
-            className="-mr-1 flex size-11 items-center justify-center rounded-full bg-page text-t2 transition duration-base ease-out hover:bg-brd active:scale-[0.97] cursor-pointer focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-          >
-            <X size={17} strokeWidth={2.2} />
-          </button>
+        {/* An automatic drag listener stops the entrance spring on any tap,
+            leaving form controls below the viewport. Drag only by the header. */}
+        <div className="touch-none" onPointerDown={event => {
+          if (!dismissible || y.isAnimating() || (event.target as HTMLElement).closest('button')) return
+          drag.start(event)
+        }}>
+          <div className="mx-auto mb-2 h-1 w-9 rounded-full bg-t3/40" />
+          <div className="flex items-center justify-between px-4 pb-2">
+            <h2 id={titleId} className="text-[17px] font-bold text-ink">{title}</h2>
+            <button
+              type="button"
+              onClick={dismiss}
+              disabled={!dismissible}
+              aria-label={t('common.close')}
+              className="-mr-1 flex size-11 items-center justify-center rounded-full bg-page text-t2 transition duration-base ease-out hover:bg-brd active:scale-[0.97] cursor-pointer focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+            >
+              <X size={17} strokeWidth={2.2} />
+            </button>
+          </div>
         </div>
         <div className="flex flex-col gap-3 overflow-y-auto px-4 pb-2">{children}</div>
         {footer && <div className="flex items-center gap-2 px-4 pt-1">{footer}</div>}

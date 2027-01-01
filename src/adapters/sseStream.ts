@@ -112,7 +112,12 @@ export async function readChatStream(
 // null 表示散文。围栏、字段名尚未到齐时保守等待，未知的首字段也可能是元数据。
 const answerKeys = ['answer', 'citedEntryIds', 'followUps']
 function envelopeSource(raw: string): string | null {
-  const head = raw.trimStart()
+  // Some providers prefix the envelope with a short label. A regular
+  // paragraph or code example mentioning JSON is still user-visible text.
+  const head = raw.trimStart().replace(
+    /^(?:(?:以下是|这是|下面是)?(?:最终|返回)?(?:答案|回答|结果|回复|输出|JSON(?:格式)?(?:结果|回答)?)|(?:here(?:'s| is) (?:the )?)?(?:final )?(?:answer|result|response|output|json(?: response)?))\s*[:：]\s*(?=[{`"])/i,
+    '',
+  )
   if (/^`{1,3}$|^```j(?:s(?:o(?:n)?)?)?$/i.test(head)) return ''
   let body = head.replace(/^```(?:json)?\s*/i, '')
   // 有些兼容端点会把整个对象又编码成字符串，或只留下转义后的对象内容。
@@ -194,7 +199,17 @@ function partialEnvelope(source: string): ChatAnswer {
   return result
 }
 
+// OpenAI-compatible providers may mix reasoning tags into the content channel.
+// Strip these before checking for a JSON envelope or writing a checkpoint.
+export function visibleReply(raw: string) {
+  return raw.replace(/<(think|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+}
+
 export function extractPartialAnswer(rawAccum: string): string {
+  return visibleReply(readPartial(visibleReply(rawAccum)))
+}
+
+function readPartial(rawAccum: string): string {
   const source = envelopeSource(rawAccum)
   if (source === null) return rawAccum
   // 完整、且不含任何问答字段的普通 JSON 示例沿用散文展示。
@@ -215,6 +230,7 @@ export function extractPartialAnswer(rawAccum: string): string {
 // 完整封包和散文沿用 llmShared 的引用、追问校验。只在此处理损坏的结构化输出，
 // 避免走它的整段散文回退。由适配器传入解析器，预览端不必静态加载 prompt 和 DI。
 export function parseChatReply(raw: string, parseAnswerJson: (text: string) => ChatAnswer): ChatAnswer {
+  raw = visibleReply(raw)
   const source = envelopeSource(raw)
   if (source === null) return parseAnswerJson(raw)
   const json = source.replace(/\}\s*```\s*$/, '}')

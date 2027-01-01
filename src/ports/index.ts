@@ -1,7 +1,7 @@
 // Port interfaces (PRD §7.3). PWA-agnostic; adapters implement these.
 // UI 层阶段：mock 适配器返回原型样例数据，真实采集/STT/LLM 后续接入。
 
-import type { Aggregate, AggregateScopeType, Category, ChatAnswer, ChatCite, ChatContext, ChatQuery, Conversation, Draft, Entry, EntryAi, EntryPart, FeedbackItem, GeoPoint, Memory, MemoryVerdict, Reminder, Settings, Tag } from '@/domain/types'
+import type { Aggregate, AggregateScopeType, Category, ChatAnswer, ChatCite, ChatContext, ChatQuery, Conversation, Draft, Entry, EntryAi, EntryPart, FeedbackItem, GeoPoint, MeetingTurn, Memory, MemoryVerdict, Reminder, Settings, Tag } from '@/domain/types'
 import type { Account, AuthSession } from '@/domain/account'
 import type { Quota } from '@/domain/quota'
 import type { PlanTier } from '@/domain/plan'
@@ -15,7 +15,7 @@ export interface StoragePort {
   invalidateEmbedding(entryId: string): Promise<void>
   listEntries(): Promise<Entry[]>
   getEntry(id: string): Promise<Entry | undefined>
-  saveEntry(entry: Entry): Promise<void>
+  saveEntry(entry: Entry, options?: { libraryOnly: true }): Promise<void>
   getEntryAi(entryId: string): Promise<EntryAi | undefined>
   saveEntryAi(ai: EntryAi): Promise<void>
   listCategories(): Promise<Category[]>
@@ -86,12 +86,16 @@ export interface CapturePort {
   // segment (appends). WebSpeech live preview; Whisper final-quality STT is SttPort (deferred).
   // checkpoint enables durable per-chunk OPFS persistence for capture recordings; chat voice omits it.
   startAudio(opts: {
+    onStarted?: (time: number, hasAudio: boolean) => void
     onInterim?: (text: string) => void
     onFinal?: (text: string) => void
     checkpoint?: AudioRecordingCheckpointOptions
   }): Promise<void>
   // Returns the recorded blob so the store can persist it (StoragePort.saveMedia).
   // blob undefined when MediaRecorder unsupported (degrades to transcript-only).
+  canPauseAudio?(): boolean
+  pauseAudio?(): boolean
+  resumeAudio?(): boolean
   stopAudio(): Promise<{ ref: string; durationSec: number; blob?: Blob; mime: string }>
   hasMicPermission(): Promise<boolean>
   requestMicPermission(): Promise<boolean>
@@ -121,6 +125,8 @@ export interface CapturePort {
 }
 
 export interface AudioRecordingCheckpointOptions {
+  reflectionOf?: string
+  meeting?: { speakerCount?: number }
   sessionId: string
   draftId: string
   ownerId: string
@@ -133,6 +139,8 @@ export interface AudioRecordingCheckpointOptions {
 
 export interface SttPort {
   transcribe(ref: string): Promise<string>
+  meetingAvailable?(): Promise<boolean>
+  transcribeMeeting?(ref: string, speakerCount: number | undefined, signal: AbortSignal): Promise<{ turns: MeetingTurn[]; durationSec: number }>
 }
 
 // 流式增量事件（2026-09-28 问 AI 流式输出）：reasoning = 思考模型推理片段（UI「思考过程」
@@ -191,6 +199,7 @@ export interface LlmPort {
     signal?: AbortSignal
     // The visible answer UI only consumes content, not provider reasoning deltas.
     compactStream?: boolean
+    selectedOnly?: boolean
     question: string
     cites: ChatCite[] // 已压缩的 top-K 召回条目（LLM 作答的上下文素材）
     conversation: { role: 'user' | 'assistant'; content: string; date?: string }[] // 先前多轮对话

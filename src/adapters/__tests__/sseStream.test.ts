@@ -271,3 +271,29 @@ describe('extractPartialAnswer', () => {
     expect(extractPartialAnswer('{"answer": "引\\"号')).toBe('引"号')
   })
 })
+
+describe('带引导语的问答封包', () => {
+  it.each(['结果：', '以下是回答：\n', 'Final answer: ', 'Here is the JSON response: '])('流式和最终消息只取回答 %s', async prefix => {
+    const { parseChatReply } = await import('@/adapters/sseStream')
+    const raw = prefix + '```json\n{"citedEntryIds":["n-001"],"answer":"周六\\n出发"}\n```'
+    for (let end = prefix.length + 1; end <= raw.length; end++) {
+      expect(extractPartialAnswer(raw.slice(0, end))).not.toMatch(/citedEntryIds|answer|n-001|[{}]/)
+    }
+    expect(extractPartialAnswer(raw)).toEqual('周六\n出发')
+    expect(parseChatReply(raw, JSON.parse)).toMatchObject({ answer: '周六\n出发', citedEntryIds: ['n-001'] })
+  })
+
+  it('额外转义的对象也识别，正文里的代码示例原样展示', () => {
+    const answer = '她说“走吧”。'
+    expect(extractPartialAnswer('结果：' + JSON.stringify(JSON.stringify({ answer })))).toBe(answer)
+    const code = '这是一个 JSON 示例：{"answer":"示例"}'
+    expect(extractPartialAnswer(code)).toBe(code)
+    expect(extractPartialAnswer('结果：{"price":38}')).toBe('结果：{"price":38}')
+  })
+})
+
+it('断流、暂存时均排除推理段，只取可读正文', () => {
+  expect(extractPartialAnswer('<think>private')).toBe('')
+  expect(extractPartialAnswer('<think>private</think>{"answer":"原文')).toBe('原文')
+  expect(extractPartialAnswer('{"answer":"前文<reasoning>private</reasoning>后文')).toBe('前文后文')
+})

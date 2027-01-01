@@ -1,11 +1,22 @@
+import { changeLibrary, sameAnalyzedEntry } from './libraryActions'
+import type { ProjectChange } from '@/domain/library'
+import { prunePlayback } from '@/adapters/playbackProgress'
+import { linkedTo, reminderSources, reminderValues } from '@/domain/reminders'
+import { useQuotaStore } from './quotaStore'
+import { saveNewReminder } from './taskReminders'
+import { cancelMeeting, correctTurn, processMeetings, renameSpeaker } from './meeting'
+import { isPendingMeeting, meetingTranscript } from '@/domain/meeting'
+import { taskLine } from '@/domain/chatTasks'
+import { normalizeBookmarks, MAX_BOOKMARKS } from '@/domain/audioBookmarks'
 import { differentMedia, keepCurated, nextAnalysis, restoreLegacyEdits, revisionOf, trackManualFields } from './contentRevision'
 import { create } from 'zustand'
-import type { Aggregate, AggregateScopeType, Category, ChatMessage, Conversation, Draft, Entry, EntryAi, EntryPart, GeoPoint, Memory, MemoryVerdict, Reminder, Settings, Tag } from '@/domain/types'
+import type { Aggregate, AggregateScopeType, Category, ChatMessage, Conversation, Draft, Entry, EntryAi, EntryPart, GeoPoint, MeetingTurn, Memory, MemoryVerdict, Reminder, Settings, Tag } from '@/domain/types'
 import { scopeRange } from '@/domain/dateRange'
 import { isPhotoPart } from '@/domain/mediaRef'
+import { focusedEntries } from './focusChat'
 import { sendChatTurn } from './chatTurn'
 import { resolveNoteAction } from './noteAction'
-import { chatExists, chatInProgress, changeChatView, sameChatView, discardChat, restoreChatId, replayTarget, resetChats } from './chatSession'
+import { chatExists, chatInProgress, currentChatView, changeChatView, sameChatView, discardChat, restoreChatId, replayTarget, resetChats } from './chatSession'
 import { queryVectorCache } from './semanticRecall'
 import { topSimilarMemories, isStaleMemory, applyMemoryVerdict } from '@/app/memoryLifecycle'
 import { seedSettings } from '@/data/defaultSettings'
@@ -50,6 +61,7 @@ function nextEntryTime(entry: Entry) {
 }
 
 interface CaptureDraft {
+  reflectionOf?: string
   parts: EntryPart[]
   hasLocalInput?: boolean
   recording: boolean
@@ -64,6 +76,12 @@ interface CaptureDraft {
   resumedDraftId?: string
   resumedUpdatedAt?: string
   checkpointDraftId?: string
+  transcriptOnly?: boolean
+  recordingMeeting?: { speakerCount?: number }
+  recordingStartedAt?: number
+  recordingPausedAt?: number
+  canPauseRecording?: boolean
+  recordingBookmarks?: number[]
   recordingSessionId?: string
 }
 
@@ -105,7 +123,13 @@ export interface UiState {
   hydrate: () => Promise<void>
   // D9: 导入示例数据后重读 Dexie。重置 hydrated 跑 hydrate 全量载入（onboarding/settings 导入后调）。
   rehydrate: () => Promise<void>
-  startRecording: () => Promise<void>
+  startRecording: (options?: { meeting?: boolean; speakerCount?: number }) => Promise<void>
+  correctMeetingTurn: (entryId: string, ref: string, index: number, expected: MeetingTurn, speaker: number, text: string) => Promise<void>
+  renameMeetingSpeaker: (entryId: string, ref: string, speaker: number, name: string) => Promise<void>
+  pauseRecording: () => boolean
+  resumeRecording: () => boolean
+  markRecording: () => void
+  undoRecordingMark: () => void
   stopRecording: () => Promise<void>
   finishSave: () => Promise<boolean>
   denyMic: () => void
@@ -123,6 +147,9 @@ export interface UiState {
   // Wave 4: 30-day trash. trashEntry soft-deletes (entry → trashed state, deletedAt set);
   // recoverEntry restores (clears deletedAt). deleteEntry (below, Wave 1) is the hard
   // permanent delete requested explicitly in the trash.
+  beginReflection: (id: string) => Promise<boolean>
+  setFavorite: (id: string, on: boolean) => Promise<void>
+  editProject: (change: ProjectChange) => Promise<void>
   trashEntry: (id: string) => Promise<void>
   recoverEntry: (id: string) => Promise<void>
   setupPrivatePasscode: (passcode: string) => Promise<void>
@@ -148,6 +175,8 @@ export interface UiState {
   processEntry: (entryId: string, isFresh?: boolean) => Promise<void>
   recomputeAggregate: (scope: AggregateScopeType, range?: string, detailLevel?: number) => Promise<void>
   // Phase 9 Batch 2b · 提醒。processEntry 不自动建 Reminder（Q2：用户在 B6 TodoConfirm 确认）。
+  createReminder: (dueAt: string, label: string) => Promise<void>
+  createTaskReminder: (message: ChatMessage, line: number, dueAt: string, label: string) => Promise<void>
   confirmReminder: (entryId: string, dueAt: string, label: string) => Promise<void>
   dismissReminder: (id: string) => Promise<void>
   snoozeReminder: (id: string, minutes: number) => Promise<void>
@@ -177,12 +206,14 @@ export interface UiState {
   chatLoading: 'idle' | 'intent' | 'recall' | 'answer' | 'weather' | 'search'
   sendMessage: (text: string, replay?: { id: string; mode: 'retry' | 'continue' }) => Promise<void>
   stopChat: () => void
-  saveChatNote: (text: string) => Promise<string>
+  setChatTask: (message: ChatMessage, line: number, checked: boolean) => Promise<void>
+  saveChatNote: (text: string, source?: ChatMessage) => Promise<string>
   retryChat: (msgId: string, mode?: 'retry' | 'continue') => Promise<void>
   // 多会话动作（docs/superpowers/specs/2026-07-22-chat-history-design.md §3）：
   // newConversation 置 conversation=null（旧会话每次 append 已落库存档，无需显式存）；
   // loadConversation 载入历史会话续聊；deleteChatConversation 删单个（删当前→回到 null）；
   // refreshChatList 重读列表（hydrate/sendMessage 落库后/delete 后调）。
+  startFocusChat: (ids: string[]) => boolean
   newConversation: () => void
   loadConversation: (id: string) => Promise<void>
   deleteChatConversation: (id: string) => Promise<void>
@@ -217,6 +248,7 @@ const emptyDraft: CaptureDraft = { parts: [], recording: false, saving: false, m
 let draftLoadRevision = 0
 let captureSaveRevision = 0
 const unsavedCaptures = new Map<string, CaptureDraft>()
+let startingRecording = false
 let stoppingRecording: Promise<void> | undefined
 type MediaWrite = { ref: string; blob: Blob; saved?: boolean; inFlight?: Promise<void> }
 const captureMedia = new WeakMap<EntryPart, MediaWrite>()
@@ -303,6 +335,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   hydrate: async () => {
     if (get().hydrated) return
     const revision = getOwnerRevision()
+    const resumeView = !get().conversation && !get().chatList.length ? currentChatView() : undefined
     try {
       // Only local-only trash expires on startup. Network expiry follows a completed pull.
       try { await di.storage.purgeExpired() } catch (e) { console.error('[store] purgeExpired failed', e) }
@@ -338,8 +371,29 @@ export const useUiStore = create<UiState>((set, get) => ({
         }
       }
       if (revision !== getOwnerRevision()) return
+      const publicIds = new Set(entries.map(entry => entry.id))
+      prunePlayback(getCurrentOwner(), publicIds)
+      // Old app versions sometimes left a digest behind after hiding a note.
+      const visibleAggregates = aggregates.filter(a => {
+        if (a.entryIds.every(id => publicIds.has(id))) return true
+        for (let level = 1; level <= 5; level++) summaryCache.clear(a.scope.type, a.scope.range, level)
+        return false
+      })
+      // A sync can edit a scheduled reminder or withdraw its source on another device.
+      const nextAlarms = new Map(reminders.map(r => [r.id, r]))
+      for (const old of get().reminders) {
+        const next = nextAlarms.get(old.id)
+        if (!next || old.dueAt !== next.dueAt || old.label !== next.label || old.status !== next.status) {
+          clearScheduledTimeout(old.id)
+        }
+      }
+      const firing = get().firingReminder
+      const suggested = get().pendingReminder
       set({
-        entries, settings, categories, tags, aggregates, reminders, drafts, trashed, memories, aiByEntry,
+        firingReminder: firing && nextAlarms.has(firing.reminderId) ? firing : null,
+        pendingReminder: suggested && entries.some(e => e.id === suggested.entryId) ? suggested : null,
+        entries, settings, categories, tags, reminders, drafts, trashed, memories, aiByEntry,
+        aggregates: visibleAggregates,
         privateEntries, privateCount, privateHasPasscode, hydrated: true,
       })
       // i18n：语言固化——用户选过 → 尊重；没选过 → detect 系统语言并持久化（一次性，
@@ -362,8 +416,15 @@ export const useUiStore = create<UiState>((set, get) => ({
       try {
         await get().refreshChatList()
         if (revision !== getOwnerRevision()) return
-        const top = get().chatList[0]
-        set({ conversation: top ? stripStreamingFlags(top) : null })
+        // Refreshes from sync must not replace an open or unsent thread or
+        // downgrade a live streaming run to an interrupted disk checkpoint.
+        if (resumeView !== undefined && sameChatView(resumeView) && !get().conversation) {
+          const top = get().chatList[0]
+          if (top) {
+            const run = chatInProgress(top.id)
+            set({ conversation: run?.snapshot ?? stripStreamingFlags(top), chatLoading: run?.phase ?? 'idle' })
+          }
+        }
       } catch (e) { console.error('[store] hydrate chatList failed', e) }
       // P-C 记忆生命周期（spec §4 时机）：hydrate 完成后扫一次 90 天过期归档（fire-and-forget，
       // 失败不阻断 UI；saveMemory 成功后另有一次）。
@@ -386,8 +447,13 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({ hydrated: false })
     await get().hydrate()
   },
-  startRecording: async () => {
-    if (stoppingRecording) return
+  startRecording: async (options) => {
+    if (startingRecording || stoppingRecording || get().capture.recording || get().capture.saving) return
+    const count = options?.speakerCount
+    const recordingMeeting = options?.meeting
+      ? count && Number.isInteger(count) && count >= 2 && count <= 100 ? { speakerCount: count } : {}
+      : undefined
+    startingRecording = true
     const revision = getOwnerRevision()
     const ownerId = getCurrentOwner()
     const initial = get().capture
@@ -396,13 +462,18 @@ export const useUiStore = create<UiState>((set, get) => ({
     set((s) => ({ capture: { ...s.capture, finalized: '', interim: '' } }))
     get().primeLocation()
     try {
+      let recordingStartedAt: number | undefined
+      let transcriptOnly = false
       await di.capture.startAudio({
+        onStarted: (time, audio) => { recordingStartedAt = time; transcriptOnly = !audio },
         checkpoint: {
           sessionId,
           draftId,
           ownerId,
           baseParts: initial.parts,
+          ...(recordingMeeting && { meeting: recordingMeeting }),
           title: initial.title,
+          reflectionOf: initial.reflectionOf,
           location: initial.location,
         },
         onInterim: (t) => {
@@ -417,8 +488,9 @@ export const useUiStore = create<UiState>((set, get) => ({
         },
       })
       if (revision !== getOwnerRevision()) { await di.capture.stopAudio(); return }
+      const canPauseRecording = !transcriptOnly && !!di.capture.canPauseAudio?.()
       set((s) => ({
-        capture: { ...s.capture, recording: true, checkpointDraftId: draftId, recordingSessionId: sessionId },
+        capture: { ...s.capture, recording: true, transcriptOnly, recordingMeeting, canPauseRecording, recordingPausedAt: undefined, recordingStartedAt: recordingStartedAt ?? Date.now(), recordingBookmarks: [], checkpointDraftId: draftId, recordingSessionId: sessionId },
       }))
       const active = get().capture
       updateRecordingCheckpoint(sessionId, { title: active.title, location: active.location })
@@ -426,7 +498,47 @@ export const useUiStore = create<UiState>((set, get) => ({
       if (revision !== getOwnerRevision()) return
       console.error('[store] startAudio failed', e)
       set((s) => ({ capture: { ...s.capture, recording: false, micDenied: true } }))
+    } finally {
+      startingRecording = false
     }
+  },
+  pauseRecording: () => {
+    const { capture } = get()
+    if (!capture.recording || !capture.canPauseRecording || stoppingRecording || capture.recordingPausedAt != null ||
+        !capture.recordingSessionId || !di.capture.pauseAudio?.()) return false
+    const now = Date.now()
+    const finalized = capture.finalized + capture.interim
+    set({ capture: { ...capture, recordingPausedAt: now, finalized, interim: '' } })
+    updateRecordingCheckpoint(capture.recordingSessionId, {
+      durationSec: Math.max(0.1, (now - (capture.recordingStartedAt ?? now)) / 1000), finalized, interim: '',
+    })
+    return true
+  },
+  resumeRecording: () => {
+    const { capture } = get()
+    const paused = capture.recordingPausedAt
+    if (!capture.recording || stoppingRecording || paused == null || !di.capture.resumeAudio?.()) return false
+    const recordingStartedAt = (capture.recordingStartedAt ?? paused) + Math.max(0, Date.now() - paused)
+    set(state => ({ capture: { ...state.capture, recordingPausedAt: undefined, recordingStartedAt } }))
+    return true
+  },
+  markRecording: () => {
+    const { capture } = get()
+    const { recordingSessionId, recordingStartedAt, recordingBookmarks = [] } = capture
+    if (stoppingRecording || !capture.recording || capture.recordingPausedAt != null || capture.transcriptOnly || recordingStartedAt == null || !recordingSessionId ||
+        recordingBookmarks.length >= MAX_BOOKMARKS) return
+    const second = Math.floor((Date.now() - recordingStartedAt) / 1000)
+    if (second <= (recordingBookmarks.at(-1) ?? -1)) return
+    const bookmarks = [...recordingBookmarks, second]
+    set({ capture: { ...capture, recordingBookmarks: bookmarks } })
+    updateRecordingCheckpoint(recordingSessionId, { bookmarks })
+  },
+  undoRecordingMark: () => {
+    const { capture } = get()
+    if (stoppingRecording || !capture.recording || !capture.recordingSessionId || !capture.recordingBookmarks?.length) return
+    const bookmarks = capture.recordingBookmarks.slice(0, -1)
+    set({ capture: { ...capture, recordingBookmarks: bookmarks } })
+    updateRecordingCheckpoint(capture.recordingSessionId, { bookmarks })
   },
   stopRecording: () => {
     if (stoppingRecording) return stoppingRecording
@@ -454,14 +566,18 @@ export const useUiStore = create<UiState>((set, get) => ({
         })
       }
       if (result?.blob?.size) {
+        // Rounding down could discard a mark made in the final fractional second.
+        const bookmarks = normalizeBookmarks(cur.recordingBookmarks, result.durationSec)
+        const durationSec = Math.max((bookmarks.at(-1) ?? 0) + 1, Math.round(result.durationSec))
         get().addPart({
-          type: 'audio', ref: result.ref, durationSec: Math.max(1, Math.round(result.durationSec)),
+          type: 'audio', ref: result.ref, durationSec, ...(bookmarks.length ? { bookmarks } : {}),
           transcript, mime: result.mime, mediaType: 'audio',
+          ...(cur.recordingMeeting && { meeting: cur.recordingMeeting }),
         }, result.blob)
       } else if (transcript) {
         get().addPart({ type: 'text', content: transcript, mediaType: 'text' })
       }
-      set((s) => ({ capture: { ...s.capture, recording: false, finalized: '', interim: '', recordingSessionId: undefined } }))
+      set((s) => ({ capture: { ...s.capture, recording: false, finalized: '', interim: '', recordingSessionId: undefined, transcriptOnly: undefined, recordingMeeting: undefined, canPauseRecording: undefined, recordingPausedAt: undefined, recordingStartedAt: undefined, recordingBookmarks: undefined } }))
       if (!result?.blob?.size && !transcript) throw failure ?? new Error('No audio was captured')
     })().finally(() => { stoppingRecording = undefined })
     return stoppingRecording
@@ -477,11 +593,12 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({ capture: { ...capture, saving: true } })
     const now = new Date().toISOString()
     const entry: Entry = {
-      id: crypto.randomUUID(),
+      id: crypto.randomUUID(), ownerId,
       createdAt: now,
       updatedAt: now,
       status: 'processing',
       title: capture.title?.trim() || undefined,
+      ...(capture.reflectionOf && focusedEntries([capture.reflectionOf], get().entries) && { reflectionOf: capture.reflectionOf }),
       parts: capture.parts,
       location: capture.location,
     }
@@ -591,6 +708,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       id,
       parts: capture.parts,
       title: capture.title,
+      reflectionOf: capture.reflectionOf,
       location: capture.location,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -623,11 +741,11 @@ export const useUiStore = create<UiState>((set, get) => ({
   loadDraft: async (id) => {
     const initial = get().capture
     if (initial.recording || initial.saving) return
-    if (!id && (initial.parts.length > 0 || initial.title || initial.hasLocalInput)) return
+    if (!id && (initial.parts.length > 0 || initial.title || initial.reflectionOf || initial.hasLocalInput)) return
     const revision = id ? ++draftLoadRevision : draftLoadRevision
     const draft = id ? await di.storage.getDraft(id) : (await di.storage.listDrafts())[0]
     if (draftLoadRevision !== revision || get().capture !== initial || !draft?.parts.length) return
-    set({ capture: { ...emptyDraft, parts: draft.parts, title: draft.title, location: draft.location,
+    set({ capture: { ...emptyDraft, parts: draft.parts, title: draft.title, reflectionOf: draft.reflectionOf, location: draft.location,
       resumedDraftId: draft.id, resumedUpdatedAt: draft.updatedAt } })
   },
   deleteDraft: async (id) => {
@@ -643,22 +761,52 @@ export const useUiStore = create<UiState>((set, get) => ({
     })
     if (getCurrentOwner() === 'local' && initial.resumedDraftId === id) await collectUnusedMedia('local', di.storage)
   },
+  beginReflection: async id => {
+    const revision = getOwnerRevision()
+    const current = () => revision === getOwnerRevision() && !!focusedEntries([id], get().entries)
+    const initial = get().capture
+    if (!current() || initial.recording || initial.saving || startingRecording || stoppingRecording) return false
+    if (initial.reflectionOf === id) return true
+    // Keep the user's current work in Drafts. Never relabel it as a reply,
+    // and never clear an unsaved title, an active microphone or new input.
+    if (initial.parts.length) {
+      if (!initial.parts.some(part => part.type !== 'text' || part.content.trim())) {
+        if (initial.title || initial.resumedDraftId || initial.checkpointDraftId) return false
+      } else if (!await get().saveDraft() || !current()) return false
+      const saved = get().capture
+      if (saved.parts !== initial.parts || saved.title !== initial.title || saved.recording || saved.saving) return false
+    } else if (initial.title || initial.resumedDraftId) return false
+    draftLoadRevision++
+    set({ capture: { ...emptyDraft, reflectionOf: id } })
+    return true
+  },
+  setFavorite: (id, on) => changeLibrary({ type: 'star', id, on }, updates =>
+    set(s => ({ entries: s.entries.map(e => updates.get(e.id) ?? e) }))),
+  editProject: change => changeLibrary(change, updates =>
+    set(s => ({ entries: s.entries.map(e => updates.get(e.id) ?? e) }))),
   trashEntry: async (id) => {
+    cancelMeeting(id)
     // 软删：从 entries 移到 trashed（deletedAt=now）。关联 pending/snoozed 提醒先 cancel timeout（条目进回收站不 fire）。
     const revision = getOwnerRevision()
     const saved = await di.storage.trashEntry(id)
     if (revision !== getOwnerRevision()) return
-    const linked = get().reminders.filter((r) => r.entryId === id)
+    const linked = get().reminders.filter(r => linkedTo(r, id))
     linked.forEach((r) => { if (r.status === 'pending' || r.status === 'snoozed') clearScheduledTimeout(r.id) })
     set((s) => {
       const moved = s.entries.find((e) => e.id === id) ?? s.privateEntries.find((e) => e.id === id)
       if (!moved) return s
+      summaryCache.clearEntryPeriods(moved.createdAt)
       const wasPrivate = !!moved.privateAt
-      const trashed = [saved ?? { ...moved, deletedAt: new Date().toISOString() }, ...s.trashed]
+      const trashed = wasPrivate || saved?.privateAt ? s.trashed :
+        [saved ?? { ...moved, deletedAt: new Date().toISOString() }, ...s.trashed]
       return {
         entries: s.entries.filter((e) => e.id !== id),
+        aggregates: s.aggregates.filter(a => !a.entryIds.includes(id)),
         privateEntries: s.privateEntries.filter((e) => e.id !== id),
         privateCount: wasPrivate ? Math.max(0, s.privateCount - 1) : s.privateCount,
+        reminders: s.reminders.filter(r => !linkedTo(r, id)),
+        firingReminder: linked.some(r => r.id === s.firingReminder?.reminderId) ? null : s.firingReminder,
+        pendingReminder: s.pendingReminder?.entryId === id ? null : s.pendingReminder,
         trashed: trashed.sort((a, b) => new Date(b.deletedAt!).getTime() - new Date(a.deletedAt!).getTime()),
       }
     })
@@ -667,6 +815,8 @@ export const useUiStore = create<UiState>((set, get) => ({
     // 从回收站恢复：清 deletedAt，移回 entries（按 createdAt 时序位）。重 arm 关联提醒（scheduleReminders）。
     const revision = getOwnerRevision()
     const saved = await di.storage.recoverEntry(id)
+    if (revision !== getOwnerRevision()) return
+    const reminders = await di.storage.listReminders()
     if (revision !== getOwnerRevision()) return
     set((s) => {
       const found = s.trashed.find((e) => e.id === id)
@@ -684,7 +834,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         }
       }
       const entries = [...s.entries, rest].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      return { trashed: s.trashed.filter((e) => e.id !== id), entries }
+      return { trashed: s.trashed.filter((e) => e.id !== id), entries, reminders }
     })
     scheduleReminders()
   },
@@ -739,13 +889,14 @@ export const useUiStore = create<UiState>((set, get) => ({
     })
   },
   moveToPrivate: async (id) => {
+    cancelMeeting(id)
     const revision = getOwnerRevision()
     const updated = await di.storage.setEntryPrivate?.(id, true)
     if (!updated || revision !== getOwnerRevision()) return false
     chatAnswerCache.clear()
     summaryCache.clearEntryPeriods(updated.createdAt)
     for (const r of get().reminders) {
-      if (r.entryId === id && (r.status === 'pending' || r.status === 'snoozed')) clearScheduledTimeout(r.id)
+      if (linkedTo(r, id) && (r.status === 'pending' || r.status === 'snoozed')) clearScheduledTimeout(r.id)
     }
     set((s) => {
       const wasInEntries = s.entries.some((e) => e.id === id)
@@ -759,9 +910,11 @@ export const useUiStore = create<UiState>((set, get) => ({
       return {
         entries,
         privateEntries,
+        aggregates: s.aggregates.filter(a => !a.entryIds.includes(id)),
         privateCount: wasInEntries ? s.privateCount + 1 : Math.max(s.privateCount, privateEntries.length),
         aiByEntry,
-        reminders: s.reminders.filter((r) => r.entryId !== id),
+        reminders: s.reminders.filter(r => !linkedTo(r, id)),
+        firingReminder: s.reminders.some(r => linkedTo(r, id) && r.id === s.firingReminder?.reminderId) ? null : s.firingReminder,
         pendingReminder: s.pendingReminder?.entryId === id ? null : s.pendingReminder,
       }
     })
@@ -792,7 +945,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     const revision = getOwnerRevision()
     const existing = get().privateEntries.find((e) => e.id === id)
     if (!existing) return
-    const linked = get().reminders.filter((r) => r.entryId === id)
+    const linked = get().reminders.filter(r => linkedTo(r, id))
     await Promise.all(
       linked.map(async (r) => {
         clearScheduledTimeout(r.id)
@@ -805,7 +958,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       privateEntries: s.privateEntries.filter((e) => e.id !== id),
       privateCount: Math.max(0, s.privateCount - 1),
       aiByEntry: Object.fromEntries(Object.entries(s.aiByEntry).filter(([k]) => k !== id)),
-      reminders: s.reminders.filter((r) => r.entryId !== id),
+      reminders: s.reminders.filter(r => !linkedTo(r, id)),
     }))
   },
   clearJustSaved: () => set({ justSaved: false }),
@@ -897,6 +1050,13 @@ export const useUiStore = create<UiState>((set, get) => ({
         return updated
       }
     }
+    const defer = async (reason: 'offline' | 'quota') => {
+      await patchCurrent(async entry => {
+        if (entry.privateAt || (entry.status === 'ready' && entry.aiId)) return
+        if (entry.status === 'offline-pending' && entry.deferredReason === reason) return
+        return { status: 'offline-pending', deferredReason: reason, processError: undefined }
+      })
+    }
     const sameAnalysis = async () => {
       const current = await di.storage.getEntryAi(entryId)
       return current?.id === priorAi?.id && current?.version === priorAi?.version
@@ -909,7 +1069,14 @@ export const useUiStore = create<UiState>((set, get) => ({
       // 并发覆盖）。不阻塞 finishSave（processEntry 是 fire-and-forget）；失败只 warn
       // 不影响后续 STT/classify（enrichLocation 内部已 catch 返原 loc，此处双保险）。
       const fresh0 = await di.storage.getEntry(entryId)
-      if (!isCurrent() || !fresh0 || fresh0.deletedAt) return
+      if (!isCurrent() || !fresh0 || fresh0.deletedAt || fresh0.privateAt) return
+      if (!get().online) {
+        await defer('offline')
+        return
+      }
+      if (fresh0.parts.some(isPendingMeeting)) {
+        if (!await processMeetings(fresh0, patchCurrent) || !isCurrent()) return
+      }
       priorAi = await di.storage.getEntryAi(entryId)
       if (!isCurrent()) return
       if (fresh0.location && !fresh0.location.address) {
@@ -936,6 +1103,11 @@ export const useUiStore = create<UiState>((set, get) => ({
       if (!isCurrent()) return
       const settings = await di.storage.getSettings()
       const session = useAccountStore.getState().session
+      // Local recording is independent of AI quota. Avoid uploading the
+      // original when we already know the service cannot process it.
+      const quota = settings.keySource === 'builtin' ? useQuotaStore.getState().quota : null
+      const known = quota && Date.parse(quota.resetAt) > Date.now() ? quota : null
+      let waitingForSpeech = false
       const shouldStt = (settings.keySource ?? 'byok') === 'byok'
         ? !!(await di.secrets.get('stt:key'))
         : !!session
@@ -943,18 +1115,28 @@ export const useUiStore = create<UiState>((set, get) => ({
       if (shouldStt) {
         const fresh = await di.storage.getEntry(entryId)
         if (!isCurrent()) return
-        if (fresh && !fresh.deletedAt) {
+        if (fresh && !fresh.deletedAt && !fresh.privateAt) {
           const transcripts = new Map<string, { before?: string; after: string }>()
           // 内置服务同账号同时只接收一次转写。照片没有音轨，绝不送到转写服务。
           for (const p of fresh.parts) {
             if (p.type === 'text' || (p.type === 'video' && isPhotoPart(p))) continue
+            // Meetings must never be sent to a second speech provider.
+            if (p.type === 'audio' && p.meeting) continue
             if (!isFresh && p.transcript) continue
+            if (known && known.sttLimitSec >= 0 && known.sttUsedSec >= known.sttLimitSec) {
+              if (!p.transcript?.trim()) waitingForSpeech = true
+              continue
+            }
             if (!isCurrent()) return
             try {
               const text = await di.stt.transcribe(p.ref)
               if (!text) { sttFailedError ??= 'STT 转写为空'; continue }
               transcripts.set(p.ref, { before: p.transcript, after: text })
             } catch (e) {
+              if (settings.keySource === 'builtin' && e instanceof Error && /^(AUTH|QUOTA)_429/.test(e.message)) {
+                if (!p.transcript?.trim()) waitingForSpeech = true
+                continue
+              }
               console.error('[store] stt failed for ' + p.ref, e)
               sttFailedError ??= e instanceof Error ? e.message : String(e)
             }
@@ -976,21 +1158,26 @@ export const useUiStore = create<UiState>((set, get) => ({
         }
       }
       if (!isCurrent()) return
+      if (waitingForSpeech || (known && known.llmLimit >= 0 && known.llmUsed >= known.llmLimit)) {
+        await defer('quota')
+        return
+      }
       analyzed = await di.storage.getEntry(entryId)
       if (!analyzed || analyzed.deletedAt || !isCurrent() || !await sameAnalysis() || !isCurrent()) return
+      if (analyzed.privateAt) return
       const ai = keepCurated(await di.llm.classify(entryId), priorAi)
       if (!isCurrent()) return
       const [categories, tags] = await Promise.all([di.storage.listCategories(), di.storage.listTags()])
       if (!isCurrent()) return
       const updated = await patchCurrent(async entry => {
         if (!await sameAnalysis()) return
-        if (entry.updatedAt !== analyzed?.updatedAt) {
+        if (!analyzed || (entry.updatedAt !== analyzed.updatedAt && !sameAnalyzedEntry(entry, analyzed))) {
           // An initial classification lost a race with a manual edit. Do not leave the
           // UI spinning or attach a summary of content that no longer exists.
           return entry.status === 'processing' ? { status: 'failed', processError: t('detail.reprocessFailed') } : undefined
         }
         await di.storage.saveEntryAi(ai)
-        return { status: 'ready', aiId: ai.id, processError: undefined }
+        return { status: 'ready', aiId: ai.id, processError: undefined, deferredReason: undefined }
       })
       if (!updated || updated.status !== 'ready' || !isCurrent()) return
       set(s => ({
@@ -1025,6 +1212,14 @@ export const useUiStore = create<UiState>((set, get) => ({
       void get().recomputeAggregate('day').catch((e) => console.error('[store] recomputeAggregate failed', e))
     } catch (e) {
       if (!isCurrent()) return
+      if (!get().online) {
+        await defer('offline')
+        return
+      }
+      if (e instanceof Error && /^builtinLlm HTTP 429:.*(?:QUOTA_429|额度)/.test(e.message)) {
+        await defer('quota')
+        return
+      }
       console.error('[store] processEntry failed', e)
       await patchCurrent(async entry => {
         if (analyzed && (entry.updatedAt !== analyzed.updatedAt || !await sameAnalysis()) && entry.status !== 'processing') return
@@ -1049,14 +1244,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     const owner = getOwnerRevision()
     const wasEdited = () => {
       if (owner !== getOwnerRevision()) return true
-      const current = new Map(get().entries.map(e => [e.id, e.updatedAt]))
-      if (!inRange.some(e => current.get(e.id) !== e.updatedAt)) return false
+      const current = new Map(get().entries.map(e => [e.id, e]))
+      if (inRange.every(e => {
+        const live = current.get(e.id)
+        return live && (live.updatedAt === e.updatedAt || sameAnalyzedEntry(live, e))
+      })) return false
       set(s => ({ recalculating: { ...s.recalculating, [scope + ':' + dateKey]: false } }))
       return true
     }
     // Snapshot existing aggregate to restore on failure (avoid stuck-stale).
-    const existing = await di.storage.getAggregate(scope, dateKey)
+    const stored = await di.storage.getAggregate(scope, dateKey)
     if (wasEdited()) return
+    const eligible = new Set(entryIds)
+    const existing = stored && stored.entryIds.every(id => eligible.has(id)) ? stored : undefined
     // 新鲜即跳过：scope 切换/挂载不再每次打付费 LLM；processEntry 先置 stale 再触发，真过期仍重算。
     // Wave 3: detailLevel 变了也算过期——避免级别改了却显示旧级别摘要。
     if (existing && !existing.stale && (existing.detailLevel ?? 3) === lvl) return
@@ -1118,54 +1318,82 @@ export const useUiStore = create<UiState>((set, get) => ({
     }
   },
   // ── 提醒 actions（Phase 9 Batch 2b · B5 · D4 重构）────────────────────
+  createReminder: async (dueAt, label) => {
+    const revision = getOwnerRevision()
+    const r = await saveNewReminder(get, dueAt, label)
+    if (revision !== getOwnerRevision()) return
+    set(s => ({ reminders: [r, ...s.reminders] }))
+    scheduleReminders()
+  },
+  createTaskReminder: async (message, line, dueAt, label) => {
+    const revision = getOwnerRevision()
+    const r = await saveNewReminder(get, dueAt, label, { message, line })
+    if (revision !== getOwnerRevision() || reminderSources(r).some(id => !get().entries.some(e => e.id === id))) return
+    set(s => ({ reminders: [r, ...s.reminders.filter(old => old.id !== r.id)] }))
+    scheduleReminders()
+  },
   confirmReminder: async (entryId, dueAt, label) => {
+    const revision = getOwnerRevision()
+    const checkSource = () => {
+      if (revision !== getOwnerRevision() || !get().entries.some(e => e.id === entryId && !e.privateAt && !e.deletedAt)) {
+        throw new Error('Source unavailable')
+      }
+    }
+    checkSource()
     // Q4：首次确认提醒时请求通知权限（情境相关，不无脑弹）。
     // permissionRequested flag 保证只问一次；denied 后不再骚扰，notify 走 toast 降级。
     // D4: 走 di.localNotifications（原生 requestPermissions / web Notification.requestPermission）
     // D4 修复：await requestPermission 检查返回值——未授权仍落库 Reminder 但 warn（不阻塞）。
     // E2：权限一次性请求块随调度簇迁至 reminderScheduler（原内联块逐字提取，行为一致）。
     await requestReminderPermissionOnce()
+    checkSource()
     const r: Reminder = {
       id: crypto.randomUUID(),
       entryId,
-      dueAt,
-      label,
+      ...reminderValues(dueAt, label),
       status: 'pending',
       createdAt: new Date().toISOString(),
     }
     await di.storage.saveReminder(r)
+    if (revision !== getOwnerRevision()) return
+    checkSource()
     // 确认即消费 suggestion：清掉 EntryAi 上的 reminderSuggestion，避免 reload 后卡片重现 → 重确认建重复 Reminder。
     // D11: await saveEntryAi（不再 fire-and-forget）——否则在途 processEntry 的 saveEntryAi(含原 suggestion) 会覆盖
     // cleared 版本 → suggestion 复活 → reload 后 ReminderConfirm 卡重现 → 可重确认建重复 Reminder。写失败只记日志
     // 不让 confirmReminder reject（Reminder 已落库是关键步，suggestion 清除是 cosmetic；reject 反致用户重试建重复）。
     // 深链直达 detail 时 hydrate 可能尚未载入 aiByEntry → 从 Dexie 取，确保 suggestion 仍被清掉。
     const ai = get().aiByEntry[entryId] ?? (await di.storage.getEntryAi(entryId))
-    if (ai?.reminderSuggestion || !ai?.todoDismissed) {
+    if (revision !== getOwnerRevision()) return
+    if (ai && (ai.reminderSuggestion || !ai.todoDismissed)) {
       // 建 Reminder 即"已选择" → 同时清 suggestion 并置 todoDismissed，detail 三按钮卡
       // 不再重弹（仅靠清 suggestion 反满足 TodoConfirm 显示条件；持久旗标才是真护栏）。
       const cleared: EntryAi = { ...ai, reminderSuggestion: undefined, todoDismissed: true }
       try {
         await di.storage.saveEntryAi(cleared)
+        if (revision !== getOwnerRevision() || !get().entries.some(e => e.id === entryId)) return
         set((s) => ({ aiByEntry: { ...s.aiByEntry, [entryId]: cleared } }))
       } catch (e) {
         console.error('[store] clear reminderSuggestion failed', e)
       }
     }
+    if (revision !== getOwnerRevision() || !get().entries.some(e => e.id === entryId)) return
     set((s) => ({ reminders: [r, ...s.reminders] }))
     scheduleReminders()
   },
   dismissReminder: async (id) => {
-    clearScheduledTimeout(id)
+    const revision = getOwnerRevision()
     await di.storage.deleteReminder(id)
-    set((s) => ({ reminders: s.reminders.filter((x) => x.id !== id) }))
+    if (revision !== getOwnerRevision()) return
+    clearScheduledTimeout(id)
+    set(s => ({
+      reminders: s.reminders.filter(x => x.id !== id),
+      firingReminder: s.firingReminder?.reminderId === id ? null : s.firingReminder,
+    }))
   },
   snoozeReminder: async (id, minutes) => {
-    // Wave 3 修复：snooze 设 status='snoozed'，UI chip 显示"已稍后"反馈稍后动作。
-    // scheduleReminders 把 snoozed 当 pending 一样调度/触发（到点 → fired）。
-    clearScheduledTimeout(id)
-    const cur = get().reminders.find((x) => x.id === id)
-    if (!cur) return
-    // 锚定 max(now, dueAt)：稍后提醒必须更晚，不能把未来到点的提醒往前挪。
+    const revision = getOwnerRevision()
+    const cur = get().reminders.find(x => x.id === id)
+    if (!cur || !Number.isFinite(minutes) || minutes <= 0) return
     const base = Math.max(Date.now(), new Date(cur.dueAt).getTime())
     const snoozed: Reminder = {
       ...cur,
@@ -1173,18 +1401,24 @@ export const useUiStore = create<UiState>((set, get) => ({
       status: 'snoozed',
     }
     await di.storage.saveReminder(snoozed)
-    set((s) => ({ reminders: s.reminders.map((x) => (x.id === id ? snoozed : x)) }))
+    if (revision !== getOwnerRevision()) return
+    clearScheduledTimeout(id)
+    set(s => ({
+      reminders: s.reminders.map(x => x.id === id ? snoozed : x),
+      firingReminder: s.firingReminder?.reminderId === id ? null : s.firingReminder,
+    }))
     scheduleReminders()
   },
   editReminder: async (id, dueAt, label) => {
-    // D4: 编辑已设提醒的时间/内容。cancel 旧通知预约 → 更新 Reminder → 重新 schedule。
-    // 状态保持 pending/snoozed（编辑不改状态，只改 dueAt+label）；已 fired/missed 不可编辑（UI 不暴露入口）。
-    clearScheduledTimeout(id)
-    const cur = get().reminders.find((x) => x.id === id)
-    if (!cur) return
-    const updated: Reminder = { ...cur, dueAt, label }
+    const revision = getOwnerRevision()
+    const cur = get().reminders.find(x => x.id === id)
+    if (!cur || (cur.status !== 'pending' && cur.status !== 'snoozed')) throw new Error('Reminder unavailable')
+    const updated: Reminder = { ...cur, ...reminderValues(dueAt, label) }
+    // Keep the existing alarm armed if persistence fails.
     await di.storage.saveReminder(updated)
-    set((s) => ({ reminders: s.reminders.map((x) => (x.id === id ? updated : x)) }))
+    if (revision !== getOwnerRevision()) return
+    clearScheduledTimeout(id)
+    set(s => ({ reminders: s.reminders.map(x => x.id === id ? updated : x) }))
     scheduleReminders()
   },
   // ── Wave 1 core actions（屏层纯消费，不碰 store.ts）─────────────────────
@@ -1260,7 +1494,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   deleteEntry: async (id) => {
     const revision = getOwnerRevision()
-    const linked = get().reminders.filter((r) => r.entryId === id)
+    const linked = get().reminders.filter(r => linkedTo(r, id))
     // Storage removes linked reminders atomically with the confirmed deletion.
     const expected = get().trashed.find(entry => entry.id === id)
     if (!expected) throw new Error('Entry is no longer in trash')
@@ -1271,8 +1505,20 @@ export const useUiStore = create<UiState>((set, get) => ({
       entries: s.entries.filter((e) => e.id !== id),
       trashed: s.trashed.filter((e) => e.id !== id),
       aiByEntry: Object.fromEntries(Object.entries(s.aiByEntry).filter(([k]) => k !== id)),
-      reminders: s.reminders.filter((r) => r.entryId !== id),
+      reminders: s.reminders.filter(r => !linkedTo(r, id)),
     }))
+  },
+  correctMeetingTurn: async (id, ref, index, expected, speaker, text) => {
+    const entry = get().entries.find(e => e.id === id) ?? get().privateEntries.find(e => e.id === id)
+    if (!entry || entry.deletedAt || (entry.privateAt && !get().privateUnlocked)) throw new Error(t('detail.editConflict'))
+    const parts = correctTurn(entry, ref, index, expected, speaker, text)
+    await get().updateEntry(id, { parts })
+  },
+  renameMeetingSpeaker: async (id, ref, speaker, name) => {
+    const entry = get().entries.find(e => e.id === id) ?? get().privateEntries.find(e => e.id === id)
+    if (!entry || entry.deletedAt || (entry.privateAt && !get().privateUnlocked)) throw new Error(t('detail.editConflict'))
+    const parts = renameSpeaker(entry, ref, speaker, name)
+    await get().updateEntry(id, { parts })
   },
   updateEntry: async (id, patch) => {
     // 手动编辑条目（如改文本/parts）：merge patch + bump updatedAt；id/createdAt 不变。
@@ -1285,13 +1531,32 @@ export const useUiStore = create<UiState>((set, get) => ({
       if (patch.parts && snapshot && revisionOf(cur.parts) !== revisionOf(snapshot.parts)) {
         throw new Error(t('detail.editConflict'))
       }
+      if (cur.privateAt && !get().privateUnlocked) throw new Error(t('detail.editConflict'))
       const entry = { ...cur, ...patch, id, createdAt: cur.createdAt, updatedAt: nextEntryTime(cur) }
+      if (patch.parts) {
+        // A free-form transcript edit invalidates the timing. Never overwrite a
+        // correction with old speaker text during a later rename or retry.
+        entry.parts = patch.parts.map(p => {
+          if (p.type !== 'audio' || !p.meeting) return p
+          const before = cur.parts.find(old => old.type === 'audio' && old.ref === p.ref)
+          if (before?.type !== 'audio' || p.transcript === before.transcript) return p
+          if (p.meeting.turns?.length && (p.transcript === meetingTranscript(p.meeting, 'zh') ||
+              p.transcript === meetingTranscript(p.meeting, 'en'))) return p
+          const copy = { ...p }
+          delete copy.meeting
+          return copy
+        })
+      }
       const contentChanged = !!patch.parts && revisionOf(cur.parts) !== revisionOf(entry.parts)
       const stale: Aggregate[] = []
       let analysis: EntryAi | undefined
       if (contentChanged) {
         const mediaChanged = differentMedia(cur, entry)
-        if (mediaChanged) entry.mediaChangedAt = entry.updatedAt
+        // A corrected attribution also retires earlier turns from AI context.
+        // Keep unrelated photo analysis intact.
+        if (mediaChanged || cur.parts.some(p => p.type === 'audio' && p.meeting && !entry.parts.some(
+          n => n.type === 'audio' && n.ref === p.ref && n.transcript === p.transcript,
+        ))) entry.mediaChangedAt = entry.updatedAt
         const previous = await storage.getEntryAi(id)
         if (previous) {
           analysis = nextAnalysis(restoreLegacyEdits(previous, cur), mediaChanged, entry.updatedAt)
@@ -1321,7 +1586,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     set(s => ({
       entries: s.entries.map(e => e.id === id ? entry : e),
       privateEntries: s.privateEntries.map(e => e.id === id ? entry : e),
-      aiByEntry: analysis ? { ...s.aiByEntry, [id]: analysis } : s.aiByEntry,
+      aiByEntry: analysis && (!entry.privateAt || s.privateUnlocked) ? { ...s.aiByEntry, [id]: analysis } : s.aiByEntry,
       aggregates: stale.length ? s.aggregates.map(a => stale.find(x => x.id === a.id) ?? a) : s.aggregates,
       pendingReminder: contentChanged && s.pendingReminder?.entryId === id ? null : s.pendingReminder,
     }))
@@ -1341,7 +1606,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   updateChatMessage: (msgId, patch) => {
     // 照 updateEntry 的 map-replace 模式，只替换目标消息对象（配合气泡 memo 的引用比较）。
-    // 纯内存：流式期间 ~80ms 一帧调用，落库由 sendMessage 占位/结束两次收口。
+    // 纯内存：流式期间 ~80ms 一帧调用，暂存、切后台和最终落库由 chatTurn 管理。
     const cur = get().conversation
     if (!cur || !cur.messages.some((m) => m.id === msgId)) return
     set({
@@ -1469,21 +1734,61 @@ export const useUiStore = create<UiState>((set, get) => ({
     if (!pair || (mode === 'continue' && !pair.target.interrupted)) return
     await get().sendMessage(pair.question.content, { id, mode })
   },
-  saveChatNote: async (raw) => {
+  setChatTask: async (message, line, checked) => {
+    const conv = get().conversation
+    if (!conv || !conv.messages.includes(message) || message.role !== 'assistant' || message.kind ||
+        message.streaming || message.interrupted || message.error || !taskLine(message.content, line)) return
+    const revision = getOwnerRevision()
+    const updated = { ...message, taskChecks: { ...message.taskChecks, [line]: checked } }
+    const next = { ...conv, messages: conv.messages.map(m => m === message ? updated : m) }
+    set({ conversation: next })
+    try {
+      await di.storage.saveConversation(next, { updateOnly: true, messageIds: [message.id] })
+    } catch (err) {
+      const cur = get().conversation
+      if (revision === getOwnerRevision() && cur?.id === conv.id && cur.messages.includes(updated)) {
+        set({ conversation: { ...cur, messages: cur.messages.map(m => m === updated ? message : m) } })
+      }
+      throw err
+    }
+  },
+  saveChatNote: async (raw, source) => {
     const revision = getOwnerRevision()
     const text = raw.trim()
     if (!text) throw new Error('No text')
+    const conversationId = get().conversation?.id
+    const lead = text.split(/[\n。！？]/u).map(line => line.trim()).find(line => /[\p{L}\p{N}]/u.test(line))
+    const chars = Array.from(lead ?? '')
+    const title = chars.slice(0, 32).join('') + (chars.length > 32 ? '…' : '')
     const now = new Date().toISOString()
     const entry: Entry = {
-      id: crypto.randomUUID(), createdAt: now, updatedAt: now,
-      title: t('chat.flow.note'), status: get().online ? 'processing' : 'offline-pending',
+      id: crypto.randomUUID(), ownerId: getCurrentOwner(), createdAt: now, updatedAt: now,
+      title: title || t('chat.flow.note'), status: get().online ? 'processing' : 'offline-pending',
       parts: [{ type: 'text', content: text }],
     }
     await di.storage.saveEntry(entry)
     if (revision !== getOwnerRevision()) throw new DOMException('Account changed', 'AbortError')
     set(s => ({ entries: [entry, ...s.entries] }))
+    // Only attach the result if the user is still looking at this exact answer.
+    // Saving the note itself succeeds independently of the chat history write.
+    const conv = get().conversation
+    if (conv && conv.id === conversationId && source && conv.messages.includes(source)) {
+      const next = { ...conv, messages: conv.messages.map(m => m === source ? { ...m, savedEntryId: entry.id } : m) }
+      set({ conversation: next })
+      void di.storage.saveConversation(next, { updateOnly: true, messageIds: [source.id] })
+        .catch(() => console.warn('[chat] could not attach saved note'))
+    }
     if (get().online) void get().processEntry(entry.id, true)
     return entry.id
+  },
+  startFocusChat: (ids) => {
+    if (!focusedEntries(ids, get().entries)) return false
+    changeChatView()
+    set({ conversation: {
+      id: crypto.randomUUID(), ownerId: getCurrentOwner(), focusEntryIds: [...ids],
+      messages: [], updatedAt: new Date().toISOString(),
+    }, chatLoading: 'idle' })
+    return true
   },
   newConversation: () => {
     changeChatView()
@@ -1670,21 +1975,23 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   sweepProcessingCorpses: async () => {
     // t3：杀进程残留 processing 尸体统一转 failed（processError 中文用户可读，先例
-    // 「登录已过期，请重新登录」），逐条 await saveEntry 落库后一次 set。无尸体零写零 set。
+    // 「登录已过期，请重新登录」）。每次写入前重新读取，保留并发收藏、项目和正文改动。
     const revision = getOwnerRevision()
     const corpses = get().entries.filter((e) => e.status === 'processing' && !activeProcesses.has(`${revision}:${e.id}`))
     if (corpses.length === 0) return
-    const now = new Date().toISOString()
-    const byId = new Map<string, Entry>()
     for (const e of corpses) {
-      if (revision !== getOwnerRevision() || activeProcesses.has(`${revision}:${e.id}`)) continue
-      const fixed: Entry = { ...e, status: 'failed', processError: '应用中断，处理未完成，可重试', updatedAt: now }
-      await di.storage.saveEntry(fixed)
       if (revision !== getOwnerRevision()) return
-      byId.set(e.id, fixed)
-    }
-    if (byId.size > 0 && revision === getOwnerRevision()) {
-      set((s) => ({ entries: s.entries.map((e) => byId.get(e.id) ?? e) }))
+      const fixed = await di.storage.noteTransaction(async () => {
+        const live = await di.storage.getEntry(e.id)
+        if (revision !== getOwnerRevision() || !live || live.status !== 'processing' ||
+            live.privateAt || live.deletedAt || activeProcesses.has(`${revision}:${e.id}`)) return
+        const next: Entry = { ...live, status: 'failed', processError: '应用中断，处理未完成，可重试', updatedAt: nextEntryTime(live) }
+        await di.storage.saveEntry(next)
+        return next
+      })
+      if (fixed && revision === getOwnerRevision()) {
+        set(s => ({ entries: s.entries.map(row => row.id === fixed.id ? fixed : row) }))
+      }
     }
   },
   retryFailedEntries: async () => {
@@ -1693,14 +2000,22 @@ export const useUiStore = create<UiState>((set, get) => ({
     if (retrying) return
     retrying = true
     try {
-      const targets = get().entries.filter((e) => e.status === 'failed' && !autoRetried.has(e.id))
+      // Never upload a meeting on app start, reconnect, import or sync.
+      const targets = get().entries.filter(e =>
+        (e.status === 'failed' || e.status === 'offline-pending') &&
+        !autoRetried.has(e.id) && !e.privateAt && !e.deletedAt && !e.parts.some(isPendingMeeting))
       for (const e of targets) {
         // 配额纪律：进 set 再调 processEntry——重试一次失败即停，会话内不再自动试第二次。
         autoRetried.add(e.id)
         // D11 串行铁律：逐个 await（BYOK 付费调用，禁 Promise.all）。
         // isFresh=false：不弹 reminderSuggestion 确认（防 boot/online 弹窗风暴）。
         // processEntry 内部全 catch（失败 → 条目回 failed），不会 reject 中断队列。
+        if (!get().online || !get().entries.some(item => item.id === e.id && !item.privateAt && !item.deletedAt)) {
+          autoRetried.delete(e.id)
+          continue
+        }
         await get().processEntry(e.id, false)
+        if (get().entries.find(item => item.id === e.id)?.status === 'offline-pending') autoRetried.delete(e.id)
       }
     } finally {
       retrying = false
@@ -1786,7 +2101,7 @@ onOwnerChange((previous, next) => {
   const { capture } = state
   if (capture.recording) void state.stopRecording().catch(() => {})
   if (capture.parts.length || capture.title) {
-    unsavedCaptures.set(previous, { ...capture, saving: false, recording: false, finalized: '', interim: '' })
+    unsavedCaptures.set(previous, { ...capture, saving: false, recording: false, transcriptOnly: undefined, recordingMeeting: undefined, canPauseRecording: undefined, recordingPausedAt: undefined, recordingStartedAt: undefined, recordingBookmarks: undefined, recordingSessionId: undefined, finalized: '', interim: '' })
   }
   const restored = unsavedCaptures.get(next)
   unsavedCaptures.delete(next)

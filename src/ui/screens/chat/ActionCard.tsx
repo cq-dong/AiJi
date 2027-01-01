@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import {
   ArrowUpRight, BellPlus, Check, CircleAlert, FolderInput, ListPlus, Pencil, Replace, Trash2, Type, Undo2,
@@ -7,7 +7,8 @@ import {
 import { getCurrentOwner } from '@/app/currentOwner'
 import { useT } from '@/app/i18n/useT'
 import { useUiStore } from '@/app/store'
-import type { ChatMessage } from '@/domain/types'
+import { detailPath } from '@/domain/mediaEvidence'
+import type { ChatMessage, Entry, EntryAi } from '@/domain/types'
 import { Button, Spinner, cn } from '@/ui/components'
 import { dateKey } from '@/ui/screens/home/helpers'
 import './actionCard.css'
@@ -48,11 +49,13 @@ function dueText(iso: string | undefined, fallback: string) {
   return `${date.getMonth() + 1}/${date.getDate()} ${minute.slice(-5)}`
 }
 
-function noteMinute(note: Candidate) {
+type NoteTime = Pick<Candidate, 'createdAt' | 'updatedAt'>
+
+function noteMinute(note: NoteTime) {
   return localMinute(note.createdAt) || localMinute(note.updatedAt)
 }
 
-function NoteDate({ note }: { note: Candidate }) {
+function NoteDate({ note }: { note: NoteTime }) {
   const date = noteMinute(note)
   return date ? <time dateTime={date} className="tabular-nums">{date.replace('T', ' ')}</time> : null
 }
@@ -152,7 +155,7 @@ function NoteOption({ note, category, selected, busy, onSelect, showExcerpt }: {
   const navigate = useNavigate()
   const t = useT()
   const label = note.label || note.title || t('chat.entryFallback')
-  const open = () => navigate('/detail/' + encodeURIComponent(note.entryId))
+  const open = () => navigate(detailPath(note.entryId))
   const content = (
     <span className="min-w-0 flex-1">
       <span className="block text-[15px] font-semibold">{label}</span>
@@ -209,8 +212,9 @@ function useCategoryOptions() {
   }, [categories, owner])
 }
 
-function EntryProposal({ action, controls, selected, onSelect }: {
+function EntryProposal({ action, candidates, controls, selected, onSelect }: {
   action: Action
+  candidates: Candidate[]
   controls: Controls
   selected: string | null
   onSelect: (id: string) => void
@@ -221,13 +225,12 @@ function EntryProposal({ action, controls, selected, onSelect }: {
     ? t('chat.actionCard.distinct', { label, slug }) : label
   const source = (note: Candidate) =>
     note.fromCategoryLabel || options.find(c => c.slug === note.fromCategory)?.label || note.fromCategory
-  const { candidates } = action
   const op = action.op ?? 'changeCategory'
   const deleting = op === 'deleteEntry'
   const category = op === 'changeCategory'
   const append = op === 'appendText'
-  // 旧删除卡失败后可能从 ambiguous 退回到 pending，但仍有多个候选。
-  const ambiguous = action.status === 'ambiguous' || candidates.length > 1
+  // 即使失败后退回 pending，或过滤后只剩一条，也不能代替用户选中。
+  const ambiguous = action.status === 'ambiguous' || action.candidates.length > 1
   const target = ambiguous ? candidates.find(note => note.entryId === selected) : candidates[0]
   const proposed = category ? action.toCategoryLabel : action.text ?? ''
   const [draft, setDraft] = useState<{ value: string; create: boolean; slug?: string } | null>(null)
@@ -324,7 +327,71 @@ function EntryProposal({ action, controls, selected, onSelect }: {
   )
 }
 
-function Outcome({ action, selected, controls }: {
+function owned(item: { ownerId?: string }, owner = getCurrentOwner()) {
+  return !item.ownerId || item.ownerId === owner
+}
+
+function useActionNotes(action: Action | undefined) {
+  const entries = useUiStore(s => s.entries)
+  const owner = getCurrentOwner()
+  // 仅兼容首次载入前未分区、无版本信息的本机旧卡。已知删除或载入后缺失都不回显。
+  const uninitialized = useUiStore(s => !s.hydrated && !!s.conversation && !s.conversation.ownerId &&
+    !s.entries.length && !s.trashed.length && !s.privateEntries.length && !s.privateCount)
+  const deleted = action?.op === 'deleteEntry' && action.status === 'done' && action.appliedEntryId
+  const legacy = uninitialized && owner === 'local' && !deleted && !action?.undo?.deletedAt &&
+    !action?.candidates.some(c => c.aiVersion !== undefined)
+  const notes = useMemo(() => {
+    const visible = new Map<string, Entry>()
+    if (!action || action.op === 'createReminder') return visible
+    const ids = new Set(action.candidates.map(c => c.entryId))
+    if (action.appliedEntryId) ids.add(action.appliedEntryId)
+    for (const entry of entries) {
+      if (ids.has(entry.id) && !entry.privateAt && !entry.deletedAt && owned(entry, owner)) {
+        visible.set(entry.id, entry)
+        if (visible.size === ids.size) break
+      }
+    }
+    return visible
+  }, [entries, action, owner])
+  return { notes, legacy }
+}
+
+function liveTitle(entry: Entry, ai?: EntryAi) {
+  const current = ai?.entryId === entry.id && (!entry.aiId || entry.aiId === ai.id) ? ai : undefined
+  const title = entry.title?.trim() || current?.titleSuggestion?.trim() || current?.summary?.trim()
+  if (title) return title
+  for (const part of entry.parts) {
+    const text = (part.type === 'text' ? part.content : part.transcript)?.trim()
+    if (text) return text.slice(0, 36).replace(/[\uD800-\uDBFF]$/, '').split('\n')[0]
+  }
+}
+
+function ReminderOutcome({ action, msgId, legacy }: { action: Action; msgId: string; legacy: boolean }) {
+  const t = useT()
+  const reminder = useUiStore(s => s.reminders.find(r => r.id === msgId))
+  const label = reminder ? owned(reminder) && !reminder.entryId && reminder.label
+    : legacy && (action.reminderLabel || action.entryHint)
+  return (
+    <div role="status" className="flex items-center gap-2">
+      <Check aria-hidden size={17} className="text-catProject" />
+      <Link className="action-title" to="/reminders"
+        aria-label={label ? `${t('chat.actionCard.viewReminders')} · ${label}` : undefined}>
+        <span>{label || t('chat.actionCard.viewReminders')}
+          {label && ' · ' + dueText(reminder?.dueAt ?? action.reminderDueAt, t('chat.action.reminder.unknownTime'))}</span>
+        <ArrowUpRight aria-hidden size={15} />
+      </Link>
+    </div>
+  )
+}
+
+function supersededByEdit(undo: NonNullable<Action['undo']>, entry?: Entry, ai?: EntryAi) {
+  if (!entry || entry.updatedAt !== undo.updatedAt || entry.deletedAt !== undo.deletedAt) return true
+  // 重启后只加载普通记录的分析。回收站的分析版本由恢复事务复核。
+  if (undo.deletedAt && !ai) return false
+  return (ai?.version ?? 0) !== undo.aiVersion || ai?.id !== undo.analysisId
+}
+
+function Outcome({ action, selected, controls, notes, legacy }: ReturnType<typeof useActionNotes> & {
   action: Action
   selected: string | null
   controls: Controls
@@ -334,57 +401,58 @@ function Outcome({ action, selected, controls }: {
   const { status, candidates, entryHint, op } = action
   const { duplicates } = useCategoryOptions()
   const { busy, failure, submit } = controls
-  // An old receipt remains useful history. Stop offering undo after another edit.
-  const superseded = useUiStore(s => {
-    const undo = action.undo
-    const id = action.appliedEntryId
-    if (!s.hydrated || !undo || !id || status !== 'done') return false
-    const entry = (undo.deletedAt ? s.trashed : s.entries).find(e => e.id === id)
-    const ai = s.aiByEntry[id]
-    // Hydration loads analysis only for active notes. For trash, the transaction
-    // will verify the stored analysis again before restoring.
-    if (entry?.updatedAt !== undo.updatedAt) return true
-    if (undo.deletedAt && !ai) return false
-    return (ai?.version ?? 0) !== undo.aiVersion || ai?.id !== undo.analysisId
-  })
+  // 老回执可能没有 appliedEntryId。不能因为其余候选已失效就推断操作对象。
+  const id = action.appliedEntryId || selected || (candidates.length === 1 ? candidates[0].entryId : undefined)
+  const entry = id ? notes.get(id) : undefined
+  const aiByEntry = useUiStore(s => s.aiByEntry)
+  const ai = id ? aiByEntry[id] : undefined
+  const undo = status === 'done' && action.appliedEntryId ? action.undo : undefined
+  const trash = useUiStore(s => undo?.deletedAt ? s.trashed.find(e => e.id === id && owned(e) && !e.privateAt) : undefined)
   if (status === 'cancelled') return <p className="text-t2">{t('chat.action.cancelled')}</p>
   if (status === 'notFound' || status === 'pending' || status === 'ambiguous') {
+    if (!legacy) return <p className="text-t2">{t('chat.actionCard.unavailable')}</p>
     return <p className="text-t2">{t(op === 'deleteEntry' ? 'chat.action.delete.notFound' : 'chat.action.notFound', { hint: entryHint })}</p>
   }
 
-  // 老回执可能没有 appliedEntryId。仅在单候选时才能安全地回退到第一条。
-  const id = action.appliedEntryId || selected || (candidates.length === 1 ? candidates[0].entryId : undefined)
-  const note = candidates.find(c => c.entryId === id)
-  const label = note?.label || note?.title || entryHint || t('chat.entryFallback')
   if (status === 'stale') {
-    const links = id ? [{ entryId: id, label }] : candidates
+    const ids = id ? [id] : candidates.map(c => c.entryId)
     return (
       <>
         <p role="alert" className="flex items-start gap-2">
           <CircleAlert aria-hidden size={17} className="mt-0.5 text-t2" />
           {t('chat.actionCard.stale')}
         </p>
-        {links.map(link => (
-          <button type="button" className="action-link" key={link.entryId} disabled={busy}
-            onClick={() => navigate('/detail/' + encodeURIComponent(link.entryId))}>
-            {t('chat.actionCard.view')}《{link.label}》<ArrowUpRight aria-hidden size={15} />
-          </button>
-        ))}
+        {ids.map(key => {
+          const target = notes.get(key)
+          if (!target && !legacy) return null
+          return (
+            <button type="button" className="action-link" key={key} disabled={busy} onClick={() => navigate(detailPath(key))}>
+              {t('chat.actionCard.view')}{target && `《${liveTitle(target, aiByEntry[key]) || t('chat.entryFallback')}》`}
+              <ArrowUpRight aria-hidden size={15} />
+            </button>
+          )
+        })}
       </>
     )
   }
 
   const undone = status === 'undone'
   const Icon = undone ? Undo2 : Check
-  const reminder = op === 'createReminder'
-  const subject = reminder ? action.reminderLabel || entryHint : `《${label}》`
+  const note = legacy ? candidates.find(c => c.entryId === id) : undefined
+  const label = entry ? liveTitle(entry, ai) || t('chat.entryFallback')
+    : legacy ? note?.label || note?.title || entryHint : undefined
+  const date = entry ?? note
+  const editingBody = op === 'appendText' || op === 'replaceText'
+  const { text } = action
+  const highlight = !undone && editingBody && text?.trim() &&
+    entry?.parts.some(part => part.type === 'text' && part.content.includes(text)) ? text : undefined
+  const superseded = undo && !legacy && supersededByEdit(undo, undo.deletedAt ? trash : entry, ai)
   const result = undone ? t('chat.actionCard.undone')
-    : reminder ? dueText(action.reminderDueAt, t('chat.action.reminder.unknownTime'))
+    : op === 'renameEntry' ? t('chat.actionCard.renamed')
     : op === 'appendText' ? t('chat.actionCard.added')
     : op === 'replaceText' ? t('chat.actionCard.replaced')
     : null
   const destination = op === 'deleteEntry' ? t('chat.action.delete.bin')
-    : op === 'renameEntry' ? action.text
     : action.toCategorySlug && duplicates.has(categoryKey(action.toCategoryLabel))
       ? t('chat.actionCard.distinct', { label: action.toCategoryLabel, slug: action.toCategorySlug })
       : action.toCategoryLabel
@@ -393,16 +461,26 @@ function Outcome({ action, selected, controls }: {
       <div className="flex items-center gap-2" role="status">
         <Icon aria-hidden size={17} className={undone ? 'text-t2' : 'text-catProject'} />
         <div className="min-w-0 flex-1">
-          <p>{subject}{result ? ` · ${result}` : destination && ` → 「${destination}」`}</p>
-          {note && <div className="text-[12px] text-t2"><NoteDate note={note} /></div>}
-          {!undone && (op === 'appendText' || op === 'replaceText') && (
+          {label ? (
+            <p>
+              {entry ? (
+                <Link className="action-title" to={detailPath(entry.id)} state={highlight ? { highlight } : undefined}
+                  aria-label={`${t('chat.actionCard.view')} · ${label}`}>
+                  <span>{label}</span><ArrowUpRight aria-hidden size={15} />
+                </Link>
+              ) : `《${label}》`}
+              {result ? ` · ${result}` : destination && ` → 「${destination}」`}
+            </p>
+          ) : <p className="text-t2">{t(trash ? 'chat.actionCard.trashed' : 'chat.actionCard.unavailable')}</p>}
+          {date && <div className="text-[12px] text-t2"><NoteDate note={date} /></div>}
+          {(highlight || (note && !undone && editingBody)) && (
             <p className="action-excerpt">
               <span className="whitespace-pre-wrap">{op === 'replaceText' && action.oldText && `${action.oldText} → `}{action.text}</span>
             </p>
           )}
         </div>
-        {superseded && <small className="text-t2">{t('chat.actionCard.superseded')}</small>}
-        {status === 'done' && action.undo && !superseded && (
+        {superseded && entry && <small className="text-t2">{t('chat.actionCard.superseded')}</small>}
+        {undo && !superseded && (
           <button type="button" className="action-link" disabled={busy} onClick={() => submit('undo')}>
             {busy ? <Spinner size={15} /> : <Undo2 aria-hidden size={15} />}{t('chat.actionCard.undo')}
           </button>
@@ -420,12 +498,17 @@ export function ActionCard({ msg, fresh }: { msg: ChatMessage; fresh: boolean })
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const [failure, setFailure] = useState<Failure | null>(null)
+  const { notes, legacy } = useActionNotes(msg.action)
+  const owner = useUiStore(s => s.conversation?.ownerId)
   if (!msg.action) return null
+  if (owner && owner !== getCurrentOwner()) return null
   // 会话或卡片已被移除时，存储层只能抛出冲突，无法持久化 stale。
   const action = failure === 'chat.actionCard.stale' ? { ...msg.action, status: 'stale' as const } : msg.action
   const pending = action.status === 'pending' || action.status === 'ambiguous'
   const reminder = action.op === 'createReminder'
-  const interactive = pending && (reminder || !!action.candidates.length)
+  const candidates = pending && !reminder && !legacy
+    ? action.candidates.filter(c => notes.has(c.entryId)) : action.candidates
+  const interactive = pending && (reminder || !!candidates.length)
 
   async function submit(choice: Choice) {
     if (locked.current) return
@@ -460,17 +543,21 @@ export function ActionCard({ msg, fresh }: { msg: ChatMessage; fresh: boolean })
       aria-busy={busy}
       onChangeCapture={() => setFailure(null)}
       onClickCapture={e => {
-        if (!(e.target instanceof Element) || !e.target.closest('button')) return
-        if (e.detail > 1 || locked.current) e.stopPropagation()
-        else if (interactive) setFailure(null)
+        if (!(e.target instanceof Element) || !e.target.closest('button, a')) return
+        if (e.detail > 1 || locked.current) {
+          e.preventDefault()
+          e.stopPropagation()
+        } else if (interactive) setFailure(null)
       }}
       onKeyDownCapture={e => {
-        if (e.repeat && (e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLButtonElement) e.preventDefault()
+        if (e.repeat && (e.key === 'Enter' || e.key === ' ') && e.target instanceof Element && e.target.closest('button, a')) e.preventDefault()
       }}
     >
-      {!interactive ? <Outcome action={action} selected={selected} controls={controls} />
+      {reminder && action.status === 'done' ? <ReminderOutcome action={action} msgId={msg.id} legacy={legacy} />
+        : !interactive ? <Outcome action={action} selected={selected} controls={controls} notes={notes} legacy={legacy} />
         : reminder ? <ReminderProposal action={action} controls={controls} />
-        : <EntryProposal action={action} controls={controls} selected={selected} onSelect={setSelected} />}
+        : <EntryProposal action={action} candidates={candidates}
+            controls={controls} selected={selected} onSelect={setSelected} />}
     </motion.div>
   )
 }

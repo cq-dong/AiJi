@@ -32,6 +32,9 @@ export const detail = {
   'detail.mediaImages': 'Image content',
   'detail.mediaVideos': 'Video content',
   // AiPanel: ProcessingBody
+  'detail.savedWaiting': 'Saved · AI pending',
+  'detail.waitQuota': 'Your original is saved on this device. Try again when your built-in quota resets.',
+  'detail.waitOnline': 'Your original is saved on this device. Processing resumes when you reconnect.',
   'detail.aiProcessing': 'AI processing…',
   'detail.processingHint': 'Categorizing · transcribed',
   'detail.processingHint2': 'Category / tags / facets emerge via AI',

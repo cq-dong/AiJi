@@ -195,3 +195,15 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Keep localized lens names intact and preserve the tap target on narrow phones. */
+.category-map .folio-tabs { overflow-x: auto; scrollbar-width: none; }
+.category-map .folio-tab { white-space: nowrap; padding: 0 5px; min-width: 44px; }
+.category-map .folio-tab.is-active::after { inset-inline: 4px; }
+.category-map .folio-screen-sub { flex-wrap: wrap; overflow-wrap: normal; }
+@media (max-width: 360px) {
+  .category-map .folio-tab { font-size: 12px; padding-inline: 2px; }
+  .category-map .folio-screen-head { gap: 8px; }
+  .category-map .folio-screen-title { font-size: 21px; }
+  .category-map .folio-head-action { padding-inline: 8px; }
+}

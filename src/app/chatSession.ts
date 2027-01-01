@@ -15,6 +15,7 @@ const active = new Map<string, ChatRun>()
 const removed = new Set<string>()
 let navigation = 0
 
+export function currentChatView() { return navigation }
 export function changeChatView() { return ++navigation }
 export function sameChatView(token: number) { return token === navigation }
 export function chatExists(id: string, revision: number) {

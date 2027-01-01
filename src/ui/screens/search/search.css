@@ -1,0 +1,28 @@
+.search-page {
+  overflow-wrap: anywhere;
+  padding-bottom: max(24px, var(--safe-ime, 0px));
+}
+
+.search-page button:focus-visible {
+  outline: 2px solid rgb(var(--c-pri));
+  outline-offset: -2px;
+}
+
+/* AppShell reserves the end of the list. Also keep focused controls clear of its FAB. */
+.search-page :is(button, input) {
+  scroll-margin-bottom: max(calc(140px + var(--safe-bottom, 0px)), var(--safe-ime, 0px));
+}
+
+/* When the keyboard shrinks the viewport the FAB can reach the second row. */
+@media (max-height: 360px) {
+  .search-focus-actions,
+  .search-result-info {
+    padding-inline-end: 64px;
+    column-gap: 4px;
+  }
+
+  .search-focus-actions button:last-child svg,
+  .search-result-info button svg {
+    display: none;
+  }
+}

@@ -1,26 +1,29 @@
 import { useDeferredValue, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Clock, SlidersHorizontal } from 'lucide-react'
+import { Clock, ListChecks, SlidersHorizontal } from 'lucide-react'
 import { cn, EmptyState, Skeleton } from '@/ui/components'
 import { useUiStore } from '@/app/store'
-import { getCurrentOwner } from '@/app/currentOwner'
+import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
+import { FOCUS_LIMIT } from '@/app/focusChat'
 import { detailPath } from '@/domain/mediaEvidence'
 import type { MediaAnchor } from '@/domain/types'
 import { useT } from '@/app/i18n/useT'
 import { SearchBar } from './SearchBar'
+import { FocusBar } from './FocusBar'
 import { SearchResultCard } from './SearchResultCard'
 import { useRecentSearches } from './useRecentSearches'
 import {
   EMPTY_FILTERS,
   filterResults,
   MODALITY_CHIPS,
-  moodChipsFrom,
+  searchFacets,
   QUICK_DATE_CHIPS,
   buildSearchIndex,
   searchPattern,
   type SearchFilters,
   type SearchResult,
 } from './helpers'
+import './search.css'
 
 function DocIcon() {
   return (
@@ -71,8 +74,8 @@ function EmptySearch({
               onClick={() => onPick(r)}
               className="flex min-h-10 cursor-pointer items-center gap-1.5 rounded-chip border border-brd/80 bg-card px-3.5 text-[12px] font-medium text-t2 shadow-sm transition-all duration-base ease-out hover:border-pri/30 hover:text-pri active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card"
             >
-              <Clock size={12} strokeWidth={2.2} className="text-t3" />
-              {r}
+              <Clock size={12} strokeWidth={2.2} className="shrink-0 text-t3" />
+              <span className="line-clamp-2">{r}</span>
             </button>
           ))}
         </div>
@@ -157,11 +160,13 @@ interface SearchVisit {
   scrollTop: number
 }
 
-function Results({ results, now, query, restored, onOpen }: {
+function Results({ results, now, query, restored, onOpen, selectedIds, onToggle }: {
   results: SearchResult[]
   now: Date
   query: string
   restored?: SearchVisit
+  selectedIds: string[] | null
+  onToggle: (id: string) => void
   onOpen: (result: SearchResult, visibleCount: number, scrollTop: number, media?: MediaAnchor) => void
 }) {
   const t = useT()
@@ -187,7 +192,11 @@ function Results({ results, now, query, restored, onOpen }: {
           {...r}
           now={now}
           query={query}
-          onClick={media => onOpen(r, limit, listRef.current?.closest('main')?.scrollTop ?? 0, media)}
+          selected={selectedIds?.includes(r.entry.id)}
+          disabled={selectedIds?.length === FOCUS_LIMIT && !selectedIds.includes(r.entry.id)}
+          onClick={media => selectedIds
+            ? onToggle(r.entry.id)
+            : onOpen(r, limit, listRef.current?.closest('main')?.scrollTop ?? 0, media)}
         />
       ))}
       {limit < results.length && (
@@ -209,6 +218,12 @@ function Results({ results, now, query, restored, onOpen }: {
 }
 
 export default function Search() {
+  // Drop query, selection and any open review sheet synchronously on account changes.
+  const revision = useUiStore(() => getOwnerRevision())
+  return <SearchSession key={revision} />
+}
+
+function SearchSession() {
   const navigate = useNavigate()
   const location = useLocation()
   const t = useT()
@@ -219,6 +234,7 @@ export default function Search() {
   const [query, setQuery] = useState(restored?.query ?? '')
   const [filters, setFilters] = useState<SearchFilters>(restored?.filters ?? EMPTY_FILTERS)
   const [filtersOpen, setFiltersOpen] = useState(restored?.filtersOpen ?? false)
+  const [selectedIds, setSelectedIds] = useState<string[] | null>(null)
   const filterPanelId = useId()
   const { recents, addRecent, clearRecents } = useRecentSearches()
 
@@ -226,27 +242,40 @@ export default function Search() {
   const hasQuery = keyword.length > 0
 
   const entries = useUiStore((s) => s.entries)
-  const categories = useUiStore((s) => s.categories)
-  const tags = useUiStore((s) => s.tags)
+  const allCategories = useUiStore((s) => s.categories)
+  const allTags = useUiStore((s) => s.tags)
   const aiByEntry = useUiStore((s) => s.aiByEntry)
+
+  const { index, catChips, tagChips, moodChips } = useMemo(() => {
+    const owner = getCurrentOwner()
+    const owned = (item: { ownerId?: string }) => !item.ownerId || item.ownerId === owner
+    const categories = allCategories.filter(owned)
+    const tags = allTags.filter(owned)
+    const index = buildSearchIndex(entries, categories, tags, aiByEntry)
+    return { index, ...searchFacets(index, categories, tags) }
+  }, [entries, allCategories, allTags, aiByEntry])
+
+  // Resolve IDs against the full public index across searches. Drop unavailable IDs permanently.
+  const byId = useMemo(() => new Map(index.map(row => [row.entry.id, row])), [index])
+  const selected = selectedIds?.flatMap(id => byId.get(id) ?? [])
+  if (selected && selected.length !== selectedIds?.length) {
+    setSelectedIds(selected.map(row => row.entry.id))
+  }
+  const toggle = (id: string) => {
+    setSelectedIds(ids => {
+      if (!ids || !byId.has(id)) return ids
+      if (ids.includes(id)) return ids.filter(item => item !== id)
+      return ids.length < FOCUS_LIMIT ? [...ids, id] : ids
+    })
+  }
 
   const suggestions = useMemo(
     () => [...new Set([
-      ...categories.slice(0, 4).map((c) => c.label),
-      ...tags.slice(0, 2).map((tag) => tag.label),
+      ...catChips.slice(0, 4).map((c) => c.label),
+      ...tagChips.slice(0, 2).map((tag) => tag.label),
     ])],
-    [categories, tags],
+    [catChips, tagChips],
   )
-
-  const catChips = useMemo(
-    () => categories.map((c) => ({ slug: c.slug, label: c.label })),
-    [categories],
-  )
-  const tagChips = useMemo(
-    () => tags.map((t) => ({ slug: t.slug, label: t.label })),
-    [tags],
-  )
-  const moodChips = useMemo(() => moodChipsFrom(aiByEntry), [aiByEntry])
 
   const invalidDates = !!filters.dateFrom && !!filters.dateTo && filters.dateFrom > filters.dateTo
   const hasDate = filters.date !== 'all' &&
@@ -258,10 +287,6 @@ export default function Search() {
   const deferredQuery = useDeferredValue(keyword)
   const searchPending = deferredQuery !== keyword
 
-  const index = useMemo(
-    () => buildSearchIndex(entries, categories, tags, aiByEntry),
-    [entries, categories, tags, aiByEntry],
-  )
   const matches = useMemo(() => {
     if (!deferredQuery) return index
     const pattern = searchPattern(deferredQuery)
@@ -315,7 +340,7 @@ export default function Search() {
   const dateChips = QUICK_DATE_CHIPS.map((c) => ({ slug: c.slug, label: t(c.label) }))
 
   return (
-    <div className="px-4 pb-6 pt-4">
+    <div className="folio-page search-page px-4 pt-3">
       <div className="flex items-center gap-2">
         <SearchBar value={query} onChange={changeQuery} onSubmit={() => addRecent(keyword)} />
         <button
@@ -333,6 +358,32 @@ export default function Search() {
           {filterCount > 0 && <span className="rounded-full bg-card px-1.5 py-0.5">{filterCount}</span>}
         </button>
       </div>
+
+      {selected && <FocusBar selected={selected} now={now} onChange={setSelectedIds} />}
+
+      {showResults && !searchPending && results.length > 0 && (
+        <div className="search-result-info mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[12px] text-t2">
+          <p role="status" className="font-medium tabular-nums">
+            {t('search.resultCount', { count: results.length })}
+          </p>
+          {selected ? (
+            <p role="status" className="text-t2">
+              {selected.length === FOCUS_LIMIT
+                ? t('search.focus.limit', { limit: FOCUS_LIMIT })
+                : t('search.focus.hint')}
+            </p>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="flex min-h-11 items-center gap-1.5 text-[13px] font-medium text-pri active:opacity-70"
+            >
+              <ListChecks size={17} aria-hidden="true" />
+              {t('search.focus.enter')}
+            </button>
+          )}
+        </div>
+      )}
 
       <div id={filterPanelId} hidden={!filtersOpen}>
         <div className="mt-3 flex flex-col gap-2.5 rounded-card border border-brd bg-card/70 p-3">
@@ -405,7 +456,7 @@ export default function Search() {
         </div>
       </div>
 
-      <div className="mt-4 flex flex-col gap-3">
+      <div className="mt-2 flex flex-col gap-3">
         {!showResults && (
           <EmptySearch
             onPick={changeQuery}
@@ -434,19 +485,16 @@ export default function Search() {
 
         {showResults && results.length > 0 && (
           <div hidden={searchPending}>
-            <p role="status" className="text-[12px] font-medium tabular-nums text-t2">
-              {t('search.resultCount', { count: results.length })}
-            </p>
-            <div className="mt-3">
-              <Results
-                key={JSON.stringify([deferredQuery, filters])}
-                results={results}
-                now={now}
-                query={deferredQuery}
-                restored={restored}
-                onOpen={openResult}
-              />
-            </div>
+            <Results
+              key={JSON.stringify([deferredQuery, filters])}
+              results={results}
+              now={now}
+              query={deferredQuery}
+              restored={restored}
+              onOpen={openResult}
+              selectedIds={selectedIds}
+              onToggle={toggle}
+            />
           </div>
         )}
       </div>

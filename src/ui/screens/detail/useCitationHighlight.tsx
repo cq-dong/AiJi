@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { isPhotoPart } from '@/domain/mediaRef'
-import type { EntryPart } from '@/domain/types'
+import type { EntryPart, MeetingTurn } from '@/domain/types'
+import { detailText } from './helpers'
 
 export interface Citation {
   key: string
@@ -18,6 +19,31 @@ export function readCitation(key: string, search: string, highlight: unknown): C
   if (typeof highlight === 'string') return { key, excerpt: highlight }
 }
 
+type Range = { from: number; to: number; first: boolean }
+type TurnField = 'time' | 'name' | 'text'
+
+// Offsets refer to the stored transcript, including "[mm:ss] Name" prefixes
+// in the original language. Advance monotonically so repeated replies remain
+// distinguishable and also accept plain turns joined without speaker labels.
+function locateTurns(source: string, turns: MeetingTurn[], range: Range) {
+  const hits = new Map<number, Range & { field: TurnField }>()
+  let cursor = 0
+  for (let i = 0; i < turns.length && cursor < range.to; i++) {
+    const { text } = turns[i]
+    const prefix = source.slice(cursor, cursor + 64).match(/^\[\d+:\d\d\] [^\n]+?[：:] ?/)?.[0]
+    const start = prefix && source.startsWith(text, cursor + prefix.length)
+      ? cursor + prefix.length : source.indexOf(text, cursor)
+    if (start < 0) break
+    const end = start + text.length
+    if (end > range.from) {
+      const field = range.to > start ? 'text' : range.to <= cursor + 7 ? 'time' : 'name'
+      hits.set(i, { field, from: Math.max(0, range.from - start), to: range.to - start, first: range.first && !hits.size })
+    }
+    cursor = end + (source[end] === '\n' ? 1 : 0)
+  }
+  return hits
+}
+
 // Older citations can span nonempty parts separated by a newline. Only the
 // original strings supply rendered text, never the router state or separators.
 function findCitation(parts: EntryPart[], excerpt: string) {
@@ -27,24 +53,27 @@ function findCitation(parts: EntryPart[], excerpt: string) {
   ).trim()
   if (!core) return
 
-  const texts = parts.map((part) => part.type === 'text' ? part.content : part.transcript ?? '')
+  const texts = parts.map(detailText)
   const source = texts.filter(Boolean).join('\n')
   const needle = literal !== core && source.includes(literal) ? literal : core
   const start = source.indexOf(needle)
   if (start < 0) return
 
   const end = start + needle.length
-  const ranges = new Map<number, { from: number; to: number; first: boolean }>()
+  const ranges = new Map<number, Range & { turns?: ReturnType<typeof locateTurns> }>()
   let offset = 0
   for (let i = 0; i < texts.length && offset < end; i++) {
     const length = texts[i].length
     if (!length) continue
     if (offset + length > start) {
-      ranges.set(i, {
+      const range = {
         from: Math.max(0, start - offset),
         to: Math.min(length, end - offset),
         first: ranges.size === 0,
-      })
+      }
+      const part = parts[i]
+      const turns = part.type === 'audio' ? part.meeting?.turns : undefined
+      ranges.set(i, turns?.length ? { ...range, turns: locateTurns(texts[i], turns, range) } : range)
     }
     offset += length + 1
   }
@@ -108,19 +137,33 @@ export function useCitationHighlight(parts: EntryPart[] | undefined, citation: C
   }, [key, ranges, refs, group, article])
 
   if (!ranges && !refs) return
+  function marked(text: string, { from, to, first }: Range) {
+    return <>
+      {text.slice(0, from)}
+      <mark className="detail-citation" ref={first ? target : undefined}>{text.slice(from, to)}</mark>
+      {text.slice(to)}
+    </>
+  }
   return {
     group,
     missing: refs?.size === 0,
     clear: () => setCleared(key),
     renderText(text: string, index: number) {
       const range = ranges?.get(index)
-      if (!range) return text
-      const { from, to, first } = range
-      return <>
-        {text.slice(0, from)}
-        <mark className="detail-citation" ref={first ? target : undefined}>{text.slice(from, to)}</mark>
-        {text.slice(to)}
-      </>
+      return range ? marked(text, range) : text
+    },
+    meeting(index: number) {
+      const hits = ranges?.get(index)?.turns
+      const first = hits?.keys().next().value
+      if (!hits || first === undefined) return
+      return {
+        key, first,
+        render(turn: number, field: TurnField, value: string) {
+          const hit = hits.get(turn)
+          if (hit?.field !== field) return value
+          return marked(value, field === 'text' ? hit : { ...hit, from: 0, to: value.length })
+        },
+      }
     },
   }
 }

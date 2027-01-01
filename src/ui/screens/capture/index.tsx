@@ -1,7 +1,9 @@
 import { getCurrentLang } from '@/app/currentLang'
 import { getOwnerRevision } from '@/app/currentOwner'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { Link2, X } from 'lucide-react'
+import { visibleNote } from '@/app/focusChat'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Capacitor } from '@capacitor/core'
 import { useUiStore } from '@/app/store'
 import { useAccountStore } from '@/app/accountStore'
@@ -14,6 +16,7 @@ import { isPhotoPart, posterRefOf } from '@/domain/mediaRef'
 import type { PhotoItem } from '@/ui/folio'
 import { AutoGrowTextarea, CameraView, CaptureKeyframes, InterimBubble, NoMicPanel, Toast, VoiceBar } from './widgets'
 import { CaptureHeader, CaptureMeta, CaptureToolbar, PhotoToolbar } from './EditorControls'
+import { MeetingSheet } from './MeetingSheet'
 import { PartsFlow } from './PartsFlow'
 import { hasContent, usePartsEditor } from './usePartsEditor'
 import './capture.css'
@@ -79,6 +82,10 @@ export default function Capture() {
 
 function CaptureSession() {
   const navigate = useNavigate()
+  const fromReview = useLocation().state?.fromReview === true
+  const source = useUiStore(s => s.capture.reflectionOf
+    ? s.entries.find(e => e.id === s.capture.reflectionOf && visibleNote(e)) : undefined)
+  const leave = () => fromReview && window.history.state?.idx > 0 ? navigate(-1) : navigate('/')
   const parts = useUiStore((s) => s.capture.parts)
   const recording = useUiStore((s) => s.capture.recording)
   const saving = useUiStore((s) => s.capture.saving)
@@ -98,7 +105,9 @@ function CaptureSession() {
   const t = useT()
 
   const [view, setView] = useState<View>('compose')
-  const [elapsed, setElapsed] = useState(0)
+  const meetingsEnabled = import.meta.env.VITE_AIJI_MEETINGS !== 'off'
+  const [meetingOpen, setMeetingOpen] = useState(false)
+  const [retryMeeting, setRetryMeeting] = useState(false)
   const [openedAt] = useState(() => new Date())
   const resumedAt = useUiStore(s => s.drafts.find(d => d.id === s.capture.resumedDraftId)?.createdAt)
   const editor = usePartsEditor()
@@ -108,7 +117,7 @@ function CaptureSession() {
   const photos: PhotoItem[] = parts.flatMap((part, index) =>
     part.type === 'video' && isPhotoPart(part) ? [{ part, index }] : [])
   const count = parts.filter(hasContent).length
-  const newMedia = useRef<string | null>(null)
+  const [newMedia, setNewMedia] = useState<string>()
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({})
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const captureMainRef = useRef<HTMLElement>(null)
@@ -134,8 +143,8 @@ function CaptureSession() {
   const settings = useUiStore((s) => s.settings)
   const keySource = settings?.keySource ?? 'byok'
   const isGuest = !account || account.type === 'guest'
-  // builtin 且额度耗尽 → 采集入口降级（用户应切 byok 或等重置）。
-  const quotaBlocked = keySource === 'builtin' && quotaExhausted
+  // 额度仅影响 AI 服务和会议校验，本地采集与草稿始终可用。
+  const aiQuotaExhausted = keySource === 'builtin' && quotaExhausted
 
   // Task 16: session 过期信号——accountStore hydrate 时 refresh 失败置 sessionStale=true（网络
   // 抖动）或 sessionExpired=true（确定性失效）。两者都提示；expired 时设置页额度行显重登 CTA。
@@ -258,6 +267,17 @@ function CaptureSession() {
     mounted.current = true
     return () => {
       mounted.current = false
+      // Empty review sessions should not attach the next ordinary quick note.
+      // StrictMode remounts before this microtask.
+      const { capture } = useUiStore.getState()
+      if (capture.reflectionOf && !capture.recording && !capture.saving && !capture.resumedDraftId &&
+          !capture.parts.length && !capture.title) {
+        queueMicrotask(() => {
+          if (!mounted.current && useUiStore.getState().capture === capture) {
+            useUiStore.setState({ capture: { ...capture, reflectionOf: undefined } })
+          }
+        })
+      }
       if (navTimerRef.current !== null) window.clearTimeout(navTimerRef.current)
     }
   }, [])
@@ -274,13 +294,6 @@ function CaptureSession() {
       }
     }
   }, [])
-
-  // Count-up timer while voice-recording.
-  useEffect(() => {
-    if (!recording) { setElapsed(0); return }
-    const id = window.setInterval(() => setElapsed((e) => e + 1), 1000)
-    return () => window.clearInterval(id)
-  }, [recording])
 
   // NoMicPanel「改用文本」：面板卸载、Composer 挂载后再聚焦（wantFocusRef 延迟消费）。
   useEffect(() => {
@@ -324,10 +337,10 @@ function CaptureSession() {
     if (!scroller || view !== 'compose') return
     const active = editor.selectedIndex !== undefined
       ? scroller.querySelector<HTMLElement>('[data-selected]')
-      : newMedia.current && Array.from(scroller.querySelectorAll<HTMLElement>('[data-media-ref]'))
-          .find(node => node.dataset.mediaRef === newMedia.current)
+      : newMedia && Array.from(scroller.querySelectorAll<HTMLElement>('[data-media-ref]'))
+          .find(node => node.dataset.mediaRef === newMedia)
     if (!active) return
-    newMedia.current = null
+    setNewMedia(undefined)
     const reveal = () => {
       const box = scroller.getBoundingClientRect()
       const target = active.getBoundingClientRect()
@@ -342,13 +355,13 @@ function CaptureSession() {
     observer.observe(scroller)
     observer.observe(active)
     return () => observer.disconnect()
-  }, [editor.selectedIndex, editor.captioning, view, mediaUrls])
+  }, [editor.selectedIndex, editor.captioning, view, mediaUrls, newMedia])
 
   // Persist a media blob + add the part. Keeps a local object URL for live preview.
   const addMediaPart = (part: EntryPart, blob: Blob, posterBlob?: Blob) => {
     if (!mounted.current || part.type === 'text' || useUiStore.getState().capture.saving) return
     const url = URL.createObjectURL(blob)
-    newMedia.current = part.ref
+    setNewMedia(part.ref)
     setMediaUrls((m) => ({ ...m, [part.ref]: url }))
     editor.insertMedia(part, blob)
     // Q6 ②：视频 poster 帧随主 blob 一并落 OPFS（键 posterRefOf(ref)）——列表 MediaThumb
@@ -378,7 +391,7 @@ function CaptureSession() {
     setAcquiring(false)
   }
 
-  const handleVoice = async () => {
+  const beginVoice = async (meeting?: { speakerCount?: number }) => {
     if (!beginAcquiring()) return
     try {
       if (micDenied && Capacitor.isNativePlatform()) {
@@ -386,7 +399,11 @@ function CaptureSession() {
         if (!ok || !mounted.current) return
       }
       if (micDenied) allowMic()
-      await startRecording()
+      if (meeting) {
+        await startRecording({ meeting: true, ...meeting })
+        // A microphone retry must not silently switch to ordinary voice capture.
+        if (mounted.current) setRetryMeeting(useUiStore.getState().capture.micDenied)
+      } else await startRecording()
       if (!mounted.current) await stopRecording()
     } catch {
       if (mounted.current) void showCaptureFailureToast()
@@ -394,8 +411,13 @@ function CaptureSession() {
       endAcquiring()
     }
   }
+  const handleVoice = () => beginVoice()
   const handleStopVoice = () => {
-    void stopRecording().catch(() => showCaptureFailureToast())
+    void stopRecording().then(() => {
+      // The new clip may be several screens below the current paragraph.
+      const clip = useUiStore.getState().capture.parts.at(-1)
+      if (mounted.current && clip?.type === 'audio' && (clip.meeting || clip.bookmarks?.length)) setNewMedia(clip.ref)
+    }).catch(() => showCaptureFailureToast())
   }
 
   const openCamera = () => {
@@ -509,11 +531,11 @@ function CaptureSession() {
         navTimerRef.current = null
         // Allow the user to start another record while the toast is visible.
         const capture = useUiStore.getState().capture
-        if (!capture.parts.length && !capture.recording && !capture.title) navigate('/')
+        if (!capture.parts.length && !capture.recording && !capture.title) leave()
       }, 3500)
       return
     }
-    navigate('/')
+    leave()
   }
 
   const liveTranscript = (finalized + interim).trim()
@@ -573,7 +595,7 @@ function CaptureSession() {
       <CaptureKeyframes />
       {view === 'compose' && (
         <CaptureHeader saving={saving} disabled={busy || recording || count === 0 || micDenied}
-          onClose={() => navigate('/')} onSaveDraft={handleSaveDraft} onSave={handleSave} />
+          onClose={leave} onSaveDraft={handleSaveDraft} onSave={handleSave} />
       )}
 
       <main ref={captureMainRef} inert={busy} className="capture-main relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
@@ -584,19 +606,29 @@ function CaptureSession() {
           micDenied && !recording ? (
             <NoMicPanel
               onUseText={() => {
+                setRetryMeeting(false)
                 wantFocusRef.current = true
                 allowMic()
               }}
-              onRetry={handleVoice}
+              onRetry={retryMeeting ? () => setMeetingOpen(true) : handleVoice}
             />
           ) : (
             <article className="capture-flow">
               <CaptureMeta count={count} date={resumedAt ? new Date(resumedAt) : openedAt} location={location}
                 showDraft={!!resumedId && resumedId !== dismissedId} onDismiss={() => setDismissedId(resumedId)}
                 onClear={handleClear} canClear={!recording && !!(parts.length || title || resumedId)} />
-              {quotaBlocked && (
-                <p className="capture-quota-banner text-catPending">
-                  {t('capture.quotaExhausted')} {t('capture.quotaUseOwnKey')}
+              {source && <div className="flex min-h-11 items-center gap-2 text-[13px] text-pri">
+                <Link2 size={16} className="shrink-0" aria-hidden />
+                <span className="truncate">{t('review.link')} · {source.title?.trim() ||
+                  source.parts.find(p => p.type === 'text')?.content || t('review.originalLink')}</span>
+                {!recording && <button className="ml-auto grid size-11 shrink-0 place-items-center" type="button"
+                  aria-label={t('review.detach')} onClick={() => useUiStore.setState(s => ({
+                    capture: { ...s.capture, reflectionOf: undefined },
+                  }))}><X size={15} aria-hidden /></button>}
+              </div>}
+              {aiQuotaExhausted && (
+                <p className="capture-quota-banner text-t2">
+                  {t(!recording && parts.some(p => p.type !== 'text') ? 'capture.saveOriginals' : 'capture.keepOriginals')}
                 </p>
               )}
               <div className="capture-title font-print">
@@ -625,9 +657,23 @@ function CaptureSession() {
         )}
       </main>
 
+      {(toast || actionToast) && (
+        <div className={recording ? 'relative [&>div]:bottom-3' : 'contents'}>
+          {toast && <Toast message={toast} onDone={() => setToast(null)} />}
+          {actionToast && (
+            <ActionToast
+              message={actionToast.message}
+              actionLabel={actionToast.actionLabel}
+              onAction={actionToast.onAction}
+              onDone={() => setActionToast(null)}
+            />
+          )}
+        </div>
+      )}
+
       {view === 'compose' && (
         recording ? (
-          <VoiceBar elapsed={elapsed} onStop={handleStopVoice} />
+          <VoiceBar onStop={handleStopVoice} />
         ) : !micDenied && (
           <footer className={'capture-footer ' + (writing ? 'capture-footer--writing' : 'capture-footer--idle')}>
             {saveError && <p role="alert" className="text-[12px] text-catFail">{t('capture.saveFailed')}</p>}
@@ -642,7 +688,8 @@ function CaptureSession() {
               </div>
             ) : (
               <CaptureToolbar onText={handleAddText} onVoice={handleVoice} onCamera={openCamera}
-                onGallery={handleGallery} writing={writing} disabled={busy} quotaBlocked={quotaBlocked}
+                onMeeting={meetingsEnabled ? () => setMeetingOpen(true) : undefined}
+                onGallery={handleGallery} writing={writing} disabled={busy}
                 onUndo={() => { hideKeyboard(); editor.undo() }} canUndo={editor.history.length > 0}
                 onToggle={() => setStacked(!stacked)} stacked={stacked} canStack={photos.length > 1}
                 onHide={hideKeyboard} onRemoveText={writingIndex !== undefined && parts[writingIndex]?.type === 'text'
@@ -651,16 +698,14 @@ function CaptureSession() {
           </footer>
         )
       )}
-
-      {toast && <Toast message={toast} onDone={() => setToast(null)} />}
-      {actionToast && (
-        <ActionToast
-          message={actionToast.message}
-          actionLabel={actionToast.actionLabel}
-          onAction={actionToast.onAction}
-          onDone={() => setActionToast(null)}
-        />
-      )}
+      {meetingsEnabled && meetingOpen && <MeetingSheet
+        needsLogin={isGuest || sessionStale || sessionExpired} builtin={keySource === 'builtin'}
+        quotaBlocked={aiQuotaExhausted}
+        onClose={() => setMeetingOpen(false)}
+        onStart={options => {
+          setMeetingOpen(false)
+          void beginVoice(options)
+        }} />}
     </div>
   )
 }

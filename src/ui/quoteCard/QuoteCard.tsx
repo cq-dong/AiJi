@@ -1,35 +1,43 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, Copy, Download, PenLine, Share2, X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Copy, Download, PenLine, Share2, X } from 'lucide-react'
 import type { Entry } from '@/domain/types'
 import type { I18nKey } from '@/app/i18n'
 import { useT } from '@/app/i18n/useT'
 import { canShareQuote, saveQuote, shareQuote } from '@/adapters/quoteImage'
 import { Button, Spinner, useBackDismiss } from '@/ui/components'
 import { useDialogFocus } from '@/ui/components/useDialogFocus'
-import { dateLine, excerpts, MAX_LENGTH } from './content'
-import { unitsOf } from './quoteLayout'
-import { renderQuote, themes, type CardArt, type Theme } from './render'
+import { dateLine, fragments, joinSelected } from './content'
+import { QuoteEditor, type Draft, type EditMode } from './QuoteEditor'
+import { prepareQuote, themes, type CardArt, type Theme } from './render'
 import './quote.css'
 
 interface Preview {
   art: CardArt
   file: File
   url: string
+  page: number
+  count: number
+  long: boolean
+  label: string
 }
 
-function usePreview(art: CardArt) {
+function usePreview(art: CardArt, page: number) {
   const [preview, setPreview] = useState<Preview>()
   const [failure, setFailure] = useState<{ art: CardArt; key: I18nKey }>()
   const [attempt, retry] = useState(0)
+  const job = useRef<{ art: CardArt; request: ReturnType<typeof prepareQuote> } | undefined>(undefined)
   useEffect(() => {
     if (!art.text) return
     let cancelled = false
     let url: string | undefined
-    void renderQuote(art).then(file => {
+    if (job.current?.art !== art) job.current = { art, request: prepareQuote(art) }
+    void job.current.request.then(async layout => {
       if (cancelled) return
-      url = URL.createObjectURL(file)
-      setPreview({ file, url, art })
+      const rendered = await layout.render(page)
+      if (cancelled) return
+      url = URL.createObjectURL(rendered.file)
+      setPreview({ ...rendered, url, art, page, count: layout.count })
     }).catch(err => {
       if (!cancelled) setFailure({ art, key: err instanceof RangeError ? 'quote.tooTall' : 'quote.failedRender' })
     })
@@ -37,75 +45,26 @@ function usePreview(art: CardArt) {
       cancelled = true
       if (url) URL.revokeObjectURL(url)
     }
-  }, [art, attempt])
+  }, [art, attempt, page])
   // Disable stale exports immediately, before any effect or PNG encoding completes.
   return {
-    preview: preview?.art === art ? preview : undefined,
+    preview: preview?.art === art && preview.page === page ? preview : undefined,
     error: failure?.art === art ? failure.key : undefined,
-    retry: () => { setFailure(undefined); retry(n => n + 1) },
+    retry: () => { job.current = undefined; setFailure(undefined); retry(n => n + 1) },
   }
 }
 
-function Editor({ value, choices, onDone, onCancel }: {
-  value: string
-  choices: string[]
-  onDone: (text: string) => void
-  onCancel: () => void
-}) {
-  const t = useT()
-  const [draft, setDraft] = useState(value)
-  const [limit, setLimit] = useState(50)
-  const editor = useRef<HTMLDivElement>(null)
-  const length = unitsOf(draft).length
-  const valid = Boolean(draft.trim()) && length <= MAX_LENGTH
-  return (
-    <>
-      <div className="quote-top">
-        <button type="button" onClick={onCancel} className="h-11 px-2 text-t2">{t('common.cancel')}</button>
-        <h2 id="quote-title">{t('quote.edit')}</h2>
-        <button type="button" onClick={() => onDone(draft.trim())} disabled={!valid} className="h-11 px-2 font-semibold text-pri disabled:opacity-40">
-          {t('common.done')}
-        </button>
-      </div>
-      <div ref={editor} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-6">
-        <textarea
-          maxLength={4096}
-          aria-label={t('quote.edit')}
-          placeholder={t('quote.placeholder')}
-          value={draft}
-          onChange={event => setDraft(event.target.value)}
-          rows={4}
-          className="mt-3 w-full resize-none rounded-card border border-brd bg-card p-4 text-base leading-relaxed text-ink outline-pri"
-        />
-        <div className="mt-1 flex items-center justify-between gap-2 px-1 text-[12px] text-t2">
-          <p>{t('quote.hint')}</p>
-          <span className={length > MAX_LENGTH ? 'text-catFail' : ''}>{length}/{MAX_LENGTH}</span>
-        </div>
-        {choices.length > 0 && <>
-          <h3 className="mb-2 mt-7 font-semibold">{t('quote.choose')}</h3>
-          {choices.slice(0, limit).map((sentence, i) => (
-            <button key={i} type="button" aria-pressed={draft === sentence} onClick={() => {
-              setDraft(sentence)
-              if (editor.current) editor.current.scrollTop = 0
-            }}
-              className="flex w-full items-center justify-between gap-3 border-b border-brd py-4 text-left text-[15px] leading-relaxed text-t2 aria-pressed:text-pri">
-              <span className="break-words [overflow-wrap:anywhere]">{sentence}</span>
-              {draft === sentence && <Check className="shrink-0" size={18} />}
-            </button>
-          ))}
-          {choices.length > limit && <Button variant="ghost" onClick={() => setLimit(limit + 50)}>{t('home.loadMore')}</Button>}
-        </>}
-      </div>
-    </>
-  )
-}
-
-export default function QuoteCard({ entry, onClose }: { entry: Pick<Entry, 'createdAt' | 'parts' | 'title'>; onClose: () => void }) {
+export default function QuoteCard({ entry, fullText, onClose }: { entry: Pick<Entry, 'createdAt' | 'parts' | 'title'>; fullText?: boolean; onClose: () => void }) {
   const t = useT()
   // Freeze the candidates for this edit, even if a transcription arrives in the background.
-  const [choices] = useState(() => excerpts(entry))
-  const [text, setText] = useState(choices[0] ?? '')
-  const [editing, setEditing] = useState(!text)
+  const [pieces] = useState(() => fragments(entry))
+  const [draft, setDraft] = useState<Draft>(() => {
+    const selection = fullText ? new Set(pieces.keys()) : new Set(pieces.length ? [0] : [])
+    return { selection, text: joinSelected(pieces, selection) }
+  })
+  const { text } = draft
+  const [editing, setEditing] = useState<EditMode | null>(text ? null : 'edit')
+  const [page, setPage] = useState(0)
   const [theme, setTheme] = useState<Theme>('sail')
   const [showDate, setShowDate] = useState(true)
   const [signature, setSignature] = useState(true)
@@ -113,10 +72,10 @@ export default function QuoteCard({ entry, onClose }: { entry: Pick<Entry, 'crea
   const [notice, setNotice] = useState<{ key: I18nKey; file: File }>()
   const art = useMemo(() => ({ text, theme, date: showDate ? dateLine(entry.createdAt) : '', signature }),
     [text, theme, showDate, entry.createdAt, signature])
-  const { preview, error, retry } = usePreview(art)
+  const { preview, error, retry } = usePreview(art, page)
   const close = () => {
     if (editing && text) {
-      setEditing(false)
+      setEditing(null)
       return false // Android should keep the back handler for the preview.
     }
     onClose()
@@ -128,7 +87,7 @@ export default function QuoteCard({ entry, onClose }: { entry: Pick<Entry, 'crea
   useEffect(() => {
     if (previousMode.current === editing) return
     previousMode.current = editing
-    const target = editing ? dialog.current?.querySelector('textarea') : edit.current
+    const target = editing === 'edit' ? dialog.current?.querySelector('textarea') : editing ? dialog.current : edit.current
     target?.focus({ preventScroll: true })
   }, [editing, dialog])
 
@@ -170,37 +129,53 @@ export default function QuoteCard({ entry, onClose }: { entry: Pick<Entry, 'crea
       className="quote-dialog fixed inset-0 z-50 flex justify-center bg-ink/25 text-ink backdrop-blur-sm">
       <div className="quote-panel flex min-h-0 w-full max-w-[480px] flex-col bg-page">
         {editing ? (
-          <Editor choices={choices} value={text} onCancel={close} onDone={value => { setText(value); setEditing(false) }} />
+          <QuoteEditor pieces={pieces} initial={draft} mode={editing} onCancel={close}
+            onDone={value => { setDraft(value); setPage(0); setEditing(null) }} />
         ) : <>
           <div className="quote-top">
             <button type="button" className="grid size-11 place-items-center rounded-full hover:bg-brd" aria-label={t('common.close')} onClick={close}>
               <X size={21} />
             </button>
             <h2 id="quote-title">{t('quote.open')}</h2>
-            <button type="button" ref={edit} className="flex min-h-11 items-center gap-1 whitespace-nowrap px-2 text-[14px] font-medium text-pri" onClick={() => setEditing(true)}>
+            <button type="button" ref={edit} disabled={busy} className="flex min-h-11 items-center gap-1 whitespace-nowrap px-2 text-[14px] font-medium text-pri" onClick={() => setEditing('edit')}>
               <PenLine size={16} />{t('quote.edit')}
             </button>
           </div>
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
-            <div className="quote-stage">
+            <div className="quote-stage" key={page} data-long={preview?.long || undefined}>
               {preview ? (
-                <button type="button" className="quote-sheet" aria-label={t('quote.preview')} onClick={() => setEditing(true)}>
-                  <img key={preview.url} src={preview.url} alt={text} draggable={false} />
+                <button type="button" className="quote-sheet" disabled={busy} aria-label={t('quote.preview')} onClick={() => setEditing('edit')}>
+                  <img key={preview.url} src={preview.url} alt={preview.label} draggable={false} />
                 </button>
               ) : error ? (
                 <div role="alert" className="max-w-[280px] text-center text-sm text-t2">
                   <p>{t(error)}</p>
-                  <Button className="mt-4" variant="secondary" onClick={error === 'quote.tooTall' ? () => setEditing(true) : retry}>
+                  <Button className="mt-4" variant="secondary" onClick={error === 'quote.tooTall' ? () => setEditing('edit') : retry}>
                     {t(error === 'quote.tooTall' ? 'quote.edit' : 'quote.retry')}
                   </Button>
                 </div>
               ) : <Spinner size={26} />}
               {notice && notice.file === preview?.file && <p role="status" className="absolute bottom-5 rounded-full bg-ink px-4 py-2 text-sm text-card shadow-pop">{t(notice.key)}</p>}
             </div>
-            <fieldset disabled={busy} className="rounded-t-[26px] border-t border-brd bg-card px-5 pt-5">
+            {preview && preview.count > 1 && (
+              <div className="quote-pager">
+                <button type="button" aria-label={t('quote.previous')} disabled={busy || !page} onClick={() => setPage(page - 1)}><ChevronLeft size={19} /></button>
+                <span aria-live="polite">{t('quote.page', { page: page + 1, count: preview.count })}</span>
+                <button type="button" aria-label={t('quote.next')} disabled={busy || page + 1 === preview.count} onClick={() => setPage(page + 1)}><ChevronRight size={19} /></button>
+              </div>
+            )}
+            <fieldset disabled={busy} className="rounded-t-[24px] border-t border-brd bg-card px-5 pb-1">
+              {!!pieces.length && <div className="quote-toolbar quote-source">
+                <span>{draft.selection ? t('quote.selected', { n: draft.selection.size }) : t('quote.custom')}</span>
+                <button type="button" aria-pressed={draft.selection?.size === pieces.length}
+                  disabled={draft.selection?.size === pieces.length || draft.selection === null}
+                  onClick={() => { setPage(0); setDraft({ selection: new Set(pieces.keys()), text: joinSelected(pieces) }) }}>{t('quote.full')}</button>
+                <button type="button" onClick={() => setEditing('pick')}>{t('quote.choose')}<ChevronRight size={15} /></button>
+              </div>}
+              {!pieces.length && <div className="h-5" />}
               <div role="group" aria-label={t('quote.themes')} className="grid grid-cols-4 gap-3">
                 {themes.map(item => (
-                  <button key={item} type="button" aria-pressed={theme === item} className="quote-swatch" onClick={() => setTheme(item)}>
+                  <button key={item} type="button" aria-pressed={theme === item} className="quote-swatch" onClick={() => { setPage(0); setTheme(item) }}>
                     <span aria-hidden data-theme={item} />
                     {t(`quote.${item}`)}
                   </button>
@@ -220,11 +195,11 @@ export default function QuoteCard({ entry, onClose }: { entry: Pick<Entry, 'crea
             {(shareable || copyable) && <Button size="lg" variant="secondary" className="flex-1 px-1" disabled={!preview || busy}
               onClick={() => void deliver(shareable ? 'save' : 'copy')}>
               {shareable ? <Download size={18} /> : <Copy size={18} />}
-              {t(shareable ? 'quote.save' : 'quote.copy')}
+              {t(shareable ? preview && preview.count > 1 ? 'quote.savePage' : 'quote.save' : 'quote.copy')}
             </Button>}
             <Button size="lg" className="flex-1 px-1" disabled={!preview || busy} onClick={() => void deliver(shareable ? 'share' : 'save')}>
               {shareable ? <Share2 size={18} /> : <Download size={18} />}
-              {t(shareable ? 'quote.share' : 'quote.save')}
+              {t(preview && preview.count > 1 ? shareable ? 'quote.sharePage' : 'quote.savePage' : shareable ? 'quote.share' : 'quote.save')}
             </Button>
           </div>
         </>}

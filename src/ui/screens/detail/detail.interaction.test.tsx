@@ -7,6 +7,8 @@ import type { Entry, EntryAi } from '@/domain/types'
 const mocks = vi.hoisted(() => ({
   ui: {} as UiState,
   navigate: vi.fn(),
+  startFocusChat: vi.fn(),
+  sendMessage: vi.fn(),
   location: { key: 'initial', state: null } as { key: string; state: unknown; search?: string },
   processEntry: vi.fn(),
   updateEntry: vi.fn(),
@@ -92,6 +94,7 @@ describe('detail interactions preserve pending work', () => {
     mocks.ownerRevision = 0
     mocks.ownerId = 'local'
     sessionStorage.clear()
+    mocks.startFocusChat.mockReturnValue(true)
     mocks.processEntry.mockImplementation(() => new Promise<void>(() => {}))
     mocks.updateEntry.mockImplementation(() => new Promise<void>(() => {}))
     mocks.getEntryAi.mockResolvedValue(undefined)
@@ -105,6 +108,7 @@ describe('detail interactions preserve pending work', () => {
     }
     mocks.ui = {
       entries: [entry], aiByEntry: { e: ai }, categories: [], tags: [], reminders: [], hydrated: true,
+      startFocusChat: mocks.startFocusChat, sendMessage: mocks.sendMessage,
       processEntry: mocks.processEntry, updateEntry: mocks.updateEntry,
       updateEntryAi: mocks.updateEntryAi, trashEntry: mocks.trashEntry,
     } as unknown as UiState
@@ -128,6 +132,86 @@ describe('detail interactions preserve pending work', () => {
   const first = { type: 'video', durationSec: 0, width: 800, height: 1000, ref: 'private-left' } as const
   const second = { ...first, ref: '图+片 %2F#&"]', caption: 'right', mime: 'image/jpeg' }
   const body = { type: 'text', content: 'Middle' } as const
+
+  describe('related entries and focused questions', () => {
+    function addRelated(id: string) {
+      const facets = { project: '星河' }
+      mocks.ui.aiByEntry.e.facets = facets
+      mocks.ui.entries.push({ ...mocks.ui.entries[0], id, title: '样片 ' + id })
+      mocks.ui.aiByEntry[id] = { ...mocks.ui.aiByEntry.e, id: 'ai-' + id, entryId: id, facets }
+    }
+
+    it('offers a single-note question even without matches and only leaves on success', async () => {
+      mocks.startFocusChat.mockReturnValueOnce(false)
+      await render()
+      expect(container.querySelector('.detail-related')).toBeNull()
+      const ask = button('detail.askThis')
+      expect(ask.closest('.detail-toolbar')).not.toBeNull()
+      await click(ask)
+      expect(mocks.startFocusChat).toHaveBeenCalledWith(['e'])
+      expect(mocks.navigate).not.toHaveBeenCalled()
+      await click(ask)
+      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith('/chat')
+      expect(mocks.sendMessage).not.toHaveBeenCalled()
+    })
+
+    it('opens the selected detail or focuses only that pair in current-first order', async () => {
+      addRelated('one')
+      addRelated('two/#')
+      await render()
+      const rows = container.querySelectorAll('.detail-related li')
+      expect(rows).toHaveLength(2)
+      expect(rows[1].textContent).toContain('detail.related.project')
+      await click(rows[1].querySelector('.detail-related__note')!)
+      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith('/detail/two%2F%23', { state: { fromRelated: true } })
+      expect(mocks.startFocusChat).not.toHaveBeenCalled()
+      mocks.navigate.mockClear()
+      mocks.startFocusChat.mockReturnValueOnce(false)
+      const compare = rows[1].querySelector('.detail-read')!
+      expect(compare.textContent).toBe('detail.askBoth')
+      await click(compare)
+      expect(mocks.navigate).not.toHaveBeenCalled()
+      await click(compare)
+      expect(mocks.startFocusChat).toHaveBeenLastCalledWith(['e', 'two/#'])
+      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith('/chat')
+      expect(mocks.sendMessage).not.toHaveBeenCalled()
+    })
+
+    it('ignores stale controls after a sync or owner change with the same ids', async () => {
+      addRelated('other')
+      await render()
+      mocks.ui.entries[1].privateAt = mocks.ui.entries[1].updatedAt
+      await click(container.querySelector('.detail-related__note')!)
+      expect(mocks.navigate).not.toHaveBeenCalled()
+      mocks.ownerId = 'other'
+      mocks.ownerRevision++
+      await click(button('detail.askBoth'))
+      await click(button('detail.askThis'))
+      expect(mocks.startFocusChat).not.toHaveBeenCalled()
+      expect(mocks.navigate).not.toHaveBeenCalled()
+    })
+
+    it('does not offer either action when reading an unlocked private note', async () => {
+      addRelated('other')
+      const [entry, other] = mocks.ui.entries
+      mocks.ui.privateUnlocked = true
+      mocks.ui.privateEntries = [{ ...entry, privateAt: entry.updatedAt }]
+      mocks.ui.entries = [other]
+      await render()
+      expect(container.querySelector('.detail-original')).not.toBeNull()
+      expect(container.querySelector('.detail-ask, .detail-related')).toBeNull()
+    })
+
+    it.each([{ deletedAt: '2026-12-01' }, { privateAt: '2026-12-01' }, { ownerId: 'other' }])(
+      'hides an invalid public source %o',
+      async fields => {
+        addRelated('other')
+        Object.assign(mocks.ui.entries[0], fields)
+        await render()
+        expect(container.querySelector('.detail-original, .detail-ask, .detail-related')).toBeNull()
+      },
+    )
+  })
 
   it('collapses AI details and the full tag list without hiding the edit and sharing paths', async () => {
     mocks.ui.aiByEntry.e = { ...mocks.ui.aiByEntry.e, tags: ['one', 'two', 'three'], summary: 'AI summary' }

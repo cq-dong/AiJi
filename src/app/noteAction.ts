@@ -1,3 +1,4 @@
+import { linkedTo } from '@/domain/reminders'
 import { clearEntryPeriods } from '@/adapters/summaryCache'
 import { nextAnalysis } from './contentRevision'
 import type { Aggregate, Category, ChatMessage, Conversation, Entry, EntryAi } from '@/domain/types'
@@ -178,7 +179,7 @@ async function commitNote(get: View, set: Update, conv: Conversation, msg: ChatM
       if (!candidate || !id) return
       const entry = await db.getEntry(id)
       check()
-      if (!entry || (entry.deletedAt && choice !== 'undo')) action = { ...a, status: 'notFound', undo: undefined }
+      if (!entry || entry.privateAt || (entry.deletedAt && choice !== 'undo')) action = { ...a, status: 'notFound', undo: undefined }
       else {
         const ai = await db.getEntryAi(id)
         check()
@@ -199,6 +200,11 @@ async function commitNote(get: View, set: Update, conv: Conversation, msg: ChatM
   })
   if (!result || getOwnerRevision() !== revision) return
   const { card, receipt, write } = result
+  const linked = write && card.action?.op === 'deleteEntry'
+    ? get().reminders.filter(r => linkedTo(r, write.entry.id)) : []
+  const restored = write && card.action?.op === 'deleteEntry' && !write.entry.deletedAt
+    ? await di.storage.listReminders() : undefined
+  if (getOwnerRevision() !== revision) return
   const active = chatInProgress(conv.id)
   if (active) active.snapshot = merge(active.snapshot, card, receipt)
   set(s => {
@@ -209,6 +215,11 @@ async function commitNote(get: View, set: Update, conv: Conversation, msg: ChatM
       const other = s.entries.filter(item => item.id !== entry.id)
       patch.entries = entry.deletedAt ? other : [...other, entry].sort((a,b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
       if (card.action?.op === 'deleteEntry') {
+        if (restored) patch.reminders = restored
+        if (entry.deletedAt && linked.length) {
+          patch.reminders = s.reminders.filter(r => !linkedTo(r, entry.id))
+          if (linked.some(r => r.id === s.firingReminder?.reminderId)) patch.firingReminder = null
+        }
         const rest = s.trashed.filter(e => e.id !== entry.id)
         patch.trashed = entry.deletedAt ? [entry, ...rest] : rest
       }
@@ -228,7 +239,7 @@ async function commitNote(get: View, set: Update, conv: Conversation, msg: ChatM
     chatAnswerCache.clear()
     clearEntryPeriods(write.entry.createdAt)
     if (write.entry.deletedAt) {
-      for (const r of get().reminders) if (r.entryId === write.entry.id) clearScheduledTimeout(r.id)
+      for (const r of linked) clearScheduledTimeout(r.id)
     } else if (card.action?.op === 'deleteEntry') scheduleReminders()
   }
   await get().refreshChatList()

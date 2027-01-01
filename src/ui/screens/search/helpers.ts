@@ -1,4 +1,5 @@
 import { t, type I18nKey } from '@/app/i18n'
+import { focusAnalysis, visibleNote } from '@/app/focusChat'
 import type { Category, Entry, EntryAi, MediaType, Tag } from '@/domain/types'
 import { isPhotoPart } from '@/domain/mediaRef'
 import { entryTexts, foldWidth, spacedHanPattern, type EntryText } from '@/domain/mediaEvidence'
@@ -41,17 +42,24 @@ export const MODALITY_CHIPS: ReadonlyArray<{ slug: MediaType; label: I18nKey }> 
   { slug: 'video', label: 'search.modality.video' },
 ]
 
-// Aggregate distinct moods from aiByEntry (mood is an optional facet — only
-// entries whose AI detected a mood contribute). Sorted alphabetically.
-export function moodChipsFrom(aiByEntry: Record<string, EntryAi>): Array<{ slug: string; label: string }> {
-  const set = new Set<string>()
-  for (const ai of Object.values(aiByEntry)) {
-    const m = ai.facets.mood
-    if (m) set.add(m)
+// aiByEntry also holds unlocked private notes. Only offer facets from the public index.
+export function searchFacets(index: SearchResult[], categories: Category[], tags: Tag[]) {
+  const categorySlugs = new Set<string>()
+  const tagSlugs = new Set<string>()
+  const moods = new Set<string>()
+  for (const { ai } of index) {
+    if (!ai) continue
+    categorySlugs.add(ai.category)
+    for (const tag of ai.tags) tagSlugs.add(tag)
+    if (ai.facets.mood) moods.add(ai.facets.mood)
   }
-  return Array.from(set)
-    .sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'))
-    .map((m) => ({ slug: m, label: m }))
+  return {
+    catChips: categories.filter(c => categorySlugs.has(c.slug)),
+    tagChips: tags.filter(tag => tagSlugs.has(tag.slug)),
+    moodChips: Array.from(moods)
+      .sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'))
+      .map(m => ({ slug: m, label: m })),
+  }
 }
 
 // Quick relative date chips. One is active at a time; the 全部 button (added by
@@ -131,7 +139,7 @@ export function filterResults(
   const hasDate = dateRange !== null
   if (!hasCat && !hasTag && !hasMood && !hasMod && !hasDate) return results
   return results.filter((r) => {
-    const ai = aiByEntry[r.entry.id]
+    const ai = focusAnalysis(r.entry, aiByEntry)
     if (hasCat && (ai?.category ?? '') !== filters.category) return false
     if (hasTag && !(ai?.tags ?? []).includes(filters.tag)) return false
     if (hasMood && (ai?.facets.mood ?? '') !== filters.mood) return false
@@ -240,10 +248,10 @@ export function buildSearchIndex(
 ): Array<SearchResult & { searchText: string }> {
   const catBySlug = new Map(categories.map((c) => [c.slug, c]))
   const tagLabel = new Map(tags.map((t) => [t.slug, t.label]))
-  return entries.filter(e => !e.deletedAt)
+  return entries.filter(visibleNote)
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
     .map((entry) => {
-      const ai = aiByEntry[entry.id]
+      const ai = focusAnalysis(entry, aiByEntry)
       const category = ai ? catBySlug.get(ai.category) : undefined
       const searchText = [
         entry.title,

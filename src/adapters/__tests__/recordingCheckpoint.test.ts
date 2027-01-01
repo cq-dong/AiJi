@@ -33,6 +33,48 @@ beforeEach(() => {
 })
 
 describe('recording checkpoints', () => {
+  it.each([{}, { speakerCount: 2 }, { speakerCount: 100 }])(
+    'keeps the meeting hint %j from the first manifest through chunk writes and restart', meeting => {
+      expect(begin({ meeting })).toBe(true)
+      expect(listRecordingCheckpoints('owner-a', { includeInProcess: true })[0]?.meeting).toEqual(meeting)
+      updateRecordingCheckpoint('session-1', { bookmarks: [0], title: '会谈' })
+      updateRecordingCheckpoint('session-1', { durationSec: 1, chunkCount: 1 })
+      __resetRecordingCheckpointRuntimeForTests()
+      expect(listRecordingCheckpoints('owner-b')).toEqual([])
+      expect(listRecordingCheckpoints('owner-a')[0]).toMatchObject({ meeting, bookmarks: [0] })
+    },
+  )
+
+  it('does not promote damaged or legacy manifests to meetings', () => {
+    begin()
+    __resetRecordingCheckpointRuntimeForTests()
+    const key = 'aiji:recording-checkpoint:v1:session-1'
+    const manifest = JSON.parse(localStorage.getItem(key)!)
+    for (const meeting of [undefined, null, [], true, { speakerCount: '2' }, { speakerCount: 1 },
+      { speakerCount: 100.1 }, { speakerCount: 101 }, { turns: [] }]) {
+      localStorage.setItem(key, JSON.stringify({ ...manifest, meeting }))
+      const [meta] = listRecordingCheckpoints('owner-a')
+      expect(meta.ref).toBe('audio-session-1')
+      expect(meta.meeting).toBeUndefined()
+    }
+  })
+
+  it('keeps marks ahead of the latest chunk through transcript updates and persists undo', () => {
+    begin()
+    updateRecordingCheckpoint('session-1', { bookmarks: [0] })
+    updateRecordingCheckpoint('session-1', { finalized: '开场', durationSec: 1, chunkCount: 1 })
+    updateRecordingCheckpoint('session-1', { bookmarks: [0, 1] })
+    updateRecordingCheckpoint('session-1', { interim: '继续' })
+    __resetRecordingCheckpointRuntimeForTests()
+
+    expect(listRecordingCheckpoints('owner-a')[0]).toMatchObject({
+      bookmarks: [0, 1], durationSec: 1, finalized: '开场', interim: '继续',
+    })
+    updateRecordingCheckpoint('session-1', { bookmarks: [] })
+    updateRecordingCheckpoint('session-1', { durationSec: 2, chunkCount: 2 })
+    expect(listRecordingCheckpoints('owner-a')[0]?.bookmarks).toEqual([])
+  })
+
   it('assembles every committed chunk after the JS process is killed', async () => {
     expect(begin()).toBe(true)
     await writeRecordingChunk('session-1', 0, new Blob(['first-']))

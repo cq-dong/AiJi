@@ -95,7 +95,8 @@ afterEach(stopSync)
 
 describe('syncEngine', () => {
   it('apply entry payload writes to db, no outbox echo', async () => {
-    const entry = makeEntry('e1', [{ type: 'text', content: 'hello' }])
+    const entry = { ...makeEntry('e1', [{ type: 'text', content: 'hello' }]),
+      favoriteAt: '2026-08-08T01:00:00.000Z', projects: ['纸页', '  Ａ组', 'a组'] }
     const change: SyncChange = {
       kind: 'entry', id: 'e1', seq: 1, updatedAt: '2026-08-08T01:00:00.000Z',
       payload: { entry, ai: null },
@@ -108,6 +109,7 @@ describe('syncEngine', () => {
     expect(e).toBeTruthy()
     expect(e?.ownerId).toBe('u1') // 盖章为当前 owner
     expect(e?.parts[0]).toMatchObject({ type: 'text', content: 'hello' })
+    expect(e).toMatchObject({ favoriteAt: entry.favoriteAt, projects: ['纸页', 'A组'] })
     // 关键断言：outbox 无回声（apply 走 db.* 直写，未触发 enqueue）
     expect(await db.syncOutbox.count()).toBe(0)
     // 有变更 → storeRehydrate 被调刷 UI

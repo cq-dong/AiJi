@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { localDayKey, useLocalDay } from '@/app/useLocalDay'
+import { Link } from 'react-router-dom'
+import { BookOpen } from 'lucide-react'
+import { useDailyReview } from '@/app/useDailyReview'
+import { useEffect, useMemo, useState } from 'react'
 import type { Aggregate, AggregateScopeType } from '@/domain/types'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
@@ -26,6 +30,19 @@ const DETAIL_LEVELS: { level: 1 | 2 | 3 | 4 | 5; labelKey: I18nKey }[] = [
 
 // Limited-concurrency enqueue: avoid LLM stampede when many periods need recompute.
 const RECOMPUTE_CONCURRENCY = 2
+
+function ReviewLink() {
+  const t = useT()
+  const { picks, readIds } = useDailyReview(true)
+  const read = picks.filter(p => readIds.has(p.entry.id)).length
+  return <Link to="/review" className="flex min-h-11 items-center gap-2 text-[14px] text-pri">
+    <BookOpen size={17} strokeWidth={1.7} aria-hidden />
+    <span>{t('review.title')}</span>
+    {picks.length > 0 && <span className="text-xs tabular-nums text-t2" aria-label={t('review.progress', { read, total: picks.length })}>
+      {read}/{picks.length}
+    </span>}
+  </Link>
+}
 
 export default function Summary() {
   const t = useT()
@@ -56,14 +73,8 @@ export default function Summary() {
     }
     return m
   }, [entries, scope])
-  const periods = useMemo(() => lastRanges(scope), [scope, lang])
-
-  // Refs to scan latest aggregates/recalculating without re-subscribing the effect
-  // (avoids recompute loop — failure leaves stale, effect doesn't re-fire on aggregates change).
-  const aggregatesRef = useRef(aggregates)
-  aggregatesRef.current = aggregates
-  const recalculatingRef = useRef(recalculatingMap)
-  recalculatingRef.current = recalculatingMap
+  const today = localDayKey(useLocalDay())
+  const periods = useMemo(() => lastRanges(scope, undefined, new Date(today + 'T12:00:00'), lang), [scope, today, lang])
 
   // Sweep: on scope / detailLevel / hydrate change, enqueue recompute for every
   // visible period that is missing OR stale OR generated at a different detail level.
@@ -73,13 +84,15 @@ export default function Summary() {
   // cross-day/cross-week rollover, detail-level change).
   useEffect(() => {
     if (!hydrated) return
+    // Read the latest state without retriggering this sweep on each response.
+    const { aggregates: latest, recalculating } = useUiStore.getState()
     const missing: string[] = []
     for (const { range } of periods) {
-      const cur = aggregatesRef.current.find(
+      const cur = latest.find(
         (a) => a.scope.type === scope && a.scope.range === range,
       )
       const key = `${scope}:${range}`
-      if (recalculatingRef.current[key] === true) continue
+      if (recalculating[key] === true) continue
       const needsRecompute = !cur || cur.stale || (cur.detailLevel ?? 3) !== detailLevel
       if (!needsRecompute) continue
       // D6/D18: no Dexie aggregate OR stale but cache fresh → skip LLM recompute (秒开 from cache).
@@ -157,6 +170,7 @@ export default function Summary() {
           <h1 className="folio-screen-title">{t('summary.title')}</h1>
           <p className="folio-screen-sub">{t('summary.entryCount', { count: entries.length })}</p>
         </div>
+        <ReviewLink />
       </div>
 
       {/* scope tabs: 日/周/月 —— 与类别页一致的细线下划线 tab */}

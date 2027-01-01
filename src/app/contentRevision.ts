@@ -59,18 +59,39 @@ export function keepCurated(ai: EntryAi, prior?: EntryAi): EntryAi {
 
 // History is a user-visible record. Keep it on disk, but do not forward an
 // answer containing withdrawn evidence or its derived dialogue summary.
-export function contextForNotes(history: Conversation, entries: Entry[], continuation?: ChatMessage) {
-  const changes = new Map(entries.filter(e => e.mediaChangedAt).map(e => [e.id, Date.parse(e.mediaChangedAt!)]))
-  if (!changes.size) return history
+export function noteContextStart(messages: ChatMessage[], entries: Entry[]) {
+  const visible = new Map(entries.filter(e => !e.deletedAt && !e.privateAt).map(e => [e.id, e]))
+  let skip = 0
   let cutoff = 0
-  for (const m of continuation ? [...history.messages, continuation] : history.messages) {
+  for (const [index, m] of messages.entries()) {
     if (m.role !== 'assistant') continue
     const time = Date.parse(m.createdAt)
-    for (const id of [...m.citedEntryIds ?? [], ...m.trace?.recalled?.map(c => c.id) ?? []]) {
-      const changed = changes.get(id)
+    for (const id of [...m.citedEntryIds ?? [], ...m.sources?.map(s => s.id) ?? [], ...m.trace?.recalled?.map(c => c.id) ?? []]) {
+      const entry = visible.get(id)
+      if (!entry) {
+        // A deleted/private note can no longer supply titles or excerpts to
+        // history. Use message order even when two replies share a timestamp.
+        skip = index + 1
+        continue
+      }
+      const changed = entry.mediaChangedAt && Date.parse(entry.mediaChangedAt)
       if (changed && time <= changed) cutoff = Math.max(cutoff, changed)
     }
   }
-  if (!cutoff) return history
-  return { ...history, messages: history.messages.filter(m => Date.parse(m.createdAt) > cutoff), rollingSummary: undefined }
+  if (cutoff) {
+    for (let i = skip; i < messages.length; i++) {
+      if (Date.parse(messages[i].createdAt) <= cutoff) skip = i + 1
+    }
+  }
+  return skip
+}
+
+export function contextForNotes(history: Conversation, entries: Entry[]) {
+  const start = noteContextStart(history.messages, entries)
+  if (!start) return history
+  // A later summary built entirely after the withdrawal remains usable.
+  const keep = (history.summaryStart ?? 0) >= start
+  return { ...history, messages: history.messages.slice(start),
+    rollingSummary: keep ? history.rollingSummary : undefined,
+    summarizedCount: keep ? history.summarizedCount : 0 }
 }

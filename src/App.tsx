@@ -19,7 +19,7 @@ function App() {
     }
     apply(theme === 'dark')
   }, [theme])
-  // SplashOverlay 挂在路由树之外、之上：冷启动盖住全屏显示开屏整图，hydrated+1s 后淡出。
+  // SplashOverlay 挂在路由树之外、之上：跟随本地数据加载，准备好即可操作。
   return (
     <>
       <AppRouter />

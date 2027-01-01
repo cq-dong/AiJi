@@ -449,3 +449,33 @@ describe('M4: streaming 尸体抹除（内存态不信持久层）', () => {
     expect(useUiStore.getState().conversation!.messages[1].streaming).toBe(false)
   })
 })
+
+it('长 ID 仅在本机解析，节流暂存、追问上下文和最终覆盖都不串来源', async () => {
+  const id = '601e09ed-e2b4-47f6-ba65-f56d2851264d'
+  const cite = { id, title: '潮汐表', createdAt: '2026-09-28', categorySlug: 'life', tags: [], textExcerpt: '八点涨潮' }
+  mocks.localRecall.mockReturnValue([cite])
+  useUiStore.setState({ entries: [{ id, title: cite.title, createdAt: cite.createdAt, updatedAt: cite.createdAt,
+    status: 'ready', parts: [{ type: 'text', content: cite.textExcerpt }] }] })
+  let finish!: () => void
+  mocks.answerChat.mockImplementationOnce((o: { cites: { id: string }[] }, callback: (ev: ChatStreamEvent) => void) => {
+    const alias = o.cites[0].id
+    expect(alias).not.toBe(id)
+    callback({ type: 'content', delta: '{"answer":"八点（见 ' + alias + '）。' })
+    return new Promise<ChatAnswer>(resolve => {
+      finish = () => resolve({ answer: '八点涨潮（见 ' + alias + '）。', citedEntryIds: [alias, 'fake'] })
+    })
+  })
+  const run = useUiStore.getState().sendMessage('最近记录的涨潮时间')
+  await flushMicro()
+  await vi.advanceTimersByTimeAsync(1650)
+  const latest = () => (mocks.saveConversation.mock.calls.at(-1)![0] as Conversation).messages.at(-1)
+  expect(latest()).toMatchObject({ streaming: true, content: '八点（见 ' + id + '）。' })
+  finish()
+  await run
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(latest()).toMatchObject({ streaming: false, content: '八点涨潮（见 ' + id + '）。', citedEntryIds: [id] })
+  await useUiStore.getState().sendMessage('那后来呢？')
+  const history = JSON.stringify(mocks.parseChatIntent.mock.calls.at(-1)![3].history)
+  expect(history).not.toContain(id)
+  expect(history).toContain('潮汐表')
+})

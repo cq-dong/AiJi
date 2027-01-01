@@ -1,39 +1,56 @@
 import { unitsOf } from './quoteLayout'
 import type { Entry } from '@/domain/types'
 
+// This is a convenient selection size for an unpunctuated transcript, never
+// a limit on the card or the editable text.
 export const MAX_LENGTH = 160
+export interface Fragment { text: string; before: string }
+type Source = Pick<Entry, 'parts' | 'title'>
 
-// A quote is an excerpt, never a concatenation of unrelated parts. Only a
-// user-supplied title can substitute for missing text/transcription.
-export function excerpts(entry: Pick<Entry, 'parts' | 'title'>): string[] {
-  const choices: string[] = []
+export function fragments(entry: Source): Fragment[] {
+  const pieces: Fragment[] = []
   const segmenter = typeof Intl.Segmenter === 'function'
     ? new Intl.Segmenter(undefined, { granularity: 'sentence' }) : null
-  for (const part of entry.parts) {
-    const raw = part.type === 'text' ? part.content : part.transcript
-    if (!raw) continue
-    for (const line of raw.split(/[\r\n]+/)) {
-      if (!line.trim()) continue
-      const sentences = segmenter
-        ? Array.from(segmenter.segment(line), item => item.segment)
-        : line.match(/[^。！？!?]+[。！？!?]*|[。！？!?]+/gu) ?? []
-      for (const sentence of sentences) {
-        const text = sentence.trim()
-        if (!text) continue
-        // Keep every character of long monologues available in the picker.
-        if (text.length <= MAX_LENGTH) { choices.push(text); continue }
-        const chars = unitsOf(text)
-        for (let i = 0; i < chars.length; i += MAX_LENGTH) {
-          const excerpt = text.slice(chars[i].index, chars[i + MAX_LENGTH]?.index).trim()
-          if (excerpt) choices.push(excerpt)
-        }
+  const body = entry.parts.map(p => (p.type === 'text' ? p.content : p.transcript)?.trim())
+    .filter(Boolean).join('\n\n') || entry.title?.trim() || ''
+  let end = 0
+  function add(raw: string, offset: number) {
+    const text = raw.trim()
+    if (!text) return
+    const start = offset + raw.indexOf(text)
+    pieces.push({ text, before: body.slice(end, start) })
+    end = start + text.length
+  }
+  for (const [line, offset] of Array.from(body.matchAll(/[^\r\n]+/g), m => [m[0], m.index] as const)) {
+    const sentences = segmenter ? segmenter.segment(line)
+      : Array.from(line.matchAll(/[^。！？!?]+[。！？!?]*|[。！？!?]+/gu), m => ({ segment: m[0], index: m.index }))
+    for (const { segment, index } of sentences) {
+      if (segment.length <= MAX_LENGTH) { add(segment, offset + index); continue }
+      const chars = unitsOf(segment)
+      for (let i = 0; i < chars.length; i += MAX_LENGTH) {
+        add(segment.slice(chars[i].index, chars[i + MAX_LENGTH]?.index), offset + index + chars[i].index)
       }
     }
   }
-  if (!choices.length && entry.title?.trim()) {
-    return excerpts({ parts: [{ type: 'text', content: entry.title }] })
-  }
-  return choices
+  return pieces
+}
+
+export function excerpts(entry: Source) {
+  return fragments(entry).map(f => f.text)
+}
+
+// Index, not text, identifies a sentence. Duplicates and repeated refrains
+// can be selected independently. A gap between excerpts starts a new line.
+export function joinSelected(pieces: Fragment[], selected?: ReadonlySet<number>): string {
+  let result = ''
+  let last = -1
+  pieces.forEach(({ text, before }, i) => {
+    if (selected && !selected.has(i)) return
+    if (result) result += i === last + 1 ? before : '\n'
+    result += text
+    last = i
+  })
+  return result
 }
 
 export function dateLine(iso: string) {

@@ -1,3 +1,4 @@
+import { reminderSources } from '@/domain/reminders'
 import { scheduleAt } from '@/app/scheduleAt'
 import type { Reminder } from '@/domain/types'
 import { playReminderBeep } from '@/adapters/reminderSound'
@@ -74,8 +75,9 @@ export function scheduleReminders(): void {
     if (r.status !== 'pending' && r.status !== 'snoozed') continue
     if (scheduledTimeouts.has(r.id)) continue
     // P-F：entryId 可选（chat 建的提醒无源头条目）——无 entryId 不可能在回收站，正常调度。
-    if (r.entryId && trashedIds.has(r.entryId)) continue // Wave 4: 条目在回收站 → 不调度其提醒（recover 后 scheduleReminders 重 arm）
+    if (reminderSources(r).some(id => trashedIds.has(id))) continue // Wave 4: 条目在回收站 → 不调度其提醒（recover 后 scheduleReminders 重 arm）
     const due = new Date(r.dueAt).getTime()
+    if (!Number.isFinite(due)) continue
     const diff = due - now
     if (diff <= 0) {
       // overdue（含到点 0ms）
@@ -86,9 +88,14 @@ export function scheduleReminders(): void {
       void di.localNotifications.schedule(r).catch((e) => console.error('[store] localNotifications.schedule failed', e))
       // 前台状态更新：setTimeout 到点标 fired；fire 前 re-check（可能已被 dismiss/snooze）
       const h = scheduleAt(due, () => {
-        const cur = useUiStore.getState().reminders.find((x) => x.id === r.id)
-        if (cur && (cur.status === 'pending' || cur.status === 'snoozed')) fireReminder(cur)
-        else scheduledTimeouts.delete(r.id)
+        const state = useUiStore.getState()
+        const cur = state.reminders.find(x => x.id === r.id)
+        scheduledTimeouts.delete(r.id)
+        if (!cur || (cur.status !== 'pending' && cur.status !== 'snoozed') ||
+            reminderSources(cur).some(id => state.trashed.some(e => e.id === id))) return
+        if (Date.parse(cur.dueAt) > Date.now()) scheduleReminders()
+        else if (Date.now() - Date.parse(cur.dueAt) >= 3_600_000) markMissed(cur)
+        else fireReminder(cur)
       })
       scheduledTimeouts.set(r.id, h)
     }

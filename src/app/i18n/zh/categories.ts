@@ -6,6 +6,8 @@ export const categories = {
   // 情绪不是导航轴（铁律 §1）——无 lens.mood；mood facet 文案在 detail 屏。
   'categories.lens.category': '类别',
   'categories.lens.time': '时间',
+  'categories.projectSuggestions': 'AI 发现的项目',
+  'categories.projectHint': '这些笔记可能有关联。确认名称和成员后，才会加入项目空间。',
   'categories.lens.project': '项目',
   'categories.lens.person': '人物',
   'categories.lens.place': '地点',

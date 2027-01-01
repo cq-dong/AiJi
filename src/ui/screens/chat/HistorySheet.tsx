@@ -1,16 +1,24 @@
-import { useEffect, useState } from 'react'
-import { History, MessageSquare, Pencil, Trash2 } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { History, Pencil, Search, SearchX, Trash2, X } from 'lucide-react'
 import { Sheet } from '@/ui/components'
 import { getCurrentOwner } from '@/app/currentOwner'
 import { useUiStore } from '@/app/store'
 import { t } from '@/app/i18n'
 import { useT } from '@/app/i18n/useT'
-import type { Conversation } from '@/domain/types'
+import { historyIndex, searchHistory, type HistoryHit } from './historySearch'
 
-function conversationTitle(conv: Conversation): string {
-  const firstUser = conv.messages.find((m) => m.role === 'user')
-  const text = (firstUser?.content ?? '').replace(/\s+/g, ' ').trim()
-  return Array.from(text).slice(0, 24).join('') || t('chat.untitled')
+const hitLabels = {
+  question: 'chat.shell.questionHit', answer: 'chat.shell.answerHit', note: 'chat.shell.noteHit',
+} as const
+
+const PAGE_SIZE = 40
+
+function Highlight({ hit }: { hit: HistoryHit }) {
+  return (
+    <>
+      {hit.before}<mark className="rounded-sm bg-priS font-medium text-pri">{hit.match}</mark>{hit.after}
+    </>
+  )
 }
 
 // 相对时间桶：<1min 刚刚 · <60min 分钟前 · <24h 小时前 · <7d 天前 · 其余本地日期
@@ -44,6 +52,8 @@ export function HistorySheet({ open, ...props }: HistorySheetProps) {
 function HistoryContent({ onClose, drafts, onDeleted }: Omit<HistorySheetProps, 'open'>) {
   const t = useT()
   const chatList = useUiStore((s) => s.chatList)
+  const entries = useUiStore((s) => s.entries)
+  const ai = useUiStore((s) => s.aiByEntry)
   const currentId = useUiStore((s) => s.conversation?.id)
   const loadConversation = useUiStore((s) => s.loadConversation)
   const newConversation = useUiStore((s) => s.newConversation)
@@ -52,6 +62,18 @@ function HistoryContent({ onClose, drafts, onDeleted }: Omit<HistorySheetProps, 
   const [confirmingId, setConfirmingId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [query, setQuery] = useState('')
+  const [limit, setLimit] = useState(PAGE_SIZE)
+  const input = useRef<HTMLInputElement>(null)
+  const list = useRef<HTMLUListElement>(null)
+
+  function search(value: string) {
+    setQuery(value)
+    setLimit(PAGE_SIZE)
+    setConfirmingId(null)
+    setFailed(false)
+    if (list.current) list.current.scrollTop = 0
+  }
 
   useEffect(() => {
     if (!useUiStore.getState().chatList.length) void refreshChatList()
@@ -88,11 +110,33 @@ function HistoryContent({ onClose, drafts, onDeleted }: Omit<HistorySheetProps, 
   }
 
   const owner = getCurrentOwner()
-  const history = chatList.filter((c) => !c.ownerId || c.ownerId === owner)
-  const hasNewDraft = currentId && drafts?.get(null)?.trim()
+  const index = useMemo(() => historyIndex(chatList, entries, ai, owner), [chatList, entries, ai, owner])
+  const history = useMemo(() => searchHistory(index, query), [index, query])
+  const searching = !!query.trim()
+  const hasNewDraft = !searching && currentId && drafts?.get(null)?.trim()
 
   return (
     <Sheet title={t('chat.history')} onClose={onClose} dismissible={!busy}>
+      {(index.length > 0 || query) && (
+        <div className="folio-page flex shrink-0 items-center gap-2 rounded-btn border border-brd pl-3 focus-within:border-pri focus-within:ring-1 focus-within:ring-pri">
+          <Search aria-hidden size={17} strokeWidth={1.7} className="shrink-0 text-t2" />
+          <input ref={input} type="search" value={query} disabled={busy} autoComplete="off" autoCapitalize="none"
+            spellCheck={false} enterKeyHint="search" onChange={e => search(e.target.value)}
+            aria-label={t('chat.shell.historySearch')} placeholder={t('chat.shell.historySearch')}
+            className="h-11 min-w-0 flex-1 bg-transparent pr-2 text-[15px] text-ink placeholder:text-t3 focus-visible:!outline-none [&::-webkit-search-cancel-button]:hidden" />
+          {query && (
+            <button type="button" disabled={busy} aria-label={t('chat.shell.clearSearch')} className="chat-icon text-t2"
+              onClick={() => { search(''); input.current?.focus() }}>
+              <X size={16} aria-hidden />
+            </button>
+          )}
+        </div>
+      )}
+      {searching && history.length > 0 && (
+        <p role="status" className="shrink-0 px-1 text-[12px] tabular-nums text-t2">
+          {t('chat.shell.historyMatches', { n: history.length })}
+        </p>
+      )}
       {failed && <p role="alert" className="text-[13px] text-catFail">{t('chat.shell.historyError')}</p>}
       {hasNewDraft && (
         <button type="button" disabled={busy} onClick={() => { newConversation(); onClose() }}
@@ -103,15 +147,17 @@ function HistoryContent({ onClose, drafts, onDeleted }: Omit<HistorySheetProps, 
         </button>
       )}
       {history.length === 0 && !hasNewDraft ? (
-        <div className="flex flex-col items-center gap-3 py-12 text-[14px] text-t2">
-          <History size={24} strokeWidth={1.5} className="text-pri" />
-          {t('chat.historyEmpty')}
+        <div role="status" className="flex flex-col items-center gap-2 py-10 text-center text-[14px] text-t2">
+          {searching ? <SearchX aria-hidden size={24} strokeWidth={1.5} /> : <History aria-hidden size={24} strokeWidth={1.5} />}
+          <p className="font-print text-[17px] text-ink">{t(searching ? 'chat.shell.noMatches' : 'chat.historyEmpty')}</p>
+          {searching && <p>{t('chat.shell.tryAnother')}</p>}
         </div>
       ) : (
-        <ul className="space-y-1 pb-1" aria-busy={busy}>
-          {history.map((conv) => {
+        <ul ref={list} className="min-h-0 divide-y divide-brd/70 overflow-y-auto overscroll-contain pb-1" aria-busy={busy}>
+          {history.slice(0, limit).map(({ row: conv, hit }) => {
             const current = conv.id === currentId
-            const title = conversationTitle(conv)
+            const title = conv.title || t('chat.untitled')
+            const titleHit = hit && hit.before + hit.match + hit.after === title && hit.before.length <= 12
             if (confirmingId === conv.id) {
               return (
                 <li key={conv.id} className="rounded-card bg-catFail/5 p-3">
@@ -131,17 +177,24 @@ function HistoryContent({ onClose, drafts, onDeleted }: Omit<HistorySheetProps, 
               )
             }
             return (
-              <li key={conv.id} className={`flex items-center rounded-card pr-1 ${current ? 'bg-priS' : 'hover:bg-page'}`}>
+              <li key={conv.id} className={`flex items-center ${current ? 'bg-priS/40' : 'hover:bg-page'}`}>
                 <button type="button" disabled={busy} aria-current={current ? 'true' : undefined}
-                  onClick={() => void select(conv.id)} className="flex min-w-0 flex-1 items-center gap-3 rounded-btn px-3 py-3 text-left">
-                  <MessageSquare size={17} className={current ? 'shrink-0 text-pri' : 'shrink-0 text-t2'} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[15px] font-medium text-ink">{title}</span>
-                    <span className="mt-1 flex flex-wrap items-center gap-x-2 text-[12px] text-t2">
-                      {current && <span className="text-pri">{t('chat.shell.current')}</span>}
-                      {drafts?.get(conv.id)?.trim() && <span className="text-pri">{t('chat.shell.draft')}</span>}
-                      <span>{ago(conv.updatedAt)} · {t('chat.msgCount', { count: conv.messages.length })}</span>
+                  onClick={() => void select(conv.id)} className="min-w-0 flex-1 px-2 py-3 text-left">
+                  <span className="font-print block truncate text-[16px] leading-snug text-ink">
+                    {titleHit ? <Highlight hit={hit} /> : title}
+                  </span>
+                  {hit && !titleHit && (
+                    <span className="mt-1 line-clamp-2 break-words text-[14px] leading-[1.55] text-t2">
+                      <span className="mr-2 text-[12px] text-t3">{t(hitLabels[hit.kind])}</span>
+                      <Highlight hit={hit} />
                     </span>
+                  )}
+                  <span className="mt-1.5 flex flex-wrap items-center gap-x-2 text-[12px] text-t2">
+                    {current && <span className="text-pri">{t('chat.shell.current')}</span>}
+                    {drafts?.get(conv.id)?.trim() && <span className="text-pri">{t('chat.shell.draft')}</span>}
+                    {conv.focusMissing ? <span>{t('chat.shell.focusMissing')}</span> : conv.focusCount > 0 &&
+                      <span>{t('chat.shell.focusCount', { n: conv.focusCount })}</span>}
+                    <span>{ago(conv.updatedAt)} · {t('chat.msgCount', { count: conv.count })}</span>
                   </span>
                 </button>
                 <button type="button" disabled={busy} onClick={() => { setFailed(false); setConfirmingId(conv.id) }}
@@ -151,6 +204,12 @@ function HistoryContent({ onClose, drafts, onDeleted }: Omit<HistorySheetProps, 
               </li>
             )
           })}
+          {history.length > limit && (
+            <li>
+              <button type="button" className="min-h-11 w-full text-sm text-pri" disabled={busy}
+                onClick={() => setLimit(n => n + PAGE_SIZE)}>{t('home.loadMore')}</button>
+            </li>
+          )}
         </ul>
       )}
     </Sheet>

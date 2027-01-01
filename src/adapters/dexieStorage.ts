@@ -1,3 +1,7 @@
+import { libraryFields } from '@/domain/library'
+import { clearReviewHistory } from './reviewHistory'
+import { clearEntryPlayback, prunePlayback } from './playbackProgress'
+import { linkedTo, reminderSources } from '@/domain/reminders'
 import Dexie from 'dexie'
 import { db } from '@/data/db'
 import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
@@ -87,7 +91,7 @@ async function deleteSyncedEntry(owner: string, id: string, expected?: Pick<Entr
       throw new Error('Entry changed')
     }
     if (cutoff !== undefined && (owner !== 'local' || !entry.deletedAt || !(Date.parse(entry.deletedAt) < cutoff))) return
-    const reminders = await db.reminders.where('entryId').equals(id).filter(r => r.ownerId === owner).toArray()
+    const reminders = await db.reminders.where('ownerId').equals(owner).filter(r => linkedTo(r, id)).toArray()
     const pending = await db.syncOutbox.where('[ownerId+kind+id]').equals([owner, 'entry', id]).first()
     await stageMediaCleanup(owner, mediaRefs(entry.parts))
     await db.entries.delete(id)
@@ -132,7 +136,7 @@ export const dexieStorage: StoragePort = {
     check()
     const owner = getCurrentOwner()
     const result = await db.transaction('rw', [
-      db.entries, db.entryAi, db.categoriesScoped, db.aggregates, db.conversations, db.syncOutbox, db.embeddings, db.syncState,
+      db.entries, db.entryAi, db.categoriesScoped, db.aggregates, db.conversations, db.reminders, db.syncOutbox, db.embeddings, db.syncState,
     ], async () => {
       check()
       const result = await work()
@@ -152,10 +156,11 @@ export const dexieStorage: StoragePort = {
     const owner = getCurrentOwner()
     await db.transaction('rw', db.entries, db.entryAi, db.syncOutbox, async () => {
       const ai = await db.entryAi.get(id)
+      const entry = await db.entries.get(entryId)
       if (ai?.entryId !== entryId || ai.modelUsed !== 'manual' ||
-          (await db.entries.get(entryId))?.ownerId !== owner) throw new Error('Analysis unavailable')
+          entry?.ownerId !== owner) throw new Error('Analysis unavailable')
       await db.entryAi.delete(id)
-      await enqueue(owner, 'entry', entryId)
+      await enqueue(owner, 'entry', entryId, { baseUpdatedAt: entry.updatedAt })
     })
   },
   async removeUnusedCategory(slug, label, createdAt) {
@@ -209,20 +214,27 @@ export const dexieStorage: StoragePort = {
   },
   async setEntryPrivate(id: string, isPrivate: boolean) {
     const owner = getCurrentOwner()
-    return db.transaction('rw', [db.entries, db.embeddings, db.syncOutbox], async () => {
+    const saved = await db.transaction('rw', [db.entries, db.embeddings, db.syncOutbox, db.aggregates], async () => {
       const e = await db.entries.get(id)
       if (!e || e.ownerId !== owner || e.deletedAt) return undefined
       if (Boolean(e.privateAt) === isPrivate) return e
       const updatedAt = new Date(Math.max(Date.now(), (Date.parse(e.updatedAt) || 0) + 1)).toISOString()
       const next: Entry = { ...e, updatedAt, privateAt: isPrivate ? updatedAt : undefined }
+      if (isPrivate && next.status === 'processing' && next.parts.some(p => p.type === 'audio' && p.meeting)) {
+        next.status = 'failed'
+        next.processError = undefined
+      }
       await db.entries.put(next)
       if (isPrivate) {
+        await db.aggregates.where('ownerId').equals(owner).filter(a => a.entryIds.includes(id)).delete()
         const emb = await db.embeddings.get(id)
         if (emb?.ownerId === owner) await db.embeddings.delete(id)
       }
       await enqueue(owner, 'entry', id, { baseUpdatedAt: e.updatedAt })
       return next
     })
+    if (saved?.privateAt) clearEntryPlayback({ ownerId: owner, entryId: id })
+    return saved
   },
   async getEntry(id) {
     await ensureSeeded()
@@ -232,7 +244,7 @@ export const dexieStorage: StoragePort = {
     if (!e || e.ownerId !== owner) return undefined
     return e
   },
-  async saveEntry(entry) {
+  async saveEntry(entry, options) {
     // 强制盖章当前 owner——防调用方漏传或构造时用错 owner。
     const owner = getCurrentOwner()
     if (!Dexie.currentTransaction) await indexLegacyMedia()
@@ -243,7 +255,10 @@ export const dexieStorage: StoragePort = {
       const lost = [...mediaRefs(existing?.parts ?? [])].filter(ref => !kept.has(ref))
       await stageMediaCleanup(owner, lost)
       await db.entries.put({ ...entry, ownerId: owner })
-      await enqueue(owner, 'entry', entry.id, { baseUpdatedAt: existing?.updatedAt })
+      await enqueue(owner, 'entry', entry.id, {
+        baseUpdatedAt: existing?.updatedAt,
+        libraryBase: options?.libraryOnly && existing ? libraryFields(existing) : undefined,
+      })
       return lost.length
     })
     if (removed && owner === 'local' && !Dexie.currentTransaction) await collectUnusedMedia(owner, dexieStorage)
@@ -266,11 +281,12 @@ export const dexieStorage: StoragePort = {
   async saveEntryAi(ai) {
     const owner = getCurrentOwner()
     await db.transaction('rw', db.entries, db.entryAi, db.syncOutbox, async () => {
-      if ((await db.entries.get(ai.entryId))?.ownerId !== owner) throw new Error('Entry unavailable')
+      const entry = await db.entries.get(ai.entryId)
+      if (entry?.ownerId !== owner) throw new Error('Entry unavailable')
       const existing = await db.entryAi.get(ai.id)
       if (existing && existing.entryId !== ai.entryId) throw new Error('Analysis belongs to another entry')
       await db.entryAi.put(ai)
-      await enqueue(owner, 'entry', ai.entryId)
+      await enqueue(owner, 'entry', ai.entryId, { baseUpdatedAt: entry.updatedAt })
     })
   },
   async listCategories() {
@@ -353,8 +369,8 @@ export const dexieStorage: StoragePort = {
       db.reminders.where('ownerId').equals(owner).toArray(),
       db.entries.where('ownerId').equals(owner).toArray(),
     ])
-    const privateIds = new Set(entries.filter((e) => !e.deletedAt && !!e.privateAt).map((e) => e.id))
-    const visible = all.filter((r) => !r.entryId || !privateIds.has(r.entryId))
+    const publicIds = new Set(entries.filter(e => !e.deletedAt && !e.privateAt).map(e => e.id))
+    const visible = all.filter(r => reminderSources(r).every(id => publicIds.has(id)))
     // Earliest due first — pending reminders surface to top; missed naturally fall below.
     return visible.sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime())
   },
@@ -500,17 +516,20 @@ export const dexieStorage: StoragePort = {
     const owner = getCurrentOwner()
     const all = await db.entries.where('ownerId').equals(owner).toArray()
     // Trashed = deletedAt set. 最近删除在上（30 天倒计时从 deletedAt 起算）。
-    const trashed = all.filter((e) => e.deletedAt)
+    // Concurrent private + trash wins both restrictions. Never reveal its
+    // title in the public bin or restore it into the ordinary timeline.
+    const trashed = all.filter((e) => e.deletedAt && !e.privateAt)
     return trashed.sort((a, b) => new Date(b.deletedAt!).getTime() - new Date(a.deletedAt!).getTime())
   },
   async trashEntry(id: string) {
     const owner = getCurrentOwner()
-    return db.transaction('rw', db.entries, db.syncOutbox, async () => {
+    return db.transaction('rw', db.entries, db.syncOutbox, db.aggregates, async () => {
       const e = await db.entries.get(id)
       if (!e || e.ownerId !== owner) return
       const updatedAt = new Date(Math.max(Date.now(), (Date.parse(e.updatedAt) || 0) + 1)).toISOString()
       const next = { ...e, updatedAt, deletedAt: updatedAt }
       await db.entries.put(next)
+      await db.aggregates.where('ownerId').equals(owner).filter(a => a.entryIds.includes(id)).delete()
       // 软删=可恢复的更新（payload 带 deletedAt 字段），非 tombstone。
       await enqueue(owner, 'entry', id, { baseUpdatedAt: e.updatedAt })
       return next
@@ -575,8 +594,8 @@ export const dexieStorage: StoragePort = {
       // Another tab may have deleted the conversation while an answer was in flight.
       if (!prior) throw new DOMException('Conversation removed', 'NotFoundError')
       if (!patch.messageIds.length) {
-        if ((c.summarizedCount ?? 0) > (prior.summarizedCount ?? 0)) {
-          await db.conversations.put({ ...prior, rollingSummary: c.rollingSummary, summarizedCount: c.summarizedCount })
+        if ((c.summarizedCount ?? 0) > (prior.summarizedCount ?? 0) || (prior.summarizedCount ?? 0) > prior.messages.length) {
+          await db.conversations.put({ ...prior, rollingSummary: c.rollingSummary, summaryStart: c.summaryStart, summarizedCount: c.summarizedCount })
         }
         return
       }
@@ -740,6 +759,8 @@ export const dexieStorage: StoragePort = {
         (row.value as { ownerId?: string } | undefined)?.ownerId === accountId).delete()
       return detachAccountMedia(accountId)
     })
+    clearReviewHistory(accountId)
+    prunePlayback(accountId)
     await cleanup()
   },
 }

@@ -314,3 +314,29 @@ describe('聊天外壳', () => {
     expect(resolve).toHaveBeenLastCalledWith('r', { reminderLabel: '买邮票', reminderDueAt: '2030-02-01T12:30:20' })
   })
 })
+
+it('选笔记保留待发问题，整理、自测等快捷提问先填入输入框，不自动发送', async () => {
+  await mount({ entries: [note('物理课复习', stamp), note('自测错题', stamp)] })
+  await change('草稿')
+  await click(button('选笔记'))
+  const notes = container.querySelectorAll<HTMLButtonElement>('.focus-choice')
+  await click(notes[0])
+  await click(notes[1])
+  await click(button('开始新对话 · 2'))
+  expect(input().value).toBe('草稿')
+  expect(useUiStore.getState().conversation?.focusEntryIds).toEqual(['物理课复习', '自测错题'])
+  await click(button('考考我'))
+  expect(input().value).toContain('先别告诉我答案')
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('纯录音无文字时给出转写指引，来源移入私密后收起整个限定会话', async () => {
+  const entry: Entry = { ...note('未完成的采访', stamp), parts: [{ type: 'audio', ref: 'clip', durationSec: 10 }] }
+  await mount({ entries: [entry], conversation: { ...first, focusEntryIds: [entry.id] } })
+  expect(container.textContent).toContain('请先转写')
+  expect(input()).toBeNull()
+  await act(async () => useUiStore.setState({ entries: [] }))
+  expect(container.textContent).toContain('有笔记已不可用')
+  expect(container.textContent).not.toContain('第一段对话')
+  expect(container.textContent).not.toContain('未完成的采访')
+})

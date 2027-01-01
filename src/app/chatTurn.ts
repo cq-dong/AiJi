@@ -1,4 +1,7 @@
-import { contextForNotes } from './contentRevision'
+import { sameAnalyzedEntry } from './libraryActions'
+import { focusedEntries, focusEvidence, missingFocusText } from './focusChat'
+import { citationScope, historyText } from './chatReferences'
+import { contextForNotes, noteContextStart } from './contentRevision'
 import type { ChatCite, ChatMessage, ChatQuery, ChatTrace, Conversation } from '@/domain/types'
 import type { UiState } from './store'
 import { di } from './di'
@@ -11,7 +14,7 @@ import {
 } from './chatHelpers'
 import { beginChat, changeChatView, chatExists, chatInProgress, discardChat, endChat, replaceReply, replayTarget } from './chatSession'
 import { actionReply, hasReminderTime, needsContext, recallForTurn, resolveNoteLookup, sourceExcerpts, toolsForTurn } from './chatEvidence'
-import { extractPartialAnswer } from '@/adapters/sseStream'
+import { extractPartialAnswer, visibleReply } from '@/adapters/sseStream'
 import { cleanReplyText } from '@/ui/screens/chat/bubbleContent'
 
 type Get = () => UiState
@@ -84,6 +87,7 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
   if (!text) return
   const initial = get()
   const base = ensureConversation(initial.conversation)
+  const focus = base.focusEntryIds
   if (!chatExists(base.id, getOwnerRevision())) return
   const target = replay && replayTarget(base, replay.id)
   if (replay && !target) return
@@ -95,11 +99,12 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
   changeChatView()
   const before = get().conversation ?? base
   const previous = target ? { ...before, messages: target.history } : before
-  const history = contextForNotes(previous, initial.entries, target?.target)
+  const history = contextForNotes(previous, initial.entries)
   const now = new Date().toISOString()
   const user: ChatMessage = target?.question ?? { id: crypto.randomUUID(), role: 'user', content: text, createdAt: now }
   const replyId = target?.target.id ?? crypto.randomUUID()
-  const prefix = history === previous && replay?.mode === 'continue' ? target?.target.content ?? '' : ''
+  const prefix = target && replay?.mode === 'continue' && !noteContextStart([target.target], initial.entries)
+    ? target.target.content : ''
   const run = beginChat(target ? before : appendMessage(before, user))
   const { signal } = run.controller
   const valid = () => chatExists(base.id, run.revision) && chatInProgress(base.id) === run
@@ -109,11 +114,11 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
     run.phase = value
     if (valid() && visible()) set({ chatLoading: value })
   }
-  const save = (snapshot: Conversation, changed = replyId) => {
+  const save = (snapshot: Conversation, changed = replyId, checkpoint = false) => {
     if (!valid()) return
-    const create = !initial.conversation && changed === user.id
+    const create = (!initial.conversation || (!base.messages.length && focus !== undefined)) && changed === user.id
     void di.storage.saveConversation(snapshot, create ? undefined : { updateOnly: true, messageIds: [changed] }).then(() => {
-      if (chatExists(base.id, run.revision)) return get().refreshChatList()
+      if (!checkpoint && chatExists(base.id, run.revision)) return get().refreshChatList()
     }).catch(error => {
       if (error?.name === 'NotFoundError' && chatExists(base.id, run.revision)) {
         discardChat(base.id)
@@ -127,10 +132,34 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
   let streaming = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let replyTime = now
-  const partial = () => joinContinuation(prefix, extractPartialAnswer(accumulated))
+  let scope = citationScope([])
+  const partial = () => joinContinuation(prefix, scope.restore(extractPartialAnswer(accumulated), true))
+  // Checkpoint only the readable reply, never reasoning, a partial JSON envelope
+  // or the user's unsent text. Terminal writes always supersede the last draft.
+  let checkpointTimer: ReturnType<typeof setTimeout> | undefined
+  let checkpointText = prefix
+  let withdrawn: () => boolean = () => false
+  function checkpoint() {
+    clearTimeout(checkpointTimer)
+    checkpointTimer = undefined
+    if (!valid() || !streaming || withdrawn()) return
+    const content = partial()
+    if (!content || content === checkpointText) return
+    checkpointText = content
+    const message = latest().messages.find(m => m.id === replyId)
+    if (message?.streaming) save(replaceReply(latest(), { ...message, content }), replyId, true)
+  }
+  function onVisibility() {
+    if (document.hidden) checkpoint()
+  }
+  function cleanup() {
+    clearTimeout(checkpointTimer)
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+  }
   const finish = (fields: Partial<ChatMessage> & { content: string }) => {
     if (!valid()) return
     clearTimeout(timer)
+    cleanup()
     const message: ChatMessage = {
       id: replyId, replyToMessageId: user.id, role: 'assistant', createdAt: replyTime, ...(streaming ? { streaming: false } : {}),
       ...(trace ? { trace } : {}), ...fields,
@@ -143,7 +172,7 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
     return message
   }
   run.stop = () => {
-    if (!valid()) return
+    if (!valid() || withdrawn()) return
     finish({ content: partial(), interrupted: 'stopped', streaming: false, retryable: true })
     run.controller.abort()
   }
@@ -168,16 +197,29 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
   }
 
   const expire = () => {
-    if (!valid()) return
+    if (!valid() || withdrawn()) return
     const content = partial()
     finish(content ? { content, interrupted: 'network' } : { content: t('chat.flow.network'), error: true })
     run.controller.abort()
   }
   let timeout = setTimeout(expire, 25_000)
-  signal.addEventListener('abort', () => { clearTimeout(timer); clearTimeout(timeout) }, { once: true })
+  signal.addEventListener('abort', () => { cleanup(); clearTimeout(timer); clearTimeout(timeout) }, { once: true })
   try {
-    const prior = chatHistory(history, CHAT_HISTORY_WINDOW)
-    const intent = await di.llm.parseChatIntent(text, now,
+    const prior = chatHistory(history, CHAT_HISTORY_WINDOW, initial.entries)
+    const selected = focus !== undefined ? focusedEntries(focus, initial.entries) : null
+    if (focus !== undefined && !selected) {
+      finish({ content: t('chat.edit.sourceChanged'), error: true, retryable: false })
+      return
+    }
+    if (selected && missingFocusText(selected, initial.aiByEntry)) {
+      finish({ content: t('focus.noText'), retryable: false })
+      return
+    }
+    const evidence = selected ? focusEvidence(selected, initial.aiByEntry, text) : null
+    // No intent classification or retrieval call is needed for a fixed reading list.
+    const intent: ChatQuery = evidence ? {
+      mode: 'analysis', kind: 'recall', keywords: evidence.terms, scope: null, followUp: !!prior.length,
+    } : await di.llm.parseChatIntent(text, now,
       initial.categories.map(({ slug, label }) => ({ slug, label })),
       { history: prior, summary: history.rollingSummary, signal })
     if (!valid()) return
@@ -193,23 +235,27 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
       return
     }
     if (query.kind === 'action' && query.action) {
-      finish({ ...actionReply(query, get(), text, history), retryable: false })
+      finish({ ...actionReply(query, get(), text, previous), retryable: false })
       return
     }
     const tool = query.kind === 'weather' || query.kind === 'search'
     phase(query.kind === 'weather' ? 'weather' : query.kind === 'search' ? 'search' : 'recall')
     let cites: ChatCite[] = []
-    if (!tool) cites = await recallForTurn(query, text, initial, history, signal)
+    if (evidence) cites = evidence.cites
+    else if (!tool) cites = await recallForTurn(query, text, initial, history, signal)
     if (!valid()) return
     const { extra, webSources } = await toolsForTurn(query, text, signal)
     if (!valid()) return
-    const withdrawn = () => {
+    withdrawn = () => {
       const state = get()
-      if (state.entries === initial.entries) return false
+      if (state.entries === initial.entries && (!focus || initial.aiByEntry === state.aiByEntry)) return false
       const changed = cites.some(c => {
         const original = initial.entries.find(e => e.id === c.id)
         const current = state.entries.find(e => e.id === c.id)
-        return original && (!current || original.mediaChangedAt !== current.mediaChangedAt)
+        return original && (!current || original.mediaChangedAt !== current.mediaChangedAt ||
+          (focus && (current.privateAt || current.deletedAt ||
+            (current.updatedAt !== original.updatedAt && !sameAnalyzedEntry(original, current)) ||
+            initial.aiByEntry[c.id]?.id !== state.aiByEntry[c.id]?.id)))
       })
       if (!changed && contextForNotes(history, state.entries) === history) return false
       trace = undefined
@@ -237,11 +283,13 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
     const en = getCurrentLang() === 'en'
     const extraSystem = [
       history.rollingSummary ? t('chat.rollingSummary', { summary: history.rollingSummary.slice(0, 1600) }) : '',
-      extra,
+      evidence ? t('focus.instructions') : extra,
+      selected?.some(e => e.parts.some(p => p.type === 'audio' && p.meeting?.turns?.length))
+        ? t('focus.meetingRules') : '',
       query.mode ? 'Response mode = ' + query.mode : '',
       query.followUp && query.standalone ? 'Resolved question = ' + query.standalone : '',
       prefix ? (en ? 'Continue this incomplete answer. Return ONLY the missing suffix, without repeating: ' :
-        '接续这段未完成的回答。answer 只写缺少的后半段，不重复已有文字：') + JSON.stringify(prefix.slice(-2400)) : '',
+        '接续这段未完成的回答。answer 只写缺少的后半段，不重复已有文字：') + JSON.stringify((target ? historyText(target.target, initial.entries) : prefix).slice(-2400)) : '',
     ].filter(Boolean).join('\n')
     phase('answer')
     streaming = true
@@ -251,13 +299,17 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
     })
     if (visible()) set({ conversation: run.snapshot })
     save(run.snapshot)
-    const answer = await di.llm.answerChat({ question: text, cites, conversation: prior, compactStream: true,
+    scope = citationScope(cites)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+    const answer = await di.llm.answerChat({ question: text, cites: scope.wire, conversation: prior, compactStream: true,
+      ...(evidence ? { selectedOnly: true } : {}),
       extraSystem: extraSystem || undefined, signal }, event => {
       if (!valid() || event.type !== 'content' || withdrawn()) return
       accumulated += event.delta
+      if (!checkpointTimer) checkpointTimer = setTimeout(checkpoint, 1500)
       if (!timer) timer = setTimeout(() => {
         timer = undefined
-        if (!valid()) return
+        if (!valid() || withdrawn()) return
         const content = partial()
         if (visible()) get().updateChatMessage(replyId, { content })
         run.snapshot = visible() ? get().conversation! : replaceReply(run.snapshot,
@@ -265,19 +317,19 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
       }, 80)
     })
     if (!valid() || withdrawn()) return
-    const body = stripLeadingDatePrefix(answer.answer)
+    const body = stripLeadingDatePrefix(scope.restore(visibleReply(answer.answer)))
     if (!body.trim()) throw new Error('Empty reply')
     const validIds = new Set(cites.map(c => c.id))
     const content = joinContinuation(prefix, body)
-    const cited = new Set([...answer.citedEntryIds, ...(prefix ? target?.target.citedEntryIds ?? [] : [])])
+    const cited = new Set([...answer.citedEntryIds.map(scope.resolve), ...(prefix ? target?.target.citedEntryIds ?? [] : [])])
     // Keep the same anchor for validated inline-only markers as for JSON citations.
     cleanReplyText(content, validIds, id => cited.add(id))
     const ids = [...cited].filter(id => validIds.has(id))
     const priorKeywords = history.messages.findLast(m => m.role === 'assistant' && !m.kind)?.trace?.intent?.keywords ?? []
     const cues = contextual ? [...query.keywords, ...priorKeywords] : query.keywords
     const msg = finish({
-      content, citedEntryIds: ids, sources: sourceExcerpts(cites, ids, cues), webSources,
-      ...(answer.incomplete ? { interrupted: 'network' as const } : { followUps: suggested(query, answer.followUps, text, !!ids.length) }),
+      content, citedEntryIds: ids, sources: sourceExcerpts(evidence?.anchors ?? cites, ids, cues), webSources,
+      ...(answer.incomplete ? { interrupted: 'network' as const } : { followUps: suggested(query, answer.followUps?.filter(s => !/aji_ref\d+/i.test(s)), text, !!ids.length) }),
     })
     if (!msg || answer.incomplete) return
     if (!tool && !replay && !query.timeIntent && !query.scope && !query.followUp && !needsContext(text) && !casual) {
@@ -289,14 +341,15 @@ export async function sendChatTurn(get: Get, set: SetUi, raw: string, replay?: R
       })
     }
     void maybeRollSummary(run.snapshot)
-    if (!replay) void remember(get, set, run.snapshot, user, run.revision)
+    if (!replay && !focus) void remember(get, set, run.snapshot, user, run.revision)
       .catch(() => console.warn('[chat] optional memory extraction unavailable'))
   } catch (error) {
-    if (!valid()) return
+    if (!valid() || withdrawn()) return
     const content = partial()
     if (content) finish({ content, interrupted: 'network', citedEntryIds: [] })
     else finish({ content: readableError(error), error: true, retryable: true })
   } finally {
+    cleanup()
     clearTimeout(timer)
     clearTimeout(timeout)
   }

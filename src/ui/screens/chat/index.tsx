@@ -1,3 +1,5 @@
+import { FocusBar, FocusIntro, FocusPicker } from './FocusNotes'
+import { focusedEntries, missingFocusText } from '@/app/focusChat'
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -18,7 +20,9 @@ import { AiBubble } from './AiBubble'
 import { HistorySheet } from './HistorySheet'
 import './chatShell.css'
 
-function TopBar({ onHistory, canNewChat }: { onHistory: () => void; canNewChat: boolean }) {
+function TopBar({ onHistory, canNewChat, onPick, focus }: {
+  onHistory: () => void; canNewChat: boolean; onPick: () => void; focus?: string[]
+}) {
   const t = useT()
   const navigate = useNavigate()
   const newConversation = useUiStore((s) => s.newConversation)
@@ -28,10 +32,13 @@ function TopBar({ onHistory, canNewChat }: { onHistory: () => void; canNewChat: 
   return (
     <header className="relative z-10 shrink-0 bg-card">
       <div className="flex h-[54px] items-center px-1.5">
-        <button type="button" onClick={() => navigate('/')} aria-label={t('chat.aria.back')} className="chat-icon">
+        <button type="button" onClick={() => focus && window.history.state?.idx > 0 ? navigate(-1) : navigate('/')} aria-label={t('chat.aria.back')} className="chat-icon">
           <ChevronLeft size={22} strokeWidth={1.8} />
         </button>
         <h1 className="font-print mr-auto pl-1 text-[20px] leading-tight">{t('chat.title')}</h1>
+        <button type="button" onClick={onPick} className="flex min-h-11 items-center gap-1.5 rounded-btn px-2 text-[13px] font-medium text-pri active:bg-priS">
+          <BookOpen size={17} aria-hidden />{t(focus ? 'focus.change' : 'focus.choose')}
+        </button>
         <button type="button" onClick={onHistory} aria-label={t('chat.aria.history')} className="chat-icon">
           <History size={19} strokeWidth={1.8} />
         </button>
@@ -40,6 +47,7 @@ function TopBar({ onHistory, canNewChat }: { onHistory: () => void; canNewChat: 
           <SquarePen size={19} strokeWidth={1.8} />
         </button>
       </div>
+      {focus ? <FocusBar ids={focus} onPick={onPick} /> :
       <div className="bg-priS/60 text-[12px] text-t2">
         <button type="button" aria-expanded={expanded} aria-controls={scopeId} onClick={() => setExpanded((v) => !v)}
           className="flex min-h-10 w-full items-center gap-1.5 px-4 py-1.5 text-left leading-snug">
@@ -52,7 +60,7 @@ function TopBar({ onHistory, canNewChat }: { onHistory: () => void; canNewChat: 
           <p>{t('chat.privacy')}</p>
           <p className="mt-1">{t('chat.shell.context')}</p>
         </div>
-      </div>
+      </div>}
     </header>
   )
 }
@@ -320,7 +328,9 @@ const Timeline = memo(function Timeline({ onSuggest }: { onSuggest: Suggest }) {
     <div className="relative min-h-0 flex-1">
       <div ref={scrollRef} onScroll={trackScroll} tabIndex={0} role="region" aria-label={t('chat.shell.messages')}
         className="chat-scroll h-full overflow-y-auto px-4 py-5">
-        {!messages.length && phase === 'idle' ? <EmptyTalk onSuggest={onSuggest} now={now} /> : (
+        {!messages.length && phase === 'idle' ? (conversation?.focusEntryIds
+          ? <FocusIntro ids={conversation.focusEntryIds} onSuggest={onSuggest} />
+          : <EmptyTalk onSuggest={onSuggest} now={now} />) : (
           <div role="log" aria-label={t('chat.shell.messages')} aria-busy={phase !== 'idle'} className="space-y-5">
             {messages.length > limit && (
               <div className="flex justify-center">
@@ -481,8 +491,17 @@ function Composer({ inputRef, id, text, onChange, hasMessages }: {
 }
 
 function ChatSession() {
+  const t = useT()
   const id = useUiStore((s) => s.conversation?.id ?? null)
   const hasMessages = useUiStore((s) => !!s.conversation?.messages.length)
+  const focus = useUiStore(s => s.conversation?.focusEntryIds)
+  const unavailable = useUiStore(s => !!s.conversation?.focusEntryIds && !focusedEntries(s.conversation.focusEntryIds, s.entries))
+  const noText = useUiStore(s => {
+    const ids = s.conversation?.focusEntryIds
+    const notes = ids && focusedEntries(ids, s.entries)
+    return !!notes && missingFocusText(notes, s.aiByEntry)
+  })
+  const [picking, setPicking] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   // 空会话用 null 独立占位。仅在本屏内保留草稿，不写入聊天历史或设备存储。
@@ -504,9 +523,22 @@ function ChatSession() {
   return (
     <MotionConfig reducedMotion="user">
       <div className="chat-shell flex h-full min-h-0 flex-col">
-        <TopBar onHistory={() => setHistoryOpen(true)} canNewChat={hasMessages} />
-        <Timeline key={id} onSuggest={onSuggest} />
-        <Composer id={id} text={drafts.get(id) ?? ''} onChange={onChange} inputRef={inputRef} hasMessages={hasMessages} />
+        <TopBar onHistory={() => setHistoryOpen(true)} canNewChat={hasMessages || !!focus}
+          onPick={() => setPicking(true)} focus={focus} />
+        {picking && <FocusPicker ids={focus} close={() => setPicking(false)} onStart={ids => {
+          const store = useUiStore.getState()
+          if (!store.startFocusChat(ids)) return
+          const nextId = useUiStore.getState().conversation?.id
+          const draft = drafts.get(id)
+          if (nextId && draft && !hasMessages) {
+            writeDraft(nextId, draft)
+            writeDraft(id, '')
+          }
+          setPicking(false)
+        }} />}
+        {unavailable ? <div className="flex-1" /> : <Timeline key={id} onSuggest={onSuggest} />}
+        {noText && <p role="status" className="border-t border-brd bg-card px-5 py-4 text-sm leading-relaxed text-t2">{t('focus.noText')}</p>}
+        {!unavailable && !noText && <Composer id={id} text={drafts.get(id) ?? ''} onChange={onChange} inputRef={inputRef} hasMessages={hasMessages} />}
         <HistorySheet open={historyOpen} onClose={() => setHistoryOpen(false)} drafts={drafts}
           onDeleted={(deletedId) => writeDraft(deletedId, '')} />
       </div>

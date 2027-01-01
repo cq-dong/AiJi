@@ -1,3 +1,8 @@
+import { libraryZh } from '@/ui/screens/library/strings'
+import { reviewZh } from '@/ui/screens/review/strings'
+import { bookmarkZh } from '@/ui/screens/detail/bookmarkStrings'
+import { focusZh } from '@/ui/screens/chat/focusStrings'
+import { searchFocusZh } from '@/ui/screens/search/focusStrings'
 import { timelineZh } from '@/ui/screens/home/strings'
 import { detailFolioZh } from '@/ui/screens/detail/strings'
 import { captureFolioZh } from '@/ui/screens/capture/strings'
@@ -27,7 +32,7 @@ import { reminders } from './reminders'
 import { feedback } from './feedback'
 
 export const zh = {
-  ...privateZh, ...timelineZh, ...detailFolioZh, ...captureFolioZh, ...folioZh, ...common, ...highlightZh, ...shellZh, ...bubbleZh, ...actionZh, ...home, ...capture, ...detail, ...quote, ...categories, ...summary, ...search,
+  ...libraryZh, ...reviewZh, ...bookmarkZh, ...focusZh, ...searchFocusZh, ...privateZh, ...timelineZh, ...detailFolioZh, ...captureFolioZh, ...folioZh, ...common, ...highlightZh, ...shellZh, ...bubbleZh, ...actionZh, ...home, ...capture, ...detail, ...quote, ...categories, ...summary, ...search,
   ...settings, ...modelZh, ...planZh, ...onboarding, ...chat, ...login, ...drafts, ...trash, ...reminders, ...feedback,
 } as const
 

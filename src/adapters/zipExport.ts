@@ -336,7 +336,15 @@ async function exportScope(scope: { entryId?: string; categorySlug?: string }): 
       files.push({ name, data: enc.encode(JSON.stringify(value, null, 2)) })
     }
     // 单条和分类包可用于分享，不额外带出定位、账号及内部报错。
-    json('entries.json', scoped ? entries.map(({ ownerId: _o, location: _l, processError: _e, ...e }) => e) : entries)
+    const included = new Set(entries.map(e => e.id))
+    json('entries.json', entries.map(entry => {
+      const { reflectionOf, ...item } = entry
+      if (scoped) {
+        const { ownerId: _o, location: _l, processError: _e, favoriteAt: _f, projects: _p, ...shared } = item
+        return shared
+      }
+      return reflectionOf && included.has(reflectionOf) ? entry : item
+    }))
     json('ai.json', aiByEntry)
     json('categories.json', scoped ? categories.map(({ ownerId: _o, ...c }) => c) : categories)
     json('tags.json', scoped ? tags.map(({ ownerId: _o, ...tag }) => tag) : tags)

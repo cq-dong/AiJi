@@ -29,11 +29,14 @@ export const detail = {
   'detail.aiSuggestedTitle': 'AI 建议标题',
   'detail.saveFailed': '保存失败，改动仍在，可以重试。',
   'detail.summary': '摘要',
-  'detail.reprocess': '重处理',
+  'detail.reprocess': '重新整理',
   // AiPanel：多模态理解子卡标签（独立分区展示，不再拼进摘要段尾）
   'detail.mediaImages': '图片内容',
   'detail.mediaVideos': '视频内容',
   // AiPanel：ProcessingBody
+  'detail.savedWaiting': '已保存 · 待整理',
+  'detail.waitQuota': '原件已保存在设备上。今天的内置额度已用完，额度恢复后可重新整理。',
+  'detail.waitOnline': '原件已保存在设备上，恢复联网后会继续整理。',
   'detail.aiProcessing': 'AI 处理中…',
   'detail.processingHint': '正在分类 · 已转写',
   'detail.processingHint2': '类别 / 标签 / 侧面 由 AI 自动涌现',

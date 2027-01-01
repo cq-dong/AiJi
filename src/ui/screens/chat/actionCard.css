@@ -10,7 +10,7 @@
 }
 
 .chat-action svg { flex-shrink: 0; }
-.chat-action :is(button, input, textarea, select):focus-visible {
+.chat-action :is(a, button, input, textarea, select):focus-visible {
   outline: 2px solid rgb(var(--c-pri));
   outline-offset: -2px;
 }
@@ -53,6 +53,26 @@
   text-align: start;
 }
 .action-link { padding-inline: 6px; }
+
+.chat-action .action-title {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: 4px;
+  min-width: 44px;
+  max-width: 100%;
+  min-height: 44px;
+  border-radius: 8px;
+  color: rgb(var(--c-pri));
+  font-size: 15px;
+  font-weight: 600;
+}
+.chat-action .action-title > span {
+  min-width: 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgb(var(--c-pri) / 0.4);
+}
 
 .action-note {
   display: flex;
@@ -131,7 +151,8 @@
   .action-option { gap: 6px; padding-inline-start: 8px; }
 }
 @media (hover: hover) {
-  .chat-action :is(.action-option, .action-open, .action-link):enabled:hover {
+  .chat-action :is(.action-option, .action-open, .action-link):enabled:hover,
+  .chat-action .action-title:hover {
     background-color: rgb(var(--c-priS) / 0.7);
   }
 }

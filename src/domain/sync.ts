@@ -15,6 +15,7 @@ export interface SyncChange {
 
 // entry 行 payload：Entry 全量 + 当前 EntryAi（无则 null）。
 export interface EntryPayload {
+  libraryOnly?: true // push only, preserve the server's analysis for this content version
   baseUpdatedAt?: string // push only, prior Entry.updatedAt (not the outbox clock)
   entry: Entry
   ai: EntryAi | null
@@ -46,6 +47,8 @@ export interface OutboxRow {
   tombstone: boolean
   removal?: EntryRemoval | { deleteMode: 'discard'; expectedUpdatedAt: string; baseUpdatedAt?: string }
   baseUpdatedAt?: string
+  // Original curation fields for a purely organizational change. Never sent.
+  libraryBase?: Pick<Entry, 'projects' | 'favoriteAt'>
   standalone?: boolean
 }
 

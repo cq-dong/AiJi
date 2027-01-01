@@ -27,6 +27,12 @@ export const env = {
   dashscopeKey: process.env.DASHSCOPE_KEY ?? '',
   dashscopeBase: process.env.DASHSCOPE_BASE ?? 'https://dashscope.aliyuncs.com',
   dashscopeModel: process.env.DASHSCOPE_MODEL ?? 'paraformer-realtime-v2',
+  // 整段会议识别独立启用，仅使用显式配置的服务地址。
+  meetingWorkspaceEndpoint: process.env.MEETING_WORKSPACE_ENDPOINT?.trim() ?? '',
+  meetingOssRegion: process.env.MEETING_OSS_REGION?.trim() ?? '',
+  meetingOssBucket: process.env.MEETING_OSS_BUCKET?.trim() ?? '',
+  meetingOssAccessKeyId: process.env.MEETING_OSS_ACCESS_KEY_ID?.trim() ?? '',
+  meetingOssAccessKeySecret: process.env.MEETING_OSS_ACCESS_KEY_SECRET?.trim() ?? '',
   // 高德 web 服务 key（逆地理解码代理用）；不强制校验，缺省空串→路由返 503。
   gaodeKey: process.env.GAODE_KEY ?? '',
   corsOrigins: (process.env.CORS_ORIGINS ?? 'http://localhost:5173,https://localhost').split(',').map((s) => s.trim()).filter(Boolean),

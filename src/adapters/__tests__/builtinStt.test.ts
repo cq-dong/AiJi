@@ -126,3 +126,32 @@ describe('builtinStt', () => {
     await expect(builtinStt.transcribe('ref1')).rejects.toThrow()
   })
 })
+
+describe('整段会议识别', () => {
+  it('探测不上传，使用专用地址及实际时长，人数作为可选提示', async () => {
+    const turns = [{ speaker: 1, startMs: 0, endMs: 800, text: '你好' }]
+    const send = vi.fn().mockResolvedValueOnce(Response.json({ enabled: true }))
+      .mockResolvedValueOnce(Response.json({ turns, durationSec: 5 }))
+    globalThis.fetch = send
+    expect(await builtinStt.meetingAvailable!()).toBe(true)
+    expect(send.mock.calls[0][1].body).toBeUndefined()
+    const result = await builtinStt.transcribeMeeting!('clip', 3, new AbortController().signal)
+    expect(result).toEqual({ turns, durationSec: 5 })
+    expect(send.mock.calls[1][0]).toMatch(/\/api\/stt\/meeting$/)
+    expect(send.mock.calls[1][1].body.get('speakerCount')).toBe('3')
+    expect(consumeFn).toHaveBeenCalledExactlyOnceWith('stt', 5)
+  })
+
+  it('旧服务、无效分段和配额不足均不得视为成功', async () => {
+    const send = vi.fn().mockResolvedValueOnce(new Response('old backend', {status:404}))
+      .mockResolvedValueOnce(Response.json({durationSec: 4, turns: []}))
+      .mockResolvedValueOnce(Response.json({error:'AUTH_429'}, {status:429}))
+    globalThis.fetch = send
+    expect(await builtinStt.meetingAvailable!()).toBe(false)
+    const request = () => builtinStt.transcribeMeeting!('clip', undefined, new AbortController().signal)
+    await expect(request()).rejects.toThrow('MEETING_INVALID')
+    await expect(request()).rejects.toThrow('MEETING_QUOTA')
+    expect(send.mock.calls[1][1].body.get('speakerCount')).toBeNull()
+    expect(consumeFn).not.toHaveBeenCalled()
+  })
+})

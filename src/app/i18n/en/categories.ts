@@ -4,6 +4,8 @@ export const categories = {
   // Mood is a facet, not a navigation axis (identity rule §1) — no lens.mood.
   'categories.lens.category': 'Category',
   'categories.lens.time': 'Time',
+  'categories.projectSuggestions': 'Suggested by AI',
+  'categories.projectHint': 'Review the name and notes before adding them to your projects.',
   'categories.lens.project': 'Project',
   'categories.lens.person': 'People',
   'categories.lens.place': 'Place',
@@ -12,8 +14,8 @@ export const categories = {
   'categories.empty.title': 'Categories will emerge as you write',
   'categories.empty.subtitle': 'Write a few entries and AI will sort them for you',
   'categories.empty.action': 'Write an entry',
-  'categories.title': 'Category Map',
-  'categories.counts.emergedSuffix': 'emerged categories',
+  'categories.title': 'Categories',
+  'categories.counts.emergedSuffix': 'categories',
   'categories.counts.itemsSuffix': 'items',
   'categories.counts.llmHint': 'Auto-discovered by LLM',
 

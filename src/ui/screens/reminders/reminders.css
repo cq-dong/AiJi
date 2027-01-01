@@ -1,0 +1,110 @@
+.reminders-page {
+  --reminder-clock: 4rem;
+  --reminder-gap: 12px;
+  --reminder-late: #a13d24;
+  min-height: 100%;
+  padding: 12px 20px 24px;
+  overflow-wrap: anywhere;
+}
+.dark .reminders-page { --reminder-late: #ffb39e; }
+
+.reminders-page :is(a, button, input):focus-visible {
+  outline: 2px solid rgb(var(--c-pri));
+  outline-offset: -2px;
+}
+.reminders-page :is(a, button) {
+  scroll-margin-block: 56px calc(144px + var(--safe-bottom, 0px));
+}
+.reminders-new, .reminders-history, .reminder-actions button, .reminder-note, .reminder-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 44px;
+  min-width: 44px;
+  border-radius: 8px;
+}
+.reminders-new {
+  font-size: 14px;
+  font-weight: 500;
+  color: rgb(var(--c-pri));
+}
+.reminders-empty {
+  max-width: 20rem;
+  margin: clamp(52px, 14vh, 120px) auto 32px;
+  text-align: center;
+  text-wrap: balance;
+}
+.reminders-group { margin-top: 24px; }
+.reminders-group[data-period="overdue"] :is(h2, .reminder-time) { color: var(--reminder-late); }
+.reminders-group li + li { margin-top: 8px; }
+
+/* 外层圆角裁剪的抗锯齿会透出底色。只保留滑开后操作按钮自身的圆角。 */
+.reminders-page .reminder-swipe { border-radius: 0; }
+.reminders-page .reminder-swipe > .bg-card { background: var(--folio-paper); }
+.reminder-edit, .reminder-past {
+  display: grid;
+  grid-template-columns: var(--reminder-clock) minmax(0, 1fr) auto;
+  gap: var(--reminder-gap);
+  width: 100%;
+  min-height: 44px;
+  text-align: left;
+  align-items: start;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.reminder-edit {
+  padding-block: 12px 4px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+.reminder-time {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  font-variant-numeric: tabular-nums;
+  color: rgb(var(--c-pri));
+}
+.reminder-time > span {
+  font-size: 13px;
+  font-weight: 400;
+  color: rgb(var(--c-t2));
+}
+.reminder-actions {
+  margin-left: calc(var(--reminder-clock) + var(--reminder-gap));
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 24px;
+  max-width: 17rem;
+  color: rgb(var(--c-t2));
+  font-size: 13px;
+}
+.reminder-actions > button:first-child { color: rgb(var(--c-pri)); }
+.reminder-actions:has(.reminder-note) { justify-content: space-between; column-gap: 8px; }
+.reminder-actions > *, .reminder-note { white-space: nowrap; }
+.reminder-swipe button:disabled { opacity: .6; }
+.reminders-history {
+  width: 100%;
+  gap: 8px;
+  justify-content: flex-start;
+  color: rgb(var(--c-t2));
+  font-size: 14px;
+}
+.reminder-past {
+  padding-top: 8px;
+  font-size: 15px;
+}
+.reminder-past .reminder-time, .reminder-clear { color: rgb(var(--c-t2)); }
+.reminder-clear { width: 44px; }
+.reminders-new:active, .reminder-swipe :is(button, a):active, .reminders-history:active {
+  background-color: rgb(var(--c-priS));
+}
+@media (max-width: 374px) {
+  .reminders-page {
+    --reminder-clock: 3.5rem;
+    --reminder-gap: 8px;
+    padding-inline: 16px;
+  }
+  .reminder-actions { margin-left: 0; }
+}

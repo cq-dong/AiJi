@@ -27,9 +27,8 @@ export default defineConfig({
         name: 'AiJi · AI 记',
         short_name: 'AiJi',
         description: '通用的「记」的工具',
-        // 与 meta theme-color (#f5f7fa) + background_color 对齐 —— 原此处 #4f46e5 与 meta 不一致（minor）。
-        theme_color: '#f5f7fa',
-        background_color: '#f5f7fa',
+        theme_color: '#fffefa',
+        background_color: '#fffefa',
         display: 'standalone',
         start_url: '/',
         icons: [
@@ -47,7 +46,7 @@ export default defineConfig({
       workbox: {
         navigateFallback: 'index.html',
         // 图和字体也要随 PWA 离线可用，保留 Workbox 默认脚本和 HTML 缓存。
-        globPatterns: ['**/*.{js,css,html}', 'print/*.{webp,woff2}', 'splash.webp'],
+        globPatterns: ['**/*.{js,css,html}', 'print/*.{webp,woff2}', 'favicon.svg', 'apple-touch-icon.png', 'icon-*.png'],
       },
     }),
   ],

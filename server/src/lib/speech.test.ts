@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { encodePcmToMp3, streamAsr, transcodeToPcm } from './speech.js'
+import { encodePcmToMp3, MAX_AUDIO_SECONDS, MAX_MEETING_SECONDS, streamAsr, transcodeMeetingToMp3, transcodeToPcm } from './speech.js'
 
 class Socket {
   static last: Socket
@@ -224,13 +224,13 @@ describe('speech lifecycle', () => {
   })
 })
 
-function wav(seconds: number): Buffer {
-  const bytes = Math.round(seconds * 16000) * 2
+function wav(seconds: number, rate = 16000, channels = 1): Buffer {
+  const bytes = Math.round(seconds * rate) * channels * 2
   const b = Buffer.alloc(44 + bytes)
   b.write('RIFF', 0); b.writeUInt32LE(36 + bytes, 4); b.write('WAVEfmt ', 8)
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22)
-  b.writeUInt32LE(16000, 24); b.writeUInt32LE(32000, 28)
-  b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(bytes, 40)
+  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(channels, 22)
+  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * channels * 2, 28)
+  b.writeUInt16LE(channels * 2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(bytes, 40)
   return b
 }
 
@@ -255,5 +255,33 @@ describe('real ffmpeg (local fixtures, no provider)', () => {
     const mp3 = await encodePcmToMp3(pcm)
     expect(mp3.length).toBeGreaterThan(1000)
     expect(mp3.length).toBeLessThan(pcm.length / 4)
+  })
+  it('encodes the entire meeting beyond 120s in mono at 16kHz and excludes MP3 padding from billing', async () => {
+    const { mp3, durationSec } = await transcodeMeetingToMp3(wav(121, 8000, 2))
+    expect(durationSec).toBe(121)
+    expect(mp3.length).toBeLessThan(121 * 5000)
+    // MPEG-2 Layer III, 16 kHz (sample-rate index 2), mono (channel mode 3).
+    const frame = mp3.findIndex((byte, i) => byte === 0xff && (mp3[i + 1] & 0xfe) === 0xf2)
+    expect(frame).toBeGreaterThanOrEqual(0)
+    expect((mp3[frame + 2] >> 2) & 3).toBe(2)
+    expect(mp3[frame + 3] >> 6).toBe(3)
+    const decoded = await transcodeToPcm(mp3)
+    expect(decoded.pcm.length).toBeGreaterThanOrEqual(121 * 32000)
+    expect(decoded.pcm.length).toBeLessThan(122 * 32000)
+  })
+  it('uses decoded sample counts for separate 30/60 minute limits and rounding', async () => {
+    expect(MAX_AUDIO_SECONDS).toBe(1800)
+    expect(MAX_MEETING_SECONDS).toBe(3600)
+    const audio = wav(1 + 1 / 16000)
+    expect((await transcodeMeetingToMp3(audio)).durationSec).toBe(2)
+    await expect(transcodeMeetingToMp3(audio, { maxDurationSec: 1 })).rejects.toThrow('STT_TOO_LONG')
+    await expect(transcodeMeetingToMp3(wav(0))).rejects.toThrow('STT_EMPTY')
+  })
+  it('cancels a live meeting conversion and enforces its deadline', async () => {
+    const controller = new AbortController()
+    const result = transcodeMeetingToMp3(wav(10), { signal: controller.signal })
+    controller.abort()
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(transcodeMeetingToMp3(wav(10), { timeoutMs: 1 })).rejects.toThrow('STT_TRANSCODE_TIMEOUT')
   })
 })

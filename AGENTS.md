@@ -38,7 +38,7 @@ ffmpeg-static，Node ≥22。独立 `package.json` / `node_modules` / `tsconfig.
 ```
 /                     前端 PWA（src/ 分层见 CLAUDE.md §3）
   src/ui/screens/     各屏实现（home/capture/detail/categories/summary/search/
-                      chat/settings/onboarding/drafts/trash/private/reminders/login/feedback）
+                      chat/settings/onboarding/drafts/trash/private/library/review/reminders/login/feedback）
   src/app/            router/store/query/di/i18n/session/accountStore/quotaStore
   src/domain/         types/account/plan/quota/dateRange（零 I/O）
   src/ports/          5 端口接口
@@ -89,11 +89,15 @@ cd android && JAVA_HOME=/tmp/jdk21/jdk-21.0.12.1+1/Contents/Home \
   `server/src/index.ts` 挂载。
 - `server/src/lib/*.ts`：业务工具（JWT 签发/校验、密码哈希、刷新令牌、限流、配额、
   HTTP 错误响应）。
-- 内置 STT 单文件上限 25 MiB、解码时长上限 30 分钟；转码和上游调用应响应请求取消并有时限。配额退款走原扣费日的预扣凭证；LLM 流式响应开始后沿用按次计费。
+- 普通内置 STT 单文件上限 25 MiB、解码时长上限 30 分钟；转码和上游调用应响应请求取消并有时限。配额退款走原扣费日的预扣凭证；LLM 流式响应开始后沿用按次计费。
 - `server/src/middleware/auth.ts`：JWT 校验中间件，受保护路由 `use(auth)`。
+- 会议录音使用鉴权的 `GET /api/stt/meeting` 检查配置和 `POST /api/stt/meeting` 整段识别，单文件 25 MiB、最多 60 分钟，按实扣语音额度。不要把已标为会议的录音发送给普通 STT，也不要自动重传待识别会议。后端运行时需要 `ali-oss`，生产开通和验证见[会议录音](docs/design/2026-12-31-meeting.md)及 CLAUDE.md §2。
 - 图文请求共用 `POST /api/llm/chat`，旧客户端的 `POST /api/vlm/chat` 复用同一处理器。请求体总计不超过 20 MiB，除图片数据外不超过 1 MiB。图片仅接受 user 消息中的内联 data URL。
 - 流式问答默认透传 SSE。客户端同时传 `stream: true` 与 `compactStream: true` 时，仅下发正文、结束原因和上游实际返回的 `[DONE]`。上游明确返回临时 5xx 且未指定 Retry-After 时最多重试一次，两次共用原额度预扣和超时。已开始的流不自动重放。
+- 提醒支持独立创建。`entryId` 为第一条关联笔记，`sourceEntryIds` 可选，存其他来源。任一来源撤回须隐藏并停止调度。Web 仅由 reminderScheduler 计时，原生仍保留系统预约。前端构建 `VITE_AIJI_MEETINGS=off` 时隐藏会议入口，不影响旧录音读取。
+- 录音书签 `AudioPart.bookmarks` 可选。正式记录和草稿在同步收发、导入、恢复时保留不超过 60 个有效、不重复的整秒，升序并小于音频时长。无效书签不能导致录音或笔记丢失。见 CLAUDE.md §2。
 - 云同步由 `server/src/routes/sync.ts` 处理。新端使用 `POST /api/sync/push-guarded`，旧端的 `POST /api/sync/push` 也校验删除条件。先部署服务端，旧服务不理解条件操作，禁止把条件删除回退到旧地址。过期清理须比对服务端 seq、deletedAt、updatedAt 和 30 天期限。正式条目、回收站、草稿共用媒体不能提前释放。失去最后引用的媒体立即退出用户配额，保留 30 天供离线设备补报引用，清理失败可重试。另有 `GET /api/sync/pull`、`GET /api/sync/status` 和 `GET|PUT /api/sync/media/:ref`。
+- 收藏和项目随 entry 同步。纯整理写入携带 `libraryOnly` 与基准版本，服务端只更新收藏、项目和修改时间。私密与删除冲突不能恢复到普通草稿。跨端联测在前后端依赖装好后，从根目录运行 `npx vitest run --config tests/integration/vitest.config.ts tests/integration`。
 - `server/src/db/index.ts`：better-sqlite3 单例 + schema 初始化。
 - `server/db/schema.sql`：DDL 事实源；改表结构先改这里。
 - `server/.env`：环境变量（gitignored），`server/.env.example` 为模板。
@@ -108,7 +112,7 @@ cd android && JAVA_HOME=/tmp/jdk21/jdk-21.0.12.1+1/Contents/Home \
 ## 6. i18n 体系（CLAUDE.md 未覆盖）
 
 - `src/app/i18n/{zh,en}/`：按屏拆分翻译文件（home/capture/detail/categories/
-  summary/search/chat/settings/onboarding/drafts/trash/private/reminders/login/feedback/common）。
+  summary/search/chat/settings/onboarding/drafts/trash/private/library/review/reminders/login/feedback/common）。
 - `src/app/i18n/useT.ts`：翻译 hook，`const t = useT()` → `t('key')`。
 - `src/app/i18n/index.ts`：聚合导出 + 语言切换。
 - **铁律**：新增 UI 文案必须同时加 zh + en 两个文件，缺一会导致运行时缺词。
@@ -125,6 +129,7 @@ cd android && JAVA_HOME=/tmp/jdk21/jdk-21.0.12.1+1/Contents/Home \
 
 ## 8. Git 工作流与发版
 
+- 用户要求大版本变更新开功能分支。涉及多个核心流程、同步或数据结构的改动，动手前先核对当前分支和已有工作区，单独切到 `feat/*`，保留可回退的基线。
 - 主开发分支：`v2.5`（当前）。功能分支 `feat/*` 开发 → 发版分支 `vX.Y` 承载发布。
 - **发版流程（APK）**：`npm pkg set version=X.Y.Z` → commit → `git tag vX.Y.Z` →
   push 分支 + tag → CI 出 `aiji.apk`。**tag 触发时 CI 断言 tag == package.json，

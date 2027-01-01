@@ -129,3 +129,70 @@ describe('webCapture durable recording checkpoints', () => {
     expect(remaining[0]!.durationSec).toBeGreaterThan(0)
   })
 })
+
+it('does not pretend to record when neither recorder nor live transcription is available', async () => {
+  vi.stubGlobal('MediaRecorder', undefined)
+  vi.stubGlobal('SpeechRecognition', undefined)
+  vi.stubGlobal('webkitSpeechRecognition', undefined)
+  await expect(webCapture.startAudio({ checkpoint: checkpoint() })).rejects.toThrow('mic-unavailable')
+  expect(trackStop).toHaveBeenCalled()
+  expect(listRecordingCheckpoints('owner-a')).toHaveLength(0)
+})
+
+it('reports transcript-only fallback so the UI does not promise audio bookmarks', async () => {
+  vi.stubGlobal('MediaRecorder', undefined)
+  vi.stubGlobal('SpeechRecognition', class { start() {} stop() {} })
+  const onStarted = vi.fn()
+  await webCapture.startAudio({ checkpoint: checkpoint(), onStarted })
+  expect(onStarted).toHaveBeenCalledWith(expect.any(Number), false)
+  await webCapture.stopAudio()
+  expect(listRecordingCheckpoints('owner-a')).toHaveLength(0)
+})
+
+it('pause drains a partial cluster and excludes the pause from stored time and speech previews', async () => {
+  const clock = vi.spyOn(Date,'now').mockReturnValue(10000)
+  const preview = vi.fn()
+  const previews: Preview[] = []
+  class Preview {
+    stop = vi.fn()
+    start() { previews.push(this) }
+    onresult!: (e: unknown) => void
+    say(text: string) {
+      this.onresult({resultIndex: 0, results: [{isFinal: true, 0: {transcript: text}}]})
+    }
+  }
+  class Pausable extends FakeMediaRecorder {
+    pause() { this.state = 'paused' }
+    resume() { this.state = 'recording' }
+    requestData() { this.emit('checkpoint|') }
+  }
+  vi.stubGlobal('SpeechRecognition', Preview)
+  vi.stubGlobal('MediaRecorder', Pausable)
+  try {
+    await webCapture.startAudio({checkpoint: checkpoint(), onFinal: preview})
+    const active = FakeMediaRecorder.instances[0]
+    expect(webCapture.canPauseAudio?.()).toBe(true)
+    previews[0].say('before')
+    clock.mockReturnValue(11200)
+    expect(webCapture.pauseAudio?.()).toBe(true)
+    expect(webCapture.pauseAudio?.()).toBe(false)
+    expect(previews[0].stop).toHaveBeenCalledOnce()
+    clock.mockReturnValue(71200)
+    previews[0].say('private conversation')
+    expect(webCapture.resumeAudio?.()).toBe(true)
+    expect(webCapture.resumeAudio?.()).toBe(false)
+    previews[0].say('late preview')
+    previews[1].say('after')
+    clock.mockReturnValue(73400)
+    active.emit('resumed|')
+    expect(webCapture.pauseAudio?.()).toBe(true)
+    clock.mockReturnValue(99000)
+    const result = await webCapture.stopAudio()
+    expect(result.durationSec).toBeCloseTo(3.4)
+    expect(await result.blob?.text()).toBe('checkpoint|resumed|checkpoint|')
+    expect(preview.mock.calls.map(args => args[0])).toEqual(['before','after'])
+    const raw = localStorage.getItem('aiji:recording-checkpoint:v1:capture-session')
+    expect(JSON.parse(raw!).durationSec).toBeCloseTo(3.4)
+    expect(trackStop).toHaveBeenCalledOnce()
+  } finally { clock.mockRestore() }
+})

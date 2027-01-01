@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Capacitor } from '@capacitor/core'
 import { motion } from 'framer-motion'
-import { Camera, Mic, Video, X } from 'lucide-react'
+import { Bookmark, BookmarkPlus, Camera, Clock3, Mic, Pause, Play, Undo2, UsersRound, Video, X } from 'lucide-react'
 import { cn } from '@/ui/components'
 import { di } from '@/app/di'
+import { useUiStore } from '@/app/store'
 import { getMicAnalyser } from '@/adapters/webCapture'
 import { haptic } from '@/ui/lib/haptics'
 import { useT } from '@/app/i18n/useT'
+import { MAX_BOOKMARKS, normalizeBookmarks } from '@/domain/audioBookmarks'
 import type { AudioPart, EntryPart, VideoPart } from '@/domain/types'
 import { acquireMediaUrl, invalidateMediaUrl, useMediaRevision } from '@/app/mediaCache'
+import { useMeetingTimeWarning } from './meetingTime'
 
 const KEYFRAMES =
   '@keyframes aji-wave { 0%,100% { transform: scaleY(0.35); } 50% { transform: scaleY(1); } } ' +
@@ -187,6 +190,11 @@ export function AutoGrowTextarea({
   )
 }
 
+function BookmarkCount({ count }: { count: number }) {
+  const t = useT()
+  return count === 1 ? t('capture.oneBookmark') : t('capture.bookmarkCount', { count })
+}
+
 // Native controls also work for media restored from another session. A lease
 // belongs to one revision of one ref, and must be released even on a late read.
 export function MediaPart({ part, preview, onRemove }: {
@@ -199,6 +207,7 @@ export function MediaPart({ part, preview, onRemove }: {
   const [loaded, setLoaded] = useState<{ revision: string; url?: string }>()
   const [failed, setFailed] = useState<string>()
   const audio = part.type === 'audio'
+  const bookmarkCount = audio ? normalizeBookmarks(part.bookmarks, part.durationSec).length : 0
 
   useEffect(() => {
     if (preview) return
@@ -214,11 +223,20 @@ export function MediaPart({ part, preview, onRemove }: {
 
   const current = loaded?.revision === revision ? loaded : undefined
   const url = preview ?? current?.url
-  const label = audio ? t('capture.voicePart', { duration: fmtDur(part.durationSec) }) : t('detail.partType.video')
+  const label = audio
+    ? t(part.meeting ? 'capture.meeting.part' : 'capture.voicePart', { duration: fmtDur(part.durationSec) })
+    : t('detail.partType.video')
+  const MediaIcon = audio ? (part.meeting ? UsersRound : Mic) : Video
   return <div className={audio ? 'capture-audio-part' : 'capture-media-part capture-video-part'} data-media-ref={part.ref}>
     <div className="capture-media-heading">
-      {audio ? <Mic size={16} /> : <Video size={16} />}
-      <span>{label}{!audio && ' · ' + fmtDur(part.durationSec)}</span>
+      <MediaIcon className="shrink-0" size={16} aria-hidden />
+      <span className="capture-media-title">
+        <span>{label}{!audio && ' · ' + fmtDur(part.durationSec)}</span>
+        {bookmarkCount > 0 && <span className="capture-media-bookmarks">
+          <Bookmark size={13} fill="currentColor" aria-hidden />
+          <BookmarkCount count={bookmarkCount} />
+        </span>}
+      </span>
       <button type="button" onClick={onRemove} aria-label={t(audio ? 'capture.aria.removeVoice' : 'capture.aria.removePart')}>
         <X size={17} />
       </button>
@@ -322,45 +340,123 @@ function RealtimeWave({ bars, barWidth, gap, maxHeight }: { bars: number; barWid
   return <canvas ref={canvasRef} style={{ width: cssWidth, height: maxHeight }} aria-hidden="true" />
 }
 
-// ── Compact voice recording bar (footer, non-fullscreen) ──
-// Wave 3 #2: recording no longer takes over main. Parts list + interim
-// bubble stay visible/scrollable; this compact bar sits at the footer with
-// a small waveform + elapsed timer + stop button.
-export function VoiceBar({
-  elapsed,
-  onStop,
-}: {
-  elapsed: number
-  onStop: () => void
-}) {
+// Keep timer ticks local. A suspended WebView can skip many ticks at once.
+function RecordingTimer({ pausedAt }: { pausedAt?: number }) {
   const t = useT()
+  const meeting = useUiStore(s => s.capture.recordingMeeting)
+  const startedAt = useUiStore(s => s.capture.recordingStartedAt)
+  const [mountedAt] = useState(Date.now)
+  const start = startedAt ?? mountedAt
+  const [now, setNow] = useState(Date.now)
+  const elapsed = Math.max(0, (pausedAt ?? now) - start) / 1000
+  useLayoutEffect(() => {
+    if (pausedAt != null) return
+    let timeout: number
+    const sync = () => {
+      window.clearTimeout(timeout)
+      const time = Date.now()
+      const ms = Math.max(0, time - start)
+      setNow(time)
+      timeout = window.setTimeout(sync, 1000 - ms % 1000)
+    }
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      document.removeEventListener('visibilitychange', sync)
+      window.clearTimeout(timeout)
+    }
+  }, [start, pausedAt])
   return (
-    <div
-      className="capture-voice-bar flex h-16 shrink-0 items-center gap-3 border-t border-brd bg-card px-4 animate-slide-up"
-      role="status"
-      aria-live="polite"
-    >
-      <div className="capture-voice-bar__wave flex items-center justify-center rounded-btn bg-priS text-pri">
-        <RealtimeWave bars={7} barWidth={2.5} gap={2} maxHeight={24} />
-      </div>
-      <div className="capture-voice-bar__status min-w-0 flex-1">
-        <span className="capture-voice-bar__label flex items-center gap-1.5 whitespace-nowrap text-[13px] font-medium text-pri">
-          <span
-            className="capture-voice-bar__dot inline-block size-2 shrink-0 rounded-full bg-pri"
-            style={{ animation: 'aji-pulse 1s ease-in-out infinite' }}
-          />
-          {t('capture.recording', { duration: fmtDur(elapsed) })}
+    <span className="capture-voice-bar__timer" role="timer" aria-live="off">
+      <span className="capture-voice-bar__label" aria-live="polite">
+        {pausedAt == null && <span className="capture-voice-bar__dot" aria-hidden />}
+        {t(pausedAt != null ? 'capture.pausedLabel' : meeting ? 'capture.meeting.recording' : 'capture.recordingLabel')}
+      </span>
+      {fmtDur(elapsed)}
+    </span>
+  )
+}
+
+function MeetingTimeNotice() {
+  const t = useT()
+  const { stage, limit } = useMeetingTimeWarning()
+  return <p className="capture-voice-bar__limit" aria-live="polite" aria-atomic="true">
+    {stage && <>
+      <Clock3 size={16} className="mt-0.5 shrink-0 text-pri" aria-hidden />
+      {stage === 'near' ? t('capture.meeting.nearLimit', { time: fmtDur(limit) }) : t('capture.meeting.limitReached')}
+    </>}
+  </p>
+}
+
+export function VoiceBar({ onStop }: { onStop: () => void }) {
+  const t = useT()
+  const meeting = useUiStore(s => s.capture.recordingMeeting)
+  const transcriptOnly = useUiStore(s => s.capture.transcriptOnly)
+  const canPause = useUiStore(s => s.capture.canPauseRecording)
+  const pausedAt = useUiStore(s => s.capture.recordingPausedAt)
+  const paused = pausedAt != null
+  const togglePause = useUiStore(s => paused ? s.resumeRecording : s.pauseRecording)
+  const toggleLabel = t(paused ? 'capture.resumeRecording' : 'capture.pauseRecording')
+  const [toggleFailed, setToggleFailed] = useState(false)
+  const bookmarks = useUiStore(s => s.capture.recordingBookmarks)
+  const mark = useUiStore(s => s.markRecording)
+  const undo = useUiStore(s => s.undoRecordingMark)
+  const markButton = useRef<HTMLButtonElement>(null)
+  const pauseButton = useRef<HTMLButtonElement>(null)
+  const count = bookmarks?.length ?? 0
+  const last = bookmarks?.at(-1)
+  const full = count >= MAX_BOOKMARKS
+
+  return (
+    <footer className="capture-voice-bar animate-slide-up">
+      {meeting && !transcriptOnly && <MeetingTimeNotice />}
+      {toggleFailed && <p role="alert" className="pt-2 text-center text-xs text-catFail">
+        {t(paused ? 'capture.resumeFailed' : 'capture.pauseFailed')}
+      </p>}
+      {transcriptOnly ? <p role="status" className="pb-1 text-center text-xs text-t2">{t('capture.transcriptOnly')}</p> :
+      <div className="capture-voice-bar__feedback">
+        <span role="status" aria-atomic="true" className={last === undefined ? 'sr-only' : 'capture-voice-bar__summary'}>
+          {last !== undefined && <>
+            <Bookmark size={15} fill="currentColor" aria-hidden />
+            <strong>{t('capture.markedAt', { time: fmtDur(last) })}</strong>
+            <span aria-hidden>·</span>
+          </>}
+          {full ? t('capture.bookmarkLimit', { count }) : <BookmarkCount count={count} />}
         </span>
+        {last !== undefined && (
+          <button type="button" className="capture-voice-bar__undo" aria-label={t('capture.undoRecordingMark')}
+            onClick={() => {
+              if (count === 1) (paused ? pauseButton : markButton).current?.focus({ preventScroll: true })
+              undo()
+            }}>
+            <Undo2 size={16} aria-hidden />
+            {t('capture.undo')}
+          </button>
+        )}
+      </div>}
+      <div className="capture-voice-bar__controls">
+        <div className="capture-voice-bar__indicator" aria-hidden>
+          {paused ? <Pause size={18} fill="currentColor" /> : (
+            <span className="capture-voice-bar__wave">
+              <RealtimeWave bars={7} barWidth={2.5} gap={2} maxHeight={24} />
+            </span>
+          )}
+        </div>
+        <RecordingTimer pausedAt={pausedAt} />
+        {!transcriptOnly && <button ref={markButton} type="button" className="capture-voice-bar__mark" disabled={paused || full}
+          aria-label={t('capture.markRecording')} onClick={mark}>
+          <BookmarkPlus size={18} aria-hidden />
+          {t('capture.markRecording')}
+        </button>}
+        {canPause && !transcriptOnly && <button ref={pauseButton} type="button" className="capture-voice-bar__pause"
+          aria-label={toggleLabel} title={toggleLabel} onClick={() => setToggleFailed(!togglePause())}>
+          {paused ? <Play size={21} fill="currentColor" aria-hidden /> : <Pause size={21} fill="currentColor" aria-hidden />}
+        </button>}
+        <button type="button" className="capture-voice-bar__stop" aria-label={t('capture.aria.stopRecording')} onClick={onStop}>
+          <span className="block size-5 rounded-[3px]" />
+        </button>
       </div>
-      <button
-        type="button"
-        onClick={onStop}
-        aria-label={t('capture.aria.stopRecording')}
-        className="capture-voice-bar__stop ml-auto flex size-12 shrink-0 items-center justify-center rounded-full bg-pri text-white cursor-pointer transition-all duration-base ease-out active:scale-95 focus-visible:ring-2 focus-visible:ring-pri/40 focus-visible:ring-offset-2 focus-visible:ring-offset-card outline-none"
-      >
-        <span className="block size-5 rounded-[3px] bg-white" />
-      </button>
-    </div>
+    </footer>
   )
 }
 
@@ -369,14 +465,27 @@ export function VoiceBar({
 // can see what's being captured without a full-screen takeover.
 export function InterimBubble({ liveTranscript }: { liveTranscript: string }) {
   const t = useT()
+  const meeting = useUiStore(s => s.capture.recordingMeeting)
+  const paused = useUiStore(s => s.capture.recordingPausedAt != null)
+  if (meeting) {
+    return <div className="capture-interim">
+      <p className="flex items-center gap-2 text-sm font-medium text-pri">
+        <UsersRound className="shrink-0" size={17} aria-hidden />
+        {t('capture.meeting.title')} · {meeting.speakerCount
+          ? t('capture.meeting.count', { count: meeting.speakerCount }) : t('capture.meeting.auto')}
+      </p>
+      <p className="capture-interim__text">{t('capture.meeting.pending')}</p>
+    </div>
+  }
+  if (!liveTranscript) return null
   return (
     <div className="capture-interim rounded-card border border-pri/20 bg-card p-3 animate-fade-in-up">
       <p className="capture-interim__label flex items-center gap-1.5 text-[11px] font-medium text-pri">
-        <span className="inline-block size-1.5 animate-pulse rounded-full bg-pri" />
-        {t('capture.transcribing')}
+        {!paused && <span className="inline-block size-1.5 animate-pulse rounded-full bg-pri" />}
+        {t(paused ? 'capture.pausedLabel' : 'capture.transcribing')}
       </p>
       <p className="capture-interim__text mt-1.5 min-h-[1.5em] text-[13px] leading-relaxed text-t2">
-        {liveTranscript || '…'}
+        {liveTranscript}
       </p>
     </div>
   )

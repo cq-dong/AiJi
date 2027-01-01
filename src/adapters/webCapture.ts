@@ -38,6 +38,21 @@ let micAnalyser: AnalyserNode | null = null
 let recognition: SpeechRecognitionLike | null = null
 let chunks: Blob[] = []
 let startedAt = 0
+let pausedAt: number | undefined
+let restartPreview: (() => void) | undefined
+
+function elapsedSeconds() {
+  return Math.max(0.1, ((pausedAt ?? Date.now()) - startedAt) / 1000)
+}
+
+function stopPreview() {
+  const current = recognition
+  recognition = null
+  if (!current) return
+  // Late native callbacks must never reach a resumed or different recording.
+  try { current.stop() } catch { /* already ended */ }
+}
+
 let checkpointWriter: {
   sessionId: string
   nextSeq: number
@@ -120,19 +135,24 @@ export const webCapture: CapturePort = {
     })
   },
 
-  async startAudio({ onInterim, onFinal, checkpoint }) {
+  async startAudio({ onInterim, onFinal, checkpoint, onStarted }) {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('mic-unavailable')
     // t2s 字典预加载与 getUserMedia 并行——权限弹窗期间加载，不增启动延迟。
-    const chineseReady = ensureChinese()
+    // An opted-in meeting goes to the meeting service only on save. Do not
+    // send a second copy to a platform WebSpeech service during recording.
+    const meeting = !!checkpoint?.meeting
+    const chineseReady = meeting ? Promise.resolve() : ensureChinese()
     // getUserMedia throws NotAllowedError (denied) / NotFoundError (no mic) / SecurityError (insecure context).
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream = await navigator.mediaDevices.getUserMedia({ audio: meeting ? { channelCount: { ideal: 1 } } : true })
 
     chunks = []
+    pausedAt = undefined
+    restartPreview = undefined
     checkpointWriter = null
     startedAt = Date.now()
     if (typeof MediaRecorder !== 'undefined') {
       try {
-        recorder = new MediaRecorder(stream)
+        recorder = meeting ? new MediaRecorder(stream, { audioBitsPerSecond: 40_000 }) : new MediaRecorder(stream)
         const mime = recorder.mimeType || 'audio/webm'
         if (checkpoint) {
           const writer = { sessionId: checkpoint.sessionId, nextSeq: 0, written: 0, failed: false, chain: Promise.resolve() }
@@ -143,6 +163,8 @@ export const webCapture: CapturePort = {
             if (checkpointWriter !== writer || writer.failed) return
             const seq = writer.nextSeq++
             const chunk = e.data
+            // Use capture time, not the time the asynchronous write finishes.
+            const durationSec = elapsedSeconds()
             writer.chain = writer.chain.then(async () => {
               let lastError: unknown
               for (let attempt = 0; attempt < 2 && !writer.failed; attempt++) {
@@ -151,7 +173,7 @@ export const webCapture: CapturePort = {
                   writer.written = seq + 1
                   updateRecordingCheckpoint(writer.sessionId, {
                     chunkCount: writer.written,
-                    durationSec: Math.max(0.1, (Date.now() - startedAt) / 1000),
+                    durationSec,
                     updatedAt: Date.now(),
                   })
                   return
@@ -186,10 +208,15 @@ export const webCapture: CapturePort = {
         stream = null
         recorder = null
       }
-    } else if (checkpoint) {
-      const writer = { sessionId: checkpoint.sessionId, nextSeq: 0, written: 0, failed: false, chain: Promise.resolve() }
-      if (beginRecordingCheckpoint({ ...checkpoint, mime: 'audio/webm' })) checkpointWriter = writer
     }
+
+    const Ctor = meeting ? undefined : getSpeechRecognitionCtor()
+    if (!recorder) {
+      stream?.getTracks().forEach(t => t.stop())
+      stream = null
+      if (!Ctor) throw new Error('mic-unavailable')
+    }
+    onStarted?.(startedAt, !!recorder)
 
     // 波形抽头：建立 analyser 供 getMicAnalyser() 读取。失败静默——波形降级为 CSS 假条。
     // （stream 可能因上方 MediaRecorder 降级路径被置 null，此时跳过抽头。）
@@ -207,36 +234,63 @@ export const webCapture: CapturePort = {
       micAnalyser = null
     }
 
-    const Ctor = getSpeechRecognitionCtor()
     if (Ctor) {
       // 挂 onresult 前确保 t2s 字典就绪（onresult 是同步回调，不可在其内 await）。
       await chineseReady
-      recognition = new Ctor()
-      recognition.lang = 'zh-CN'
-      recognition.continuous = true
-      recognition.interimResults = true
-      // WebSpeech 在部分系统上忽略 lang='zh-CN' 仍输出繁体（引擎回退系统语种），统一 t2s 转简体。
-      recognition.onresult = (ev) => {
-        // 字典未加载完成（import 失败极端路径）→ 退回原文不转。
-        const t2s: (str: string) => string = chineseMod ? chineseMod.t2s : (str) => str
-        let interim = ''
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {
-          const r = ev.results[i]
-          if (r.isFinal) onFinal?.(t2s(r[0].transcript))
-          else interim += r[0].transcript
+      restartPreview = () => {
+        try {
+          const preview = new Ctor()
+          recognition = preview
+          preview.lang = 'zh-CN'
+          preview.continuous = true
+          preview.interimResults = true
+          preview.onresult = (ev) => {
+            if (recognition !== preview || pausedAt !== undefined) return
+            const t2s: (str: string) => string = chineseMod ? chineseMod.t2s : (str) => str
+            let interim = ''
+            for (let i = ev.resultIndex; i < ev.results.length; i++) {
+              const r = ev.results[i]
+              if (r.isFinal) onFinal?.(t2s(r[0].transcript))
+              else interim += r[0].transcript
+            }
+            if (interim) onInterim?.(t2s(interim))
+          }
+          preview.onerror = () => { /* audio capture is independent */ }
+          preview.start()
+        } catch {
+          stopPreview()
+          if (!recorder) throw new Error('mic-unavailable')
         }
-        if (interim) onInterim?.(t2s(interim))
       }
-      recognition.onerror = () => { /* swallow; recording continues without live preview */ }
-      try { recognition.start() } catch { /* already running or unsupported */ }
+      restartPreview()
     }
   },
 
+  canPauseAudio() {
+    return !!recorder && typeof recorder.pause === 'function' && typeof recorder.resume === 'function'
+  },
+  pauseAudio() {
+    if (!recorder || recorder.state !== 'recording' || pausedAt !== undefined) return false
+    try { recorder.pause() } catch { return false }
+    pausedAt = Date.now()
+    stopPreview()
+    // Flush the last partial cluster so a kill while paused can recover it.
+    try { recorder.requestData() } catch { /* timeslice still provides checkpoints */ }
+    return true
+  },
+  resumeAudio() {
+    if (!recorder || recorder.state !== 'paused' || pausedAt === undefined) return false
+    try { recorder.resume() } catch { return false }
+    startedAt += Math.max(0, Date.now() - pausedAt)
+    pausedAt = undefined
+    restartPreview?.()
+    return true
+  },
   async stopAudio() {
-    const durationSec = Math.max(0.1, (Date.now() - startedAt) / 1000)
+    const durationSec = elapsedSeconds()
     const stoppingWriter = checkpointWriter
-    try { recognition?.stop() } catch { /* noop */ }
-    recognition = null
+    stopPreview()
+    restartPreview = undefined
     let blob: Blob | undefined
     let mime = 'audio/webm'
     if (recorder && recorder.state !== 'inactive') {
@@ -262,6 +316,7 @@ export const webCapture: CapturePort = {
     const ref = stoppingWriter ? `audio-${stoppingWriter.sessionId}` : `audio-${crypto.randomUUID()}`
     recorder = null
     stream = null
+    pausedAt = undefined
     chunks = []
     checkpointWriter = null
     micAnalyser = null

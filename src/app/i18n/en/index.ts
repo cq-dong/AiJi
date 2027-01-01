@@ -1,3 +1,8 @@
+import { libraryEn } from '@/ui/screens/library/strings'
+import { reviewEn } from '@/ui/screens/review/strings'
+import { bookmarkEn } from '@/ui/screens/detail/bookmarkStrings'
+import { focusEn } from '@/ui/screens/chat/focusStrings'
+import { searchFocusEn } from '@/ui/screens/search/focusStrings'
 import { timelineEn } from '@/ui/screens/home/strings'
 import { detailFolioEn } from '@/ui/screens/detail/strings'
 import { captureFolioEn } from '@/ui/screens/capture/strings'
@@ -28,7 +33,7 @@ import { reminders } from './reminders'
 import { feedback } from './feedback'
 
 const merged = {
-  ...privateEn, ...timelineEn, ...detailFolioEn, ...captureFolioEn, ...folioEn, ...common, ...highlightEn, ...shellEn, ...bubbleEn, ...actionEn, ...home, ...capture, ...detail, ...quote, ...categories, ...summary, ...search,
+  ...libraryEn, ...reviewEn, ...bookmarkEn, ...focusEn, ...searchFocusEn, ...privateEn, ...timelineEn, ...detailFolioEn, ...captureFolioEn, ...folioEn, ...common, ...highlightEn, ...shellEn, ...bubbleEn, ...actionEn, ...home, ...capture, ...detail, ...quote, ...categories, ...summary, ...search,
   ...settings, ...modelEn, ...planEn, ...onboarding, ...chat, ...login, ...drafts, ...trash, ...reminders, ...feedback,
 }
 

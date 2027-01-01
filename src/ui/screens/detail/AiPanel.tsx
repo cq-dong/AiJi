@@ -15,7 +15,7 @@ import {
 import { categoryLabel, relativeTime, tagLabel } from './helpers'
 import './detail.css'
 
-export type AiState = 'ready' | 'processing' | 'failed'
+export type AiState = 'ready' | 'processing' | 'failed' | 'waiting'
 
 // footer 操作钮：图标+文字的 quiet ghost 风格（编辑/重处理），删除单独 catFail。
 const actionCls =
@@ -68,7 +68,7 @@ function ReadyBody({
   ai: EntryAi
   categories: Category[]
   tags: Tag[]
-  onReprocess: () => void
+  onReprocess?: () => void
   onEdit: () => void
   onDelete: () => void
 }) {
@@ -119,10 +119,10 @@ function ReadyBody({
           <Pencil size={13} strokeWidth={2.2} />
           {t('common.edit')}
         </button>
-        <button type="button" onClick={onReprocess} className={`${actionCls} text-t2`}>
+        {onReprocess && <button type="button" onClick={onReprocess} className={`${actionCls} text-t2`}>
           <RefreshCw size={13} strokeWidth={2.2} />
           {t('detail.reprocess')}
-        </button>
+        </button>}
         <button type="button" onClick={onDelete} className={`${actionCls} detail-quiet-action--danger`}>
           <Trash2 size={13} strokeWidth={2.2} />
           {t('common.delete')}
@@ -151,7 +151,7 @@ function ProcessingBody() {
   )
 }
 
-function FailedBody({ error, onReprocess, onManualEdit }: { error?: string; onReprocess: () => void; onManualEdit: () => void }) {
+function FailedBody({ error, onReprocess, onManualEdit }: { error?: string; onReprocess?: () => void; onManualEdit: () => void }) {
   const t = useT()
   // D25: 显示具体失败原因，让用户能判断是该配 BYOK key、补转写文本，还是单纯网络抖动重试。
   // .includes 检查的是原始 error 文本（适配器落库的原始码/消息），不本地化；仅输出 hint 本地化。
@@ -166,11 +166,11 @@ function FailedBody({ error, onReprocess, onManualEdit }: { error?: string; onRe
   return (
     <div className="flex flex-col gap-3">
       <p className="text-[14px] font-bold text-catFail">{t('detail.failed')}</p>
-      <p className="break-words text-[13px] leading-[1.8] text-t2">{hint}</p>
+      {(onReprocess || error) && <p className="break-words text-[13px] leading-[1.8] text-t2">{hint}</p>}
       <div className="flex items-center gap-2">
-        <Button type="button" variant="primary" className="bg-catFail" onClick={onReprocess}>
+        {onReprocess && <Button type="button" variant="primary" className="bg-catFail" onClick={onReprocess}>
           {t('common.retry')}
-        </Button>
+        </Button>}
         <Button type="button" variant="secondary" onClick={onManualEdit}>
           {t('detail.manualEdit')}
         </Button>
@@ -183,6 +183,7 @@ export function AiPanel({
   state,
   ai,
   processError,
+  deferredReason,
   onReprocess,
   onEdit,
   onManualEdit,
@@ -193,7 +194,8 @@ export function AiPanel({
   state: AiState
   ai?: EntryAi
   processError?: string
-  onReprocess: () => void
+  deferredReason?: 'offline' | 'quota'
+  onReprocess?: () => void
   onEdit: () => void
   onManualEdit: () => void
   onDelete: () => void
@@ -219,6 +221,7 @@ export function AiPanel({
           {t('detail.folio.ai')}
           <span className="detail-ai-preview">
             {ready && !expanded && ai.tags.slice(0, 2).map((slug) => <span key={slug}>#{tagLabel(slug, tags)}</span>)}
+            {state === 'waiting' && !expanded && t('detail.savedWaiting')}
             {state === 'processing' && !expanded && t('detail.aiProcessing')}
             {state === 'failed' && !expanded && <span className="text-catFail">{t('detail.failed')}</span>}
           </span>
@@ -233,6 +236,10 @@ export function AiPanel({
           </>
         )}
         {state === 'ready' && !ai && <p className="text-[12px] text-t3">{t('detail.noAiResult')}</p>}
+        {expanded && state === 'waiting' && <div className="flex flex-col gap-3">
+          <p className="text-sm leading-relaxed text-t2">{t(deferredReason === 'quota' ? 'detail.waitQuota' : 'detail.waitOnline')}</p>
+          {onReprocess && <Button type="button" variant="secondary" onClick={onReprocess}>{t('detail.reprocess')}</Button>}
+        </div>}
         {expanded && state === 'processing' && <ProcessingBody />}
         {state === 'failed' && <FailedBody error={processError} onReprocess={onReprocess} onManualEdit={onManualEdit} />}
         {expanded && children}

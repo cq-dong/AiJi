@@ -1,4 +1,5 @@
-import { contextForNotes } from './contentRevision'
+import { historyText } from './chatReferences'
+import { noteContextStart } from './contentRevision'
 import type { ChatCite, ChatMessage, Conversation, Entry, EntryAi, EntryEmbedding } from '@/domain/types'
 import { dateKey, toCite } from '@/ui/screens/chat/helpers'
 import { semanticArm, mergeCites, queryVectorCache, DEFAULT_EMBEDDING_MODEL } from '@/app/semanticRecall'
@@ -72,12 +73,12 @@ export function stripStreamingFlags(conv: Conversation): Conversation {
 
 // 取最近 N 条完整对话，跳过失败、中断、流式占位、操作回执和空消息。
 // 每条附本地日期以解析跨天指代。当前问题由调用方另行追加。
-export function chatHistory(conv: Conversation | null, limit: number): { role: 'user' | 'assistant'; content: string; date?: string }[] {
+export function chatHistory(conv: Conversation | null, limit: number, entries: Entry[] = []): { role: 'user' | 'assistant'; content: string; date?: string }[] {
   if (!conv) return []
   return conv.messages
     .filter((m) => !m.error && !m.interrupted && !m.streaming && !m.kind && m.content.trim())
     .slice(-limit)
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 2400), date: dateKey(m.createdAt) }))
+    .map((m) => ({ role: m.role, content: historyText(m, entries).slice(0, 2400), date: dateKey(m.createdAt) }))
 }
 
 // 读取设置、生成问句向量和读取向量表共用这段等待时间，后台回填独立执行。
@@ -237,27 +238,32 @@ export async function embedEntryNow(entry: Entry, ai: EntryAi): Promise<void> {
 // 回答结束后异步更新摘要。未压缩消息超过 10 条时，保留最近 6 条，压缩此前的有效对话。
 export async function maybeRollSummary(conv: Conversation): Promise<void> {
   const revision = getOwnerRevision()
-  if (contextForNotes(conv, useUiStore.getState().entries) !== conv) return
   if (typeof di.llm.summarizeConversation !== 'function') return
   try {
     const total = conv.messages.length
-    // 防御：summarizedCount 越界（杀进程恢复/历史脏数据）按 0 重算。
-    let start = conv.summarizedCount ?? 0
-    if (start < 0 || start > total) start = 0
+    if (total <= 10) return
+    const end = total - CHAT_HISTORY_WINDOW
+    const entries = useUiStore.getState().entries
+    // Only the prefix enters this request. A hidden note in that prefix
+    // invalidates its summary, not the rest of the conversation forever.
+    const prefix = conv.messages.slice(0, end)
+    const floor = noteContextStart(prefix, entries)
+    const prior = conv.summarizedCount ?? 0
+    const reusable = (conv.summaryStart ?? 0) >= floor && prior >= floor && prior <= total
+    const start = reusable ? prior : floor
     if (total - start <= 10) return
-    const end = total - 6
-    const chunk = conv.messages
-      .slice(start, end)
+    const chunk = prefix
+      .slice(start)
       .filter((m) => !m.error && !m.interrupted && !m.streaming && !m.kind && m.content.trim())
-      .map((m) => ({ role: m.role, content: m.content.slice(0, 2400), date: dateKey(m.createdAt) }))
+      .map((m) => ({ role: m.role, content: historyText(m, entries).slice(0, 2400), date: dateKey(m.createdAt) }))
     if (chunk.length === 0) return
-    const summary = await di.llm.summarizeConversation(conv.rollingSummary ?? null, chunk)
-    if (!summary || !chatExists(conv.id, revision) || contextForNotes(conv, useUiStore.getState().entries) !== conv) return
+    const summary = await di.llm.summarizeConversation(reusable ? conv.rollingSummary ?? null : null, chunk)
+    if (!summary || !chatExists(conv.id, revision) || noteContextStart(prefix, useUiStore.getState().entries) !== floor) return
     // 摘要生成期间可能有新消息、重试或删除。读取最新会话，仅更新仍存在的会话的摘要。
     const cur = useUiStore.getState().conversation
     const base = cur?.id === conv.id ? cur : await di.storage.getConversation(conv.id)
-    if (!base || !chatExists(conv.id, revision) || (base.summarizedCount ?? 0) >= end) return
-    const next: Conversation = { ...base, rollingSummary: summary, summarizedCount: Math.min(end, base.messages.length) }
+    if (!base || !chatExists(conv.id, revision) || ((base.summarizedCount ?? 0) >= end && (base.summarizedCount ?? 0) <= base.messages.length)) return
+    const next: Conversation = { ...base, rollingSummary: summary, ...(floor || base.summaryStart ? { summaryStart: floor } : {}), summarizedCount: Math.min(end, base.messages.length) }
     if (cur?.id === conv.id) useUiStore.setState({ conversation: next })
     await di.storage.saveConversation(next, { updateOnly: true, messageIds: [] })
   } catch (e) {

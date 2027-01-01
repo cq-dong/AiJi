@@ -28,8 +28,8 @@ function fmtMDHM(iso: string): string {
 
 // Localized month-year label: zh → 「2026年7月」, en → 「July 2026」。
 // 用于月期间的 base 标签（periodLabel / periodLabels 共用）。
-function fmtMonthYear(d: Date): string {
-  const locale = getCurrentLang() === 'zh' ? 'zh-CN' : 'en-US'
+function fmtMonthYear(d: Date, language = getCurrentLang()): string {
+  const locale = language === 'zh' ? 'zh-CN' : 'en-US'
   return new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'long' }).format(d)
 }
 
@@ -149,6 +149,7 @@ function periodLabels(
   ref: Date,
   isCurrent: boolean,
   offset: number,
+  language = getCurrentLang(),
 ): { label: string; dateLabel: string } {
   if (scope === 'day') {
     const date = fmtMD(ref)
@@ -157,7 +158,7 @@ function periodLabels(
     return { label: date, dateLabel: date }
   }
   if (scope === 'month') {
-    const base = fmtMonthYear(ref)
+    const base = fmtMonthYear(ref, language)
     if (isCurrent) return { label: t('summary.period.thisMonth'), dateLabel: base }
     if (offset === 1) return { label: t('summary.period.lastMonth'), dateLabel: base }
     return { label: base, dateLabel: base }
@@ -171,15 +172,15 @@ function periodLabels(
 }
 
 // 从今日向后走 N 期，产出 PeriodInfo[]（newest-on-top）。基于 shiftRef 逐期回退。
-export function lastRanges(scope: AggregateScopeType, count: number = SCOPE_COUNT[scope]): PeriodInfo[] {
-  const now = new Date()
+export function lastRanges(scope: AggregateScopeType, count: number = SCOPE_COUNT[scope],
+  now = new Date(), language = getCurrentLang()): PeriodInfo[] {
   const currentRange = scopeRange(scope, now)
   const result: PeriodInfo[] = []
   let ref = new Date(now)
   for (let i = 0; i < count; i++) {
     const range = scopeRange(scope, ref)
     const isCurrent = range === currentRange
-    const { label, dateLabel } = periodLabels(scope, ref, isCurrent, i)
+    const { label, dateLabel } = periodLabels(scope, ref, isCurrent, i, language)
     result.push({ range, label, dateLabel, ref: new Date(ref), isCurrent })
     ref = shiftRef(scope, ref, -1)
   }

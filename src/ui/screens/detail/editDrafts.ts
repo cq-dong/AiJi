@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { getCurrentOwner } from '@/app/currentOwner'
 import type { EntryPart } from '@/domain/types'
+import { detailText } from './helpers'
 
 export interface EditScope { ownerId: string; entryId: string }
 export interface AiEditValue { title: string; summary: string; category: string; tagsText: string }
@@ -69,7 +70,7 @@ export function latestEditDraft(scope: EditScope): { kind?: EditKind; error: boo
 export function partEditValues(parts: EntryPart[]): PartEditValue[] {
   return parts.map((part) => ({
     type: part.type,
-    text: part.type === 'text' ? part.content : part.transcript ?? '',
+    text: detailText(part),
     ...(part.type === 'video' && part.caption !== undefined ? { caption: part.caption } : {}),
   }))
 }
@@ -83,7 +84,12 @@ export function applyPartEdits(parts: EntryPart[], draft: PartsEditValue): Entry
     const { text, caption } = draft.parts[i]
     if (part.type === 'text') return { ...part, content: text }
     const next = { ...part }
-    if (text !== (part.transcript ?? '')) next.transcript = text
+    if (text !== detailText(part)) {
+      next.transcript = text
+      // An empty meeting object means "transcribe again". A manual edit
+      // must be authoritative even on a later AI retry.
+      if (next.type === 'audio') delete next.meeting
+    }
     if (next.type === 'video' && caption !== undefined) next.caption = caption || undefined
     return next
   })

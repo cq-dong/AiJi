@@ -194,3 +194,19 @@ describe('注入与新会话重置', () => {
     expect(mocks.summarizeConversation).not.toHaveBeenCalled()
   })
 })
+
+it('跳过失效来源和旧摘要，以可见的新话题重建摘要', async () => {
+  const conv = mkConv(14, { rollingSummary: '旧的机密内容', summarizedCount: 2 })
+  conv.messages[1].sources = [{ id: 'moved', excerpt: '旧的机密内容' }]
+  useUiStore.setState({ conversation: conv })
+  await useUiStore.getState().sendMessage('继续新话题-rs9')
+  await vi.waitFor(() => expect(mocks.summarizeConversation).toHaveBeenCalled())
+  const [prior, chunk] = mocks.summarizeConversation.mock.calls[0] as [string | null, { content: string }[]]
+  expect(prior).toBeNull()
+  expect(chunk[0].content).toBe('第2条')
+  expect(chunk.at(-1)?.content).toBe('第9条')
+  await vi.waitFor(() => expect(lastSavedConv().summaryStart).toBe(2))
+  const { contextForNotes } = await import('../contentRevision')
+  const current = contextForNotes(lastSavedConv(), [{ id: 'e1', parts: [], status: 'ready', createdAt: '', updatedAt: '' }])
+  expect(current.rollingSummary).toBe('压缩后的摘要')
+})

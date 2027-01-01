@@ -1,4 +1,4 @@
-import { wrapQuote } from './quoteLayout'
+import { splitPages, wrapQuote } from './quoteLayout'
 
 export const themes = ['sail', 'night', 'bloom', 'paper'] as const
 export type Theme = typeof themes[number]
@@ -142,8 +142,53 @@ function floral(ctx: Pen, image: HTMLImageElement, art: CardArt) {
   if (art.signature) sign(ctx, 1238, '#aa381a')
 }
 
-// Preview and export both consume this file. No HTML captures or remote fonts.
-export async function renderQuote(art: CardArt): Promise<File> {
+// Single sentences use the illustrated print layouts above. Longer passages
+// grow down the page, keeping type legible and the picture clear of the text.
+const LONG_SIZE = 44
+const LEADING = 70
+const longFont = '550 ' + LONG_SIZE + 'px ' + SERIF
+
+function longPrint(ctx: Pen, art: CardArt, image: HTMLImageElement | null, lines: string[], page: string) {
+  const night = art.theme === 'night'
+  const bloom = art.theme === 'bloom'
+  const height = ctx.canvas.height
+  const ink = night ? '#fff4de' : bloom ? '#612715' : '#163c66'
+  const accent = night ? '#ffdc94' : bloom ? '#aa381a' : '#22588c'
+  ctx.fillStyle = night ? '#101e43' : bloom ? '#ffefdd' : '#fffdf6'
+  ctx.fillRect(0, 0, W, height)
+  if (image && bloom) {
+    const crop = image.width * 300 / 960
+    ctx.drawImage(image, 0, (image.height - crop) / 2, image.width, crop, 60, 60, 960, 300)
+  } else if (image) {
+    // Contain the original horizon without stretching or repeating its texture.
+    const crop = image.height * 0.43
+    ctx.drawImage(image, 0, image.height - crop, image.width, crop, 0, height - 580, W, 580)
+    const fade = ctx.createLinearGradient(0, height - 580, 0, height - 445)
+    fade.addColorStop(0, night ? '#101e43' : '#fffdf6')
+    fade.addColorStop(1, night ? '#101e4300' : '#fffdf600')
+    ctx.fillStyle = fade
+    ctx.fillRect(0, height - 580, W, 136)
+  }
+  const top = bloom ? 458 : 111
+  ctx.fillStyle = accent
+  ctx.font = '500 31px system-ui, sans-serif'
+  ctx.fillText([art.date, page].filter(Boolean).join('     ·     '), 92, top)
+  if (art.signature) sign(ctx, top, accent)
+  ctx.textAlign = 'left'
+  ctx.strokeStyle = night ? '#ffffff36' : bloom ? '#ac391c52' : '#bacadc'
+  ctx.lineWidth = 2
+  rule(ctx, top + 53)
+  ctx.font = longFont
+  ctx.fillStyle = ink
+  lines.forEach((line, i) => {
+    const y = top + 136 + i * LEADING
+    if (!image) rule(ctx, y + 36)
+    ctx.fillText(line, 94, y)
+  })
+  if (!image) wave(ctx, 926, height - 96, accent)
+}
+
+export async function prepareQuote(art: CardArt) {
   const [image] = await Promise.all([
     illustration(art.theme),
     document.fonts?.load('550 64px "AiJi Print"').catch(() => undefined),
@@ -153,12 +198,39 @@ export async function renderQuote(art: CardArt): Promise<File> {
   canvas.height = H
   const ctx = canvas.getContext('2d', { alpha: false })
   if (!ctx) throw new Error('NO_CANVAS')
-  ctx.textBaseline = 'middle'
-  if (!image) stationery(ctx, art)
-  else if (art.theme === 'bloom') floral(ctx, image, art)
-  else landscape(ctx, image, art)
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(value => value ? resolve(value) : reject(new Error('NO_PNG')), 'image/png')
-  })
-  return new File([blob], 'AiJi-' + Date.now() + '.png', { type: 'image/png' })
+  ctx.font = longFont
+  const lines = wrapQuote(art.text, 890, line => ctx.measureText(line).width)
+  const short = lines.length <= (art.theme === 'paper' ? 11 : art.theme === 'bloom' ? 9 : 7)
+  const pages = splitPages(lines)
+  if (!pages.length) throw new RangeError('EMPTY_CARD')
+  return {
+    count: pages.length,
+    async render(index: number) {
+      const rows = pages[index]
+      if (!rows) throw new RangeError('NO_PAGE')
+      const overhead = art.theme === 'paper' ? 340 : art.theme === 'bloom' ? 655 : 710
+      canvas.height = short ? H : Math.max(H, overhead + rows.length * LEADING)
+      ctx.textBaseline = 'middle'
+      let compact = short
+      if (compact) {
+        try {
+          if (!image) stationery(ctx, art)
+          else if (art.theme === 'bloom') floral(ctx, image, art)
+          else landscape(ctx, image, art)
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error
+          compact = false
+          canvas.height = Math.max(H, overhead + rows.length * LEADING)
+          ctx.textBaseline = 'middle'
+        }
+      }
+      if (!compact) longPrint(ctx, art, image, rows, pages.length > 1 ? (index + 1) + ' / ' + pages.length : '')
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(value => value ? resolve(value) : reject(new Error('NO_PNG')), 'image/png')
+      })
+      const suffix = pages.length > 1 ? '-' + (index + 1) : ''
+      return { file: new File([blob], 'AiJi-' + Date.now() + suffix + '.png', { type: 'image/png' }),
+        long: !compact, label: pages.length === 1 ? art.text : rows.join('\n') }
+    },
+  }
 }

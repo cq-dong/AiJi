@@ -1,7 +1,9 @@
+import { localDayKey, useLocalDay } from '@/app/useLocalDay'
+import { contextForNotes } from '@/app/contentRevision'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion, useTransform } from 'framer-motion'
-import { PenLine, Share2, Trash2, X } from 'lucide-react'
+import { BookOpen, FolderOpen, Star, PenLine, Share2, Trash2, X } from 'lucide-react'
 import { Button, SwipeableCard } from '@/ui/components'
 import { useUiStore } from '@/app/store'
 import { useT } from '@/app/i18n/useT'
@@ -35,6 +37,8 @@ export default function Home() {
   const categories = useUiStore((s) => s.categories)
   const aiByEntry = useUiStore((s) => s.aiByEntry)
   const rehydrate = useUiStore((s) => s.rehydrate)
+  const setFavorite = useUiStore((s) => s.setFavorite)
+  const [favoriteError, setFavoriteError] = useState(false)
   const trashEntry = useUiStore((s) => s.trashEntry)
 
   // 下拉刷新：重读 Dexie（local-first 语义下的 refresh）。指示器高度=pull 手势值。
@@ -44,7 +48,7 @@ export default function Home() {
 
   // 「今天」锚真实系统时钟（修复：曾锚最新条目日期——原型 seed 遗留，最新条目是几天前时
   // 其分组头/头部计数被错标「今天」）。空库同一天键，天然回落。
-  const todayKey = dateKey(new Date().toISOString())
+  const todayKey = localDayKey(useLocalDay())
   const [filter, setFilter] = useState<TimelineFilter>('all')
   const [category, setCategory] = useState('')
   const issueCount = useMemo(() => entries.filter((e) => matchesFilter(e, 'issues')).length, [entries])
@@ -85,10 +89,10 @@ export default function Home() {
         const list = await di.storage.listConversations()
         let top: Conversation | undefined
         for (const c of list) {
-          if (c.messages.length === 0) continue // 空会话不进历史（同 refreshChatList）
+          if (c.focusEntryIds || c.messages.length === 0) continue // 空会话不进历史（同 refreshChatList）
           if (!top || new Date(c.updatedAt).getTime() > new Date(top.updatedAt).getTime()) top = c
         }
-        return top
+        return top && contextForNotes(top, useUiStore.getState().entries)
       },
       // P-F ① 往日回响（2026-10-05）：标题摘录回退所需的 aiById 快照。读 live state
       // （getState 而非 render 作用域 aiMap——本 effect 只跑一次，闭包外的渲染值可能已旧）。
@@ -258,6 +262,22 @@ export default function Home() {
         }}
       />
 
+      {!isEmpty && filter === 'all' && !category && (
+        <div className="home-library">
+          <button type="button" onClick={() => navigate('/library?tab=favorites')}>
+            <Star aria-hidden />{t('library.favorites')}
+          </button>
+          <button type="button" onClick={() => navigate('/library')}>
+            <FolderOpen aria-hidden />{t('library.projects')}
+          </button>
+          <button type="button" onClick={() => navigate('/review')}>
+            <BookOpen aria-hidden />{t('review.title')}
+          </button>
+        </div>
+      )}
+      {favoriteError && <button className="min-h-11 text-sm text-catFail" type="button"
+        onClick={() => setFavoriteError(false)}><span role="alert">{t('review.favoriteError')}</span> ×</button>}
+
       {/* P-D 伙伴问候卡：问候语区之下、横幅之上（spec §4）。点卡片跳 /chat；× 当日 dismiss。
           P-F ②：问候缺席时同槽位补「上周回顾」卡（二选一，不同时出现）。 */}
       {greeting ? (
@@ -375,6 +395,18 @@ export default function Home() {
                           ]}
                         >
                           <TimelineCard entry={e} ai={ai} catLabel={cat?.label} />
+                          <button
+                            type="button"
+                            className="home-star"
+                            aria-label={t(e.favoriteAt ? 'home.unstar' : 'home.star', { title: e.title || ai?.titleSuggestion || t('home.card.untitled') })}
+                            aria-pressed={!!e.favoriteAt}
+                            onClick={() => {
+                              setFavoriteError(false)
+                              void setFavorite(e.id, !e.favoriteAt).catch(() => setFavoriteError(true))
+                            }}
+                          >
+                            <Star size={16} strokeWidth={1.6} fill={e.favoriteAt ? 'currentColor' : 'none'} aria-hidden />
+                          </button>
                           <button
                             type="button"
                             className="home-share"

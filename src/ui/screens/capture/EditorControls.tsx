@@ -1,6 +1,6 @@
 import {
   ArrowDown, ArrowUp, Bookmark, Camera, Check, Columns2, Image, KeyboardOff, LoaderCircle,
-  MapPin, Mic, Plus, Rows2, Trash2, Type, Undo2, X,
+  MapPin, Mic, Plus, Rows2, Trash2, Type, Undo2, UsersRound, X,
 } from 'lucide-react'
 import { getCurrentLang } from '@/app/currentLang'
 import { useT } from '@/app/i18n/useT'
@@ -78,10 +78,11 @@ function Tool({ label, icon, onClick, disabled, iconOnly = false, className = ''
   </button>
 }
 
-export function CaptureToolbar({ onText, onVoice, onCamera, onGallery, onUndo, onToggle, onRemoveText, onHide,
-  disabled, writing, canUndo, canStack, stacked, quotaBlocked }: {
+export function CaptureToolbar({ onText, onVoice, onMeeting, onCamera, onGallery, onUndo, onToggle, onRemoveText, onHide,
+  disabled, writing, canUndo, canStack, stacked }: {
   onText: () => void
   onVoice: () => void
+  onMeeting?: () => void
   onCamera: () => void
   onGallery: () => void
   onUndo: () => void
@@ -93,27 +94,31 @@ export function CaptureToolbar({ onText, onVoice, onCamera, onGallery, onUndo, o
   canUndo: boolean
   canStack: boolean
   stacked: boolean
-  quotaBlocked: boolean
 }) {
   const t = useT()
   if (writing) {
     return <div className="capture-toolbar capture-toolbar--writing">
-      <Tool label={t('capture.tool.voice')} icon={<Mic />} onClick={onVoice} disabled={disabled || quotaBlocked}
+      <Tool label={t('capture.tool.voice')} icon={<Mic />} onClick={onVoice} disabled={disabled}
         iconOnly className="capture-tool--voice-mini" />
       <Tool label={t('capture.insertText')} icon={<Plus />} onClick={onText} disabled={disabled} iconOnly />
-      <Tool label={t('capture.tool.gallery')} icon={<Image />} onClick={onGallery} disabled={disabled || quotaBlocked} iconOnly />
+      <Tool label={t('capture.tool.gallery')} icon={<Image />} onClick={onGallery} disabled={disabled} iconOnly />
       {onRemoveText && <Tool label={t('capture.aria.removeText')} icon={<Trash2 />} onClick={onRemoveText} iconOnly disabled={disabled} />}
       <Tool label={t('capture.undo')} icon={<Undo2 />} onClick={onUndo} disabled={disabled || !canUndo} iconOnly />
       <Tool label={t('capture.hideKeyboard')} icon={<KeyboardOff />} onClick={onHide} iconOnly className="capture-tool--dismiss" />
     </div>
   }
   return <div className="capture-toolbar capture-toolbar--dock">
-    <Tool label={t('capture.tool.voice')} icon={<Mic />} onClick={onVoice} disabled={disabled || quotaBlocked}
+    <Tool label={t('capture.tool.voice')} icon={<Mic />} onClick={onVoice} disabled={disabled}
       className="capture-tool--voice-primary" />
+    {onMeeting && <button type="button" className="capture-tool capture-tool--meeting" aria-haspopup="dialog"
+      aria-label={t('capture.meeting.title')} title={t('capture.meeting.title')} onClick={onMeeting} disabled={disabled}>
+      <UsersRound aria-hidden />
+      <span>{t('capture.meeting.tool')}</span>
+    </button>}
     <div className="capture-toolbar__group">
       <Tool label={t('capture.insertText')} icon={<Plus />} onClick={onText} disabled={disabled} iconOnly />
-      <Tool label={t('capture.tool.camera')} icon={<Camera />} onClick={onCamera} disabled={disabled || quotaBlocked} iconOnly />
-      <Tool label={t('capture.tool.gallery')} icon={<Image />} onClick={onGallery} disabled={disabled || quotaBlocked} iconOnly />
+      <Tool label={t('capture.tool.camera')} icon={<Camera />} onClick={onCamera} disabled={disabled} iconOnly />
+      <Tool label={t('capture.tool.gallery')} icon={<Image />} onClick={onGallery} disabled={disabled} iconOnly />
       {canStack && <Tool label={t(stacked ? 'capture.pair' : 'capture.stack')} icon={stacked ? <Columns2 /> : <Rows2 />}
         onClick={onToggle} disabled={disabled} pressed={stacked} iconOnly />}
       <Tool label={t('capture.undo')} icon={<Undo2 />} onClick={onUndo} disabled={disabled || !canUndo} iconOnly />

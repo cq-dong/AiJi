@@ -16,20 +16,24 @@ export async function enqueue(
   ownerId: string,
   kind: SyncKind,
   id: string,
-  opts: Partial<Pick<OutboxRow, 'tombstone' | 'removal' | 'baseUpdatedAt' | 'standalone'>> = {},
+  opts: Partial<Pick<OutboxRow, 'tombstone' | 'removal' | 'baseUpdatedAt' | 'standalone' | 'libraryBase'>> & { after?: string } = {},
 ): Promise<void> {
   const tombstone = opts.tombstone ?? false
   const write = async () => {
     const current = await db.syncOutbox.where('[ownerId+kind+id]').equals([ownerId, kind, id]).first()
     const previous = current ? Date.parse(current.updatedAt) : 0
-    const updatedAt = new Date(Math.max(Date.now(), (previous || 0) + 1)).toISOString()
+    const { after, ...fields } = opts
+    const updatedAt = new Date(Math.max(Date.now(), (previous || 0) + 1, (Date.parse(after ?? '') || 0) + 1)).toISOString()
     // A new primary key ensures a delayed acknowledgement cannot delete this edit.
     if (current?.seq !== undefined) await db.syncOutbox.delete(current.seq)
     // Chat actions write the entry a second time after trash/recover.
     // Keep the original base through coalesced edits, including AI writes.
     const baseUpdatedAt = !tombstone && !current?.tombstone
       ? current?.baseUpdatedAt ?? opts.baseUpdatedAt : opts.baseUpdatedAt
-    await db.syncOutbox.add({ ownerId, kind, id, updatedAt, ...opts, tombstone, baseUpdatedAt })
+    // Keep the earliest base across coalesced edits. A mixed content change
+    // retains normal conflict recovery and is never treated as curation alone.
+    const libraryBase = opts.libraryBase && current ? current.libraryBase : opts.libraryBase
+    await db.syncOutbox.add({ ownerId, kind, id, updatedAt, ...fields, tombstone, baseUpdatedAt, libraryBase })
   }
   const transaction = Dexie.currentTransaction
   if (transaction) {

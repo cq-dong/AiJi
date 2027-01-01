@@ -274,3 +274,62 @@ describe('setKeySource — guest guard + persistence', () => {
     expect(mocks.saveSettings).not.toHaveBeenCalled()
   })
 })
+
+describe('本地优先，等待联网和额度', () => {
+  it('语音额度耗尽时保留原件，不向语音服务发送文件', async () => {
+    const { useQuotaStore } = await import('@/app/quotaStore')
+    accountMocks.session = session
+    mocks.getSettings.mockResolvedValue({ ...baseSettings, keySource: 'builtin' })
+    useQuotaStore.setState({quota:{sttUsedSec:120,sttLimitSec:120,llmUsed:0,llmLimit:20,aggUsed:0,aggLimit:5,resetAt:'2099-01-01T00:00:00Z'}})
+    try {
+      await useUiStore.getState().processEntry(audioEntry.id,true)
+      expect(mocks.transcribe).not.toHaveBeenCalled()
+      expect(mocks.classify).not.toHaveBeenCalled()
+      expect(mocks.saveEntry).toHaveBeenCalledWith(expect.objectContaining({
+        status:'offline-pending', deferredReason:'quota', parts:audioEntry.parts,
+      }))
+    } finally {
+      useQuotaStore.setState({quota:null})
+    }
+  })
+
+  it('仅文字额度用尽时，语音仍能转写，保留已成功的转写', async () => {
+    const { useQuotaStore } = await import('@/app/quotaStore')
+    accountMocks.session = session
+    mocks.getSettings.mockResolvedValue({ ...baseSettings, keySource: 'builtin' })
+    useQuotaStore.setState({quota:{sttUsedSec:0,sttLimitSec:120,llmUsed:20,llmLimit:20,aggUsed:0,aggLimit:5,resetAt:'2099-01-01T00:00:00Z'}})
+    let current = audioEntry
+    mocks.getEntry.mockImplementation(async()=>current)
+    mocks.saveEntry.mockImplementation(async (e:Entry)=>{current=e})
+    try {
+      await useUiStore.getState().processEntry(audioEntry.id,true)
+      expect(mocks.transcribe).toHaveBeenCalledOnce()
+      expect(mocks.classify).not.toHaveBeenCalled()
+      expect(current.status).toBe('offline-pending')
+      expect(current.parts[0]).toMatchObject({ref:'r1',transcript:'transcript text'})
+    } finally {
+      useQuotaStore.setState({quota:null})
+    }
+  })
+
+  it('断网不上传，回网只处理普通的待整理记录', async () => {
+    const get=useUiStore.getState
+    const work=get().processEntry
+    const original = get().entries
+    useUiStore.setState({online:false})
+    try {
+      await work(audioEntry.id,true)
+      expect(mocks.transcribe).not.toHaveBeenCalled()
+      expect(mocks.classify).not.toHaveBeenCalled()
+      expect(mocks.saveEntry).toHaveBeenCalledWith(expect.objectContaining({status:'offline-pending',deferredReason:'offline'}))
+      const pending = {...audioEntry, status:'offline-pending' as const}
+      const run=vi.fn().mockResolvedValue(undefined)
+      useUiStore.setState({online:true,processEntry:run,entries:[pending,{...pending,id:'private',privateAt:'now'},
+        {...pending,id:'deleted',deletedAt:'now'},{...pending,id:'wait',parts:[{type:'audio',ref:'meet',durationSec:10,meeting:{}}]}]})
+      await get().retryFailedEntries()
+      expect(run).toHaveBeenCalledExactlyOnceWith(audioEntry.id,false)
+    } finally {
+      useUiStore.setState({online:true,processEntry:work,entries:original})
+    }
+  })
+})

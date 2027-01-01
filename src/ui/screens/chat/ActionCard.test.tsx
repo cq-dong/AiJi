@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getCurrentLang, setCurrentLang } from '@/app/currentLang'
 import { t } from '@/app/i18n'
 import { useUiStore } from '@/app/store'
-import type { ChatMessage } from '@/domain/types'
+import type { ChatMessage, Entry } from '@/domain/types'
 import { ActionCard } from './ActionCard'
 import { actionEn, actionZh } from './actionStrings'
 
@@ -29,14 +29,21 @@ const base: Action = {
   toCategorySlug: 'books', toCategoryLabel: '读书',
 }
 const undo = { updatedAt: stamp, aiVersion: 2 }
+const live: Entry = {
+  id: 'e2', title: '周末看展', createdAt: stamp, updatedAt: stamp, status: 'ready',
+  parts: [{ type: 'text', content: '在展馆见。' }],
+}
 let el: HTMLDivElement
 let root: Root
 
 function CardInChat() {
   const msg = useUiStore(s => s.conversation!.messages[0])
-  const { pathname } = useLocation()
-  return <><ActionCard msg={msg} fresh={false} /><output>{pathname}</output></>
+  const { pathname, search, state } = useLocation()
+  return <><ActionCard msg={msg} fresh={false} /><output data-state={JSON.stringify(state)}>{pathname + search}</output></>
 }
+
+const titleLink = () => el.querySelector<HTMLAnchorElement>('.chat-action a')!
+const routeState = () => JSON.parse(el.querySelector('output')!.dataset.state!)
 
 function update(patch: Partial<Action>) {
   const msg: ChatMessage = {
@@ -303,12 +310,153 @@ describe('聊天动作卡', () => {
     expect(el.textContent).not.toContain('撤销')
   })
 
+  it('确认改名、再次改名和撤销后跟随当前标题，点标题不触发撤销', async () => {
+    useUiStore.setState({ hydrated: true, entries: [
+      { ...live, id: first.entryId, title: first.title }, { ...live, title: second.label },
+    ] })
+    const rename: Partial<Action> = { op: 'renameEntry', text: live.title, candidates: [first, second], status: 'ambiguous' }
+    const done: Partial<Action> = { ...rename, status: 'done', appliedEntryId: live.id, undo: { ...undo, aiVersion: 0 } }
+    await mount(rename)
+    await click(options()[1])
+    resolve.mockImplementationOnce(async () => {
+      useUiStore.setState({ entries: [live] })
+      update(done)
+    })
+    await click(button('确认'))
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('msg', { entryId: live.id })
+    expect(titleLink().textContent).toContain(live.title)
+    expect(el.textContent).not.toContain(second.label)
+    expect(el.querySelector('button a, a button')).toBeNull()
+    await click(titleLink())
+    expect(el.querySelector('output')?.textContent).toBe('/detail/e2')
+    expect(routeState()).toBeNull()
+    expect(resolve).toHaveBeenCalledTimes(1)
+    await act(async () => useUiStore.setState({ entries: [{ ...live, title: '新展览' }] }))
+    expect(titleLink().textContent).toContain('新展览')
+    expect(el.textContent).not.toContain(live.title)
+    resolve.mockImplementationOnce(async () => {
+      useUiStore.setState({ entries: [{ ...live, title: '还原标题' }] })
+      update({ ...done, status: 'undone', undo: undefined })
+    })
+    await click(button('撤销'))
+    expect(titleLink().textContent).toContain('还原标题')
+    expect(el.textContent).toContain('已撤销')
+    await click(titleLink())
+    expect(resolve).toHaveBeenLastCalledWith('msg', 'undo')
+    expect(resolve).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['appendText', 'replaceText'] as const)('%s 仅在正文仍包含写入内容时传递原样高亮，撤销后不高亮', async op => {
+    const text = '  展馆\n[a+b] '
+    const entry: Entry = { ...live, id: 'a/b?#', parts: [{ type: 'text', content: '约在' + text + '见。' }] }
+    const done: Partial<Action> = {
+      op, status: 'done', candidates: [first, { ...second, entryId: entry.id }], appliedEntryId: entry.id,
+      text, oldText: '书店',
+    }
+    useUiStore.setState({ hydrated: true, entries: [entry] })
+    await mount(done)
+    await click(titleLink())
+    expect(el.querySelector('output')?.textContent).toBe('/detail/a%2Fb%3F%23')
+    expect(routeState()).toEqual({ highlight: text })
+    await act(async () => useUiStore.setState({ entries: [{ ...entry, parts: [
+      { type: 'audio', ref: 'clip', durationSec: 1, transcript: text },
+    ] }] }))
+    await click(titleLink())
+    expect(routeState()).toBeNull()
+    await act(async () => {
+      useUiStore.setState({ entries: [entry] })
+      update({ ...done, status: 'undone' })
+    })
+    await click(titleLink())
+    expect(routeState()).toBeNull()
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it('单候选旧回执使用匹配的 AI 标题，多候选缺少目标时不猜测', async () => {
+    useUiStore.setState({ hydrated: true, entries: [{ ...live, title: undefined, aiId: 'ai' }], aiByEntry: {
+      e2: { entryId: 'e2', id: 'ai', titleSuggestion: '展览日程', version: 1, category: 'books',
+        tags: [], facets: {}, createdAt: stamp, modelUsed: 'test' },
+    } })
+    await mount({ status: 'done', candidates: [second] })
+    expect(titleLink().textContent).toContain('展览日程')
+    expect(el.textContent).toContain('读书')
+    await act(async () => update({ status: 'done', candidates: [first, second] }))
+    expect(titleLink()).toBeNull()
+    expect(el.textContent).not.toContain(base.entryHint)
+  })
+
+  it.each(['done', 'undone', 'stale', 'notFound', 'pending'] as const)('%s 不展示已删除、私密、其他账号或失效记录的快照', async status => {
+    const action: Partial<Action> = {
+      status, op: 'replaceText', candidates: [second], appliedEntryId: live.id, text: '替换后', oldText: '替换前',
+      undo: { ...undo, aiVersion: 0 },
+    }
+    useUiStore.setState({ hydrated: true, entries: [live] })
+    await mount(action)
+    for (const entries of [[{ ...live, privateAt: stamp }], [{ ...live, deletedAt: stamp }], [{ ...live, ownerId: 'other' }], []]) {
+      await act(async () => useUiStore.setState({ entries }))
+      expect(el.innerHTML).not.toMatch(/买书清单|书店|周末看展|那条安排|替换前|替换后|2026-12-11|\/detail/)
+      expect(el.querySelector('a, time, button[aria-pressed]')).toBeNull()
+      expect(el.textContent).not.toMatch(/确认|撤销/)
+    }
+  })
+
+  it('过滤失效候选后仍须手动选择，查看剩下的原文不等于选中', async () => {
+    useUiStore.setState({ hydrated: true, entries: [live, { ...live, id: first.entryId, privateAt: stamp }] })
+    await mount({ op: 'deleteEntry', candidates: [first, second] })
+    expect(el.innerHTML).not.toMatch(/周三的安排|北门取票/)
+    expect(options()).toHaveLength(1)
+    await click(el.querySelector<HTMLButtonElement>('.action-open')!)
+    expect(options()[0].getAttribute('aria-pressed')).toBe('false')
+    expect(button('确认').disabled).toBe(true)
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it('已知版本、删除凭证或会话归属时，载入前不显示旧快照', async () => {
+    await mount({ status: 'done', candidates: [{ ...first, aiVersion: 0 }] })
+    expect(el.innerHTML).not.toContain(first.label)
+    await act(async () => update({ status: 'done', op: 'deleteEntry', appliedEntryId: 'e1', undo: { ...undo, deletedAt: stamp } }))
+    expect(el.innerHTML).not.toContain(first.label)
+    expect(el.querySelector('a, button')).toBeNull()
+    await act(async () => update({ status: 'done', op: 'deleteEntry', appliedEntryId: 'e1' }))
+    expect(el.innerHTML).not.toContain(first.label)
+    await act(async () => {
+      update({ status: 'done', candidates: [second] })
+      useUiStore.setState(s => ({ conversation: { ...s.conversation!, ownerId: 'other' }, entries: [live] }))
+    })
+    expect(el.innerHTML).not.toMatch(/买书清单|周末看展|\/detail/)
+  })
+
+  it('已建提醒点标题进入提醒页，优先使用当前提醒，不重复创建', async () => {
+    useUiStore.setState({ hydrated: true, reminders: [
+      { id: 'msg', label: '去看展览', dueAt: stamp, createdAt: stamp, status: 'pending' },
+    ] })
+    await mount({ status: 'done', op: 'createReminder', candidates: [], reminderLabel: '旧提醒', reminderDueAt: stamp })
+    expect(titleLink().textContent).toContain('去看展览')
+    expect(el.textContent).not.toContain('旧提醒')
+    await click(titleLink())
+    expect(el.querySelector('output')?.textContent).toBe('/reminders')
+    expect(resolve).not.toHaveBeenCalled()
+    await act(async () => useUiStore.setState({ reminders: [] }))
+    expect(el.innerHTML).not.toMatch(/旧提醒|去看展览/)
+    expect(titleLink().textContent).toBe('查看提醒')
+  })
+
   it('重启后回收站条目仍可撤销，最终版本由事务核验', async () => {
     useUiStore.setState({ hydrated: true, trashed: [{
       id: 'e1', status: 'ready', createdAt: stamp, updatedAt: stamp, deletedAt: stamp, parts: [],
     }], aiByEntry: {} })
     await mount({ status: 'done', op: 'deleteEntry', appliedEntryId: 'e1', undo: { ...undo, deletedAt: stamp } })
     expect(button('撤销').disabled).toBe(false)
+    expect(el.innerHTML).not.toContain(first.label)
+    expect(titleLink()).toBeNull()
+    expect(el.textContent).toContain('回收站')
+    await act(async () => {
+      useUiStore.setState({ trashed: [], entries: [{ ...live, id: 'e1' }] })
+      update({ status: 'undone', op: 'deleteEntry', appliedEntryId: 'e1' })
+    })
+    expect(titleLink().textContent).toContain(live.title)
+    await click(titleLink())
+    expect(el.querySelector('output')?.textContent).toBe('/detail/e1')
   })
 
   it('冲突卡只能查看实际目标，没有再次确认、编辑或撤销入口', async () => {

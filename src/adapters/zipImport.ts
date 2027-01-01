@@ -1,10 +1,14 @@
+import { libraryFields } from '@/domain/library'
 // v2 ZIP 先校验、预览，再新增式恢复。文件名、旧 owner 和旧 ID 均不能成为写入目标。
+import { getCurrentLang } from '@/app/currentLang'
 import { getCurrentOwner, getOwnerRevision } from '@/app/currentOwner'
 import { di } from '@/app/di'
 import { t } from '@/app/i18n'
 import { useUiStore } from '@/app/store'
 import { db } from '@/data/db'
+import { normalizeBookmarks } from '@/domain/audioBookmarks'
 import { isPhotoPart } from '@/domain/mediaRef'
+import { isPendingMeeting, meetingTranscript, normalizeMeeting } from '@/domain/meeting'
 import type { Category, Entry, EntryAi, EntryPart, Tag } from '@/domain/types'
 import { dexieStorage } from './dexieStorage'
 import { crc32, readOwnedZipMedia } from './zipExport'
@@ -105,12 +109,15 @@ function validName(value: unknown): value is string {
 function checkEntries(entries: Entry[]) {
   check(Array.isArray(entries) && entries.length)
   const ids = new Set<string>()
+  const pendingRefs = new Set<string>()
   for (const e of entries) {
     check(e && validName(e.id) && !ids.has(e.id) && Array.isArray(e.parts))
     check(typeof e.createdAt === 'string' && Number.isFinite(Date.parse(e.createdAt)) &&
       typeof e.updatedAt === 'string' && Number.isFinite(Date.parse(e.updatedAt)))
     check(['idle', 'processing', 'ready', 'failed', 'offline-pending'].includes(e.status))
     check(e.title === undefined || typeof e.title === 'string')
+    // A malformed optional collection must not prevent recovery of the original notes.
+    Object.assign(e, libraryFields(e))
     ids.add(e.id)
     for (const p of e.parts) {
       check(p && ['text', 'video', 'audio'].includes(p.type))
@@ -125,8 +132,21 @@ function checkEntries(entries: Entry[]) {
           for (const v of [p.width, p.height]) check(v === undefined || (Number.isFinite(v) && v >= 0))
         }
       }
+      // 可选书签损坏时仍可恢复原音频和转写。预览与落库共用清理后的 parts。
+      if ('bookmarks' in p) {
+        const bookmarks = p.type === 'audio' ? normalizeBookmarks(p.bookmarks, p.durationSec) : []
+        if (bookmarks.length) p.bookmarks = bookmarks
+        else delete p.bookmarks
+      }
+      if ('meeting' in p) {
+        const meeting = p.type === 'audio' ? normalizeMeeting(p.meeting, p.durationSec) : undefined
+        if (p.type === 'audio' && !meeting?.turns) pendingRefs.add(p.ref)
+        if (meeting) p.meeting = meeting
+        else delete p.meeting
+      }
     }
   }
+  return pendingRefs
 }
 
 function checkOwner(revision: number) {
@@ -152,7 +172,7 @@ export async function readBackup(file: Blob): Promise<ParsedBackup> {
   // 旧版单条/类别 v1 只有有损 Markdown，没有可安全重建条目的结构化数据。
   check(files.has('entries.json'))
   const entries = parseJson<Entry[]>(files.get('entries.json'), [])
-  checkEntries(entries)
+  const pendingRefs = checkEntries(entries)
   if (files.has('manifest.json')) {
     const manifest = parseJson<{ version?: number; entryCount?: number }>(files.get('manifest.json'), {})
     check(manifest?.version === 2 && (manifest.entryCount === undefined || manifest.entryCount === entries.length))
@@ -184,9 +204,12 @@ export async function readBackup(file: Blob): Promise<ParsedBackup> {
     for (const part of entry.parts) {
       if (part.type === 'text') continue
       required.add(part.ref)
-      if (!byRef.has(part.ref) && current.get(entry.id)?.parts.some(p => p.type === part.type && p.ref === part.ref)) {
-        trusted.add(part.ref)
-      }
+      if (byRef.has(part.ref)) continue
+      const original = current.get(entry.id)?.parts.find(p => p.type === part.type && p.ref === part.ref)
+      if (!original) continue
+      trusted.add(part.ref)
+      // 旧包可能没有标记，但补回的本机原件仍是待识别的会议。
+      if (isPendingMeeting(original)) pendingRefs.add(part.ref)
     }
   }
   let recoveredMediaCount = 0
@@ -198,6 +221,14 @@ export async function readBackup(file: Blob): Promise<ParsedBackup> {
     recoveredMediaCount++
   }
   checkOwner(ownerRevision)
+  // 损坏的会议字段、缺件转文字、同一原件的其他引用都可能绕过待识别检查。
+  // 在改写 ref 前退出自动重试队列，避免恢复操作触发后台语音请求。
+  for (const entry of entries) {
+    if (entry.status !== 'processing' && entry.status !== 'failed' && entry.status !== 'offline-pending') continue
+    if (!entry.parts.some(p => p.type !== 'text' && pendingRefs.has(p.ref))) continue
+    entry.status = 'idle'
+    delete entry.processError
+  }
   const missingMediaCount = [...required].filter(ref => !byRef.has(ref)).length
   const affectedEntryCount = entries.filter(e => e.parts.some(p => p.type !== 'text' && !byRef.has(p.ref))).length
   return {
@@ -216,7 +247,10 @@ function missingPart(part: Exclude<EntryPart, { type: 'text' }>): EntryPart {
     if (part.width && part.height) lines.push(`${part.width} × ${part.height}`)
     if (part.caption) lines.push(part.caption)
   }
-  if (part.transcript) lines.push(part.transcript)
+  if (part.transcript?.trim()) lines.push(part.transcript)
+  else if (part.type === 'audio' && part.meeting?.turns) {
+    lines.push(meetingTranscript(part.meeting, getCurrentLang()))
+  }
   return { type: 'text', content: lines.join('\n') }
 }
 
@@ -236,13 +270,15 @@ async function persist(parsed: ParsedBackup, entries: Entry[]) {
     await storage.saveTag({ ...tag, usageCount: 0 })
     tags.add(tag.slug)
   }
+  const restoredIds = new Map(entries.map(e => [e.id, crypto.randomUUID()]))
   for (const { ownerId: _o, deletedAt: _d, ...e } of entries) {
     const ai = Object.hasOwn(parsed.aiByEntry, e.id) ? parsed.aiByEntry[e.id] : undefined
-    const id = crypto.randomUUID()
+    const id = restoredIds.get(e.id)!
+    const reflectionOf = e.reflectionOf && e.reflectionOf !== e.id ? restoredIds.get(e.reflectionOf) : undefined
     const aiId = ai ? crypto.randomUUID() : undefined
     checkOwner(parsed.ownerRevision)
     await storage.saveEntry({
-      ...e, id, aiId, status: e.status === 'processing' ? 'failed' : e.status,
+      ...e, id, aiId, reflectionOf, status: e.status === 'processing' ? 'failed' : e.status,
       processError: e.status === 'processing' ? t('settings.zipProcessingInterrupted') : e.processError,
     })
     if (ai && aiId) {

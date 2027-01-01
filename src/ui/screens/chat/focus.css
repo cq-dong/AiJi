@@ -1,0 +1,55 @@
+.focus-bar {
+  background: rgb(var(--c-priS) / .55);
+  color: rgb(var(--c-pri));
+  font-size: 13px;
+}
+.focus-source, .focus-choice {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 2px;
+  font-size: 15px;
+  text-align: start;
+  color: rgb(var(--c-ink));
+}
+.focus-choice:disabled { opacity: .5 }
+.focus-check {
+  width: 21px;
+  height: 21px;
+  border: 1px solid rgb(var(--c-t3));
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+}
+.focus-choice[aria-pressed=true] .focus-check {
+  background: rgb(var(--c-pri));
+  color: rgb(var(--c-card));
+  border-color: transparent;
+}
+.focus-source { border-bottom: 1px solid rgb(var(--c-brd)); }
+.focus-source > span { flex: 1; min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.focus-source time { font-size: 12px; font-variant-numeric: tabular-nums; color: rgb(var(--c-t2)); }
+.focus-source svg { color: rgb(var(--c-pri)); }
+.focus-prompts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.focus-prompts button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 54px;
+  font-size: 14px;
+  font-weight: 500;
+  text-align: start;
+  padding: 9px 12px;
+  background: rgb(var(--c-card));
+  border: 1px solid rgb(var(--c-brd));
+  border-radius: 13px;
+}
+.focus-prompts button:active { background: rgb(var(--c-priS)); }
+.focus-prompts svg { flex: none; color: rgb(var(--c-pri)); }
+.focus-prompts svg:last-child { margin-inline-start: auto; color: rgb(var(--c-t3)); }
+@media (max-width: 356px) {
+  .focus-prompts button { gap: 6px; padding-inline: 9px; }
+  .focus-prompts svg:last-child { display: none; }
+}

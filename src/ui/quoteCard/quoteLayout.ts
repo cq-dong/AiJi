@@ -42,7 +42,7 @@ function chooseBreak(
     }
     if (!word || (word >= last && i < last)) word = i
     // 短分句若不足半行，仅在余文可以一行排完时提前换行。
-    if (i < last && pause.test(left.segment) && (fill >= 0.5 || fits(i, units.length))) return i
+    if (i < last && pause.test(left.segment) && (fill >= 0.5 || (units.length - i <= 2 * (limit - start) && fits(i, units.length)))) return i
   }
   return word || path || safe || limit
 }
@@ -96,4 +96,26 @@ export function wrapQuote(text: string, maxWidth: number, measure: (text: string
     }
   }
   return lines
+}
+
+// Balance long cards so the final page is never just a stray line. Prefer a
+// paragraph boundary near the cut, but keep the canvas within the device limit.
+export function splitPages(lines: string[], limit = 48): string[][] {
+  if (limit < 1 || !Number.isInteger(limit)) throw new RangeError('Invalid page size')
+  const pages: string[][] = []
+  let start = 0
+  while (start < lines.length) {
+    const left = lines.length - start
+    let end = start + Math.ceil(left / Math.ceil(left / limit))
+    if (end < lines.length) {
+      for (let i = end; i > Math.max(start, end - 5); i--) {
+        if (!lines[i].trim() || /[。！？”!?…]$/u.test(lines[i - 1])) { end = i; break }
+      }
+    }
+    const page = lines.slice(start, end)
+    if (page.some(line => line.trim())) pages.push(page)
+    start = end
+    while (start < lines.length && !lines[start].trim()) start++
+  }
+  return pages
 }

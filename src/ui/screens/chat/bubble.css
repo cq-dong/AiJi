@@ -40,8 +40,48 @@
 .reply-markdown :is(ul, ol) { padding-inline-start: 1.45em; }
 .reply-markdown li::marker { color: rgb(var(--c-pri)); }
 .reply-markdown li + li, .reply-markdown li > * + * { margin-top: 0.32em; }
-.reply-markdown .task-list-item { list-style: none; }
-.reply-markdown input[type='checkbox'] { margin-left: -1.4em; accent-color: rgb(var(--c-pri)); }
+.reply-markdown .task-list-item {
+  position: relative;
+  list-style: none;
+  margin-inline-start: calc(36px - 1.45em);
+  min-height: 44px;
+  padding-block-start: 7px;
+}
+.reply-markdown .task-list-item > :is(ul, ol) { clear: both; }
+.reply-markdown input[type='checkbox'] {
+  position: absolute;
+  inset-inline-start: -32px;
+  top: 12px;
+  width: 19px;
+  height: 19px;
+  margin: 0;
+  accent-color: rgb(var(--c-pri));
+}
+.reply-markdown input[type='checkbox']:enabled { cursor: pointer; }
+.reply-markdown input[type='checkbox']:enabled::after { content: ''; position: absolute; inset: -10px -8px; }
+.reply-markdown .task-list-item:has(> input:checked, > p > input:checked) { color: rgb(var(--c-t2)); }
+/* Leave the full text width available below the first line, even in nested lists. */
+.reply-markdown .reply-task-reminder {
+  float: inline-end;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  min-width: 44px;
+  margin-block-start: -7px;
+  margin-inline-start: 6px;
+  color: rgb(var(--c-pri));
+  border-radius: 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.reply-markdown .reply-task-reminder[role='status'] {
+  max-width: 45%;
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 500;
+}
 .reply-markdown hr { border-color: rgb(var(--c-brd)); }
 .reply-markdown blockquote {
   border-inline-start: 3px solid rgb(var(--c-pri) / 0.4);
@@ -55,6 +95,24 @@
   text-decoration-color: rgb(var(--c-pri) / 0.45);
 }
 .reply-markdown a svg { display: inline; vertical-align: text-top; }
+.reply-citation-wrap {
+  color: rgb(var(--c-pri));
+  background: var(--folio-paper);
+  font-size: 0.94em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.reply-citation-wrap + .reply-citation-wrap { margin-inline-start: 0.2em; }
+.reply-markdown .reply-citation {
+  padding-block: 0.15em;
+  font-weight: 550;
+  text-decoration-thickness: 1px;
+  overflow-wrap: anywhere;
+}
+.reply-citation:is(:hover, :active, :focus-visible) {
+  background-color: rgb(var(--c-priS));
+  text-decoration-color: currentColor;
+}
 .reply-markdown aside {
   display: grid;
   gap: 6px;

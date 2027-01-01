@@ -59,6 +59,98 @@ function hasValidParts(value: unknown): boolean {
   })
 }
 
+// Mirror src/domain/audioBookmarks.ts in this independently built package.
+const MAX_BOOKMARKS = 60
+function normalizeBookmarks(raw: unknown, durationSec: unknown): number[] {
+  if (!Array.isArray(raw) || typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0) return []
+  const seconds = new Set<number>()
+  for (const mark of raw) {
+    if (Number.isSafeInteger(mark) && mark >= 0 && mark < durationSec) seconds.add(mark)
+    if (seconds.size === MAX_BOOKMARKS) break
+  }
+  return [...seconds].sort((a, b) => a - b)
+}
+
+// Mirror src/domain/meeting.ts for stored clips, independently of the speech
+// provider. Missing turns mean pending. Invalid turns must never mean pending.
+interface SyncedMeeting {
+  speakerCount?: number
+  turns?: { speaker: number; startMs: number; endMs: number; text: string }[]
+  names?: Record<number, string>
+}
+
+function normalizeMeeting(raw: unknown, durationSec: unknown): SyncedMeeting | undefined {
+  if (!isRecord(raw) || typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0) return
+  const meeting: SyncedMeeting = {}
+  const count = raw.speakerCount
+  if (count !== undefined) {
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 2 || count > 100) return
+    meeting.speakerCount = count
+  }
+  if (raw.turns === undefined) return meeting
+  if (!Array.isArray(raw.turns) || !raw.turns.length || raw.turns.length > 6000) return
+
+  const limitMs = (Math.min(3600, durationSec) + 2) * 1000
+  const speakers = new Set<number>()
+  let lastStart = 0
+  let length = 0
+  meeting.turns = []
+  for (const turn of raw.turns) {
+    if (!isRecord(turn)) return
+    const { speaker, startMs, endMs, text } = turn
+    if (typeof speaker !== 'number' || !Number.isInteger(speaker) || speaker < 1 || speaker > 100 ||
+        typeof startMs !== 'number' || !Number.isInteger(startMs) || startMs < lastStart ||
+        typeof endMs !== 'number' || !Number.isInteger(endMs) || endMs <= startMs || endMs > limitMs ||
+        typeof text !== 'string' || text.length > 4096 || !text.trim()) return
+    length += text.length
+    if (length > 160_000) return
+    meeting.turns.push({ speaker, startMs, endMs, text: text.trim() })
+    speakers.add(speaker)
+    lastStart = startMs
+  }
+  if (isRecord(raw.names)) {
+    for (const speaker of speakers) {
+      const name = raw.names[speaker]
+      if (typeof name !== 'string') continue
+      const clean = name.replace(/[\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]+/gu, ' ').trim()
+      // At most 48 UTF-16 units are needed to read 24 Unicode code points.
+      if (clean) (meeting.names ??= {})[speaker] = Array.from(clean.slice(0, 48)).slice(0, 24).join('')
+    }
+  }
+  return meeting
+}
+
+// Older servers stored unchecked optional fields. Clean the parsed payload
+// on both push and pull without rejecting the recording or rewriting old rows.
+function cleanAudioMetadata(kind: string, payload: unknown): unknown {
+  if (!isRecord(payload)) return payload
+  const item = kind === 'entry' ? payload.entry : kind === 'draft' ? payload : undefined
+  if (!isRecord(item) || !Array.isArray(item.parts)) return payload
+  for (const part of item.parts) {
+    if (!isRecord(part)) continue
+    if ('bookmarks' in part) {
+      const bookmarks = part.type === 'audio' ? normalizeBookmarks(part.bookmarks, part.durationSec) : []
+      if (bookmarks.length) part.bookmarks = bookmarks
+      else delete part.bookmarks
+    }
+    if ('meeting' in part) {
+      const meeting = part.type === 'audio' ? normalizeMeeting(part.meeting, part.durationSec) : undefined
+      if (meeting) part.meeting = meeting
+      else {
+        delete part.meeting
+        // Without the marker, a retry on another device could upload the
+        // recording to ordinary STT. Only clear retryable states of damaged entries.
+        if (kind === 'entry' && part.type === 'audio' &&
+            (item.status === 'processing' || item.status === 'failed' || item.status === 'offline-pending')) {
+          item.status = 'idle'
+          delete item.processError
+        }
+      }
+    }
+  }
+  return payload
+}
+
 function cleanAi(value: unknown, id: string): Record<string, unknown> | null {
   if (!isRecord(value) || value.entryId !== id || typeof value.id !== 'string' ||
     typeof value.category !== 'string' || !isStringArray(value.tags) || !Number.isInteger(value.version)) return null
@@ -131,11 +223,16 @@ function isSyncChange(ch: unknown): ch is SyncChange {
       return isRecord(p.entry) && p.entry.id === ch.id && hasValidParts(p.entry.parts) &&
         (p.entry.deletedAt == null || isTimestamp(p.entry.deletedAt)) &&
         (p.entry.privateAt == null || isTimestamp(p.entry.privateAt)) &&
-        isOptionalString(p.entry.title) &&
+        (p.entry.favoriteAt == null || (isTimestamp(p.entry.favoriteAt) && /^\d{4}-\d\d-\d\dT/.test(p.entry.favoriteAt))) &&
+        (p.entry.projects == null || (isStringArray(p.entry.projects) && p.entry.projects.every(name => {
+          const text = name.normalize('NFKC').replace(/\s+/gu, ' ').trim()
+          return [...text].length <= 48 && /[^\p{Cf} ]/u.test(text) && !/[\p{Cc}\u202A-\u202E\u2066-\u2069]/u.test(text)
+        }))) &&
+        isOptionalString(p.entry.reflectionOf) && isOptionalString(p.entry.title) &&
         isTimestamp(p.entry.createdAt) && isTimestamp(p.entry.updatedAt)
     case 'draft':
       if (p.deleteMode === 'discard') return isTimestamp(p.expectedUpdatedAt)
-      return p.id === ch.id && hasValidParts(p.parts) && isOptionalString(p.title) &&
+      return p.id === ch.id && hasValidParts(p.parts) && isOptionalString(p.reflectionOf) && isOptionalString(p.title) &&
         isTimestamp(p.createdAt) && isTimestamp(p.updatedAt)
     case 'category':
       return p.slug === ch.id && typeof p.label === 'string' && isStringArray(p.aliases)
@@ -310,7 +407,22 @@ sync.on('POST', ['/push', '/push-guarded'], limitBody, async (c) => {
       // A first import can create a trashed row without replacing anything.
       if (ch.kind === 'entry' && prior?.entry && isRecord(p.entry)) {
         const trash = prior.entry.deletedAt || p.entry.deletedAt
-        if ((trash || p.baseUpdatedAt !== undefined) &&
+        // Reclassifying an entry on older clients changed only EntryAi.
+        // Applying an independent star/project update must not roll it back.
+        if (p.libraryOnly === true) {
+          if (trash || prior.entry.privateAt || p.entry.privateAt || prior.entry.updatedAt !== p.baseUpdatedAt) {
+            reject()
+            continue
+          }
+          Object.assign(p, { entry: { ...prior.entry, updatedAt: p.entry.updatedAt,
+            favoriteAt: p.entry.favoriteAt, projects: p.entry.projects }, ai: prior.ai })
+        }
+        // Legacy clients can send full stale snapshots when only the analysis
+        // changed. Never let those writes unlock or strip curated records.
+        const protectedChange = prior.entry.privateAt !== p.entry.privateAt ||
+          prior.entry.favoriteAt !== p.entry.favoriteAt ||
+          JSON.stringify(prior.entry.projects ?? []) !== JSON.stringify(p.entry.projects ?? [])
+        if ((trash || protectedChange || p.baseUpdatedAt !== undefined) &&
             (!isTimestamp(p.baseUpdatedAt) || p.baseUpdatedAt !== prior.entry.updatedAt)) {
           reject()
           continue
@@ -339,7 +451,8 @@ sync.on('POST', ['/push', '/push-guarded'], limitBody, async (c) => {
       if (ch.kind === 'entry') collectParts(prior?.entry?.parts)
       const parts = ch.kind === 'entry' && isRecord(p.entry) ? p.entry.parts : ch.kind === 'draft' ? p.parts : undefined
       if (Array.isArray(parts)) for (const part of parts) if (isMediaRef(part?.ref)) sources.add(part.ref)
-      replace(ch.kind, ch.id, ch.deletedAt ? null : JSON.stringify(cleanPayload(ch)), ch.updatedAt, ch.deletedAt)
+      const payload = ch.deletedAt ? null : JSON.stringify(cleanAudioMetadata(ch.kind, cleanPayload(ch)))
+      replace(ch.kind, ch.id, payload, ch.updatedAt, ch.deletedAt)
     }
     if (removedEntries.size) {
       const linked = db.prepare(`SELECT id, json_extract(payload, '$.entryId') AS entryId FROM sync_rows
@@ -398,7 +511,7 @@ sync.get('/pull', (c) => {
     seq: r.seq,
     kind: r.kind as SyncChange['kind'],
     id: r.id,
-    payload: r.payload ? (JSON.parse(r.payload) as unknown) : undefined,
+    payload: r.payload ? cleanAudioMetadata(r.kind, JSON.parse(r.payload)) : undefined,
     updatedAt: r.updated_at,
     deletedAt: r.deleted_at ?? undefined,
   }))

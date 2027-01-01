@@ -47,8 +47,8 @@ void seedDevDefaults()
   .catch((e) => console.error('[devSeed] failed', e))
   .finally(() => useUiStore.getState().hydrate().finally(() => void maybeStartSync()))
 
-// D20: 提醒到点「弹窗+声音」初始化——注册原生 LocalNotifications listener + web
-// webNotify handler + audio unlock。必须在 React render 前注册，保证 whole-app
+// D20: 提醒到点「弹窗+声音」初始化——注册原生 LocalNotifications listener +
+// audio unlock。必须在 React render 前注册，保证 whole-app
 // 生命周期有效（监听器不依赖 React 挂载）。
 initReminderFire()
 

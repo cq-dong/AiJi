@@ -215,6 +215,38 @@ describe('parseZip', () => {
 
 // ── readBackup ──────────────────────────────────────────────────────────────
 describe('readBackup', () => {
+  it('清理非法书签，保留转写、原音频和不含书签的旧格式', async () => {
+    const audio = { type: 'audio' as const, ref: 'clip.opus', durationSec: 3, transcript: '原始转写' }
+    const parts = [
+      { ...audio, bookmarks: [2, 3, -1, 1.2, 0, 2, '1', null] },
+      { ...audio, bookmarks: 'invalid' },
+      audio,
+      { type: 'text', content: '正文', bookmarks: [0] },
+      { ...audio, type: 'video', durationSec: 0, caption: '图注', bookmarks: [0] },
+    ]
+    const parsed = await readBackup(backupZip({
+      entries: [makeEntry({ id: 'e1', parts: parts as Entry['parts'] })],
+      media: { 'media/clip.opus.bin': enc.encode('recording') },
+    }))
+    expect(parsed.entries[0].parts).toEqual([
+      { ...audio, bookmarks: [0, 2] }, audio, audio, { type: 'text', content: '正文' },
+      { ...audio, type: 'video', durationSec: 0, caption: '图注' },
+    ])
+    await restoreBackup(parsed)
+    const saved = storeMocks.saveEntry.mock.calls[0][0] as Entry
+    const [ref, blob] = storeMocks.saveMedia.mock.calls[0] as [string, Blob]
+    expect(saved.parts[0]).toEqual({ ...audio, ref, bookmarks: [0, 2] })
+    expect(await blob.text()).toBe('recording')
+  })
+
+  it('只保留前 60 个不同的有效整秒并按时间排序', async () => {
+    const seconds = Array.from({ length: 60 }, (_, i) => i)
+    const part = { type: 'audio' as const, ref: 'clip', durationSec: 70,
+      bookmarks: [-1, 59, ...seconds.toReversed(), 60] }
+    const parsed = await readBackup(backupZip({ entries: [makeEntry({ id: 'e1', parts: [part] })] }))
+    expect(parsed.entries[0].parts[0]).toEqual({ ...part, bookmarks: seconds })
+  })
+
   it('entries.json 缺失 → 抛 invalid（不是有效备份或版本过旧）', async () => {
     await expect(readBackup(backupZip({ omitEntriesJson: true }))).rejects.toThrow('invalid')
   })
@@ -237,6 +269,101 @@ describe('readBackup', () => {
 })
 
 // ── restoreBackup ───────────────────────────────────────────────────────────
+describe('会议录音备份', () => {
+  const audio = { type: 'audio' as const, ref: 'voice', durationSec: 3, transcript: '原始转写' }
+  const turn = { speaker: 1, startMs: 0, endMs: 5000, text: '结论' }
+  const media = { 'media/voice.webm': enc.encode('audio') }
+
+  it('预览和恢复只保留合法的整组发言、对应姓名和音频书签', async () => {
+    const parts = [
+      { ...audio, bookmarks: [1, 3], meeting: { speakerCount: 2, turns: [{ ...turn, extra: true }],
+        names: { 1: ' 张\n三 ', 2: '未出现' }, extra: true } },
+      { ...audio, meeting: { turns: [turn, { ...turn, endMs: 5001 }] } },
+      { ...audio, meeting: { speakerCount: 1 } },
+      { ...audio, meeting: [] },
+      { type: 'text', content: '备注', meeting: {} },
+      { type: 'video', ref: 'video', durationSec: 2, meeting: {} },
+    ]
+    const parsed = await readBackup(backupZip({
+      entries: [makeEntry({ id: 'meeting', parts: parts as Entry['parts'] })], media,
+    }))
+    const valid = { ...audio, bookmarks: [1], meeting: { speakerCount: 2, turns: [turn], names: { 1: '张 三' } } }
+    expect(parsed.entries[0].parts).toEqual([
+      valid, audio, audio, audio, { type: 'text', content: '备注' }, { type: 'video', ref: 'video', durationSec: 2 },
+    ])
+    await restoreBackup(parsed)
+    const [saved] = storeMocks.saveEntry.mock.calls[0] as [Entry]
+    expect(saved.parts[0]).toEqual({ ...valid, ref: storeMocks.saveMedia.mock.calls[0][0] })
+    expect(saved.parts[1]).toEqual({ ...audio, ref: storeMocks.saveMedia.mock.calls[1][0] })
+    expect(saved.status).toBe('ready')
+  })
+
+  it('待识别、损坏、缺件会议均不进入启动或回网的自动重试队列', async () => {
+    const pending = { ...audio, transcript: '', meeting: {} }
+    const entries = [
+      makeEntry({ id: 'shared', status: 'failed', parts: [{ ...audio, transcript: '' }] }),
+      makeEntry({ id: 'a', status: 'processing', parts: [pending] }),
+      makeEntry({ id: 'b', status: 'failed', processError: '上次失败', parts: [
+        { type: 'text', content: '一并保留' }, { ...audio, meeting: { speakerCount: 5 } },
+      ] }),
+      makeEntry({ id: 'c', status: 'offline-pending', parts: [{ ...pending, ref: 'missing' }] }),
+      makeEntry({ id: 'd', status: 'failed', parts: [{ ...pending, ref: 'bad', meeting: { turns: [turn, { ...turn, speaker: 0 }] } }] }),
+    ]
+    await restoreBackup(await readBackup(backupZip({ entries, media: { ...media, 'media/bad.webm': enc.encode('bad') } })))
+    const saved = storeMocks.saveEntry.mock.calls.map(([row]) => row as Entry)
+    expect(saved.map(e => e.status)).toEqual(['idle', 'idle', 'idle', 'idle', 'idle'])
+    expect(saved.every(e => e.processError === undefined)).toBe(true)
+    expect(saved[1].parts[0]).toHaveProperty('meeting', {})
+    expect(saved[2].parts[1]).toMatchObject({ meeting: { speakerCount: 5 }, transcript: '原始转写' })
+    expect(saved[3].parts[0].type).toBe('text')
+    expect(saved[4].parts[0]).not.toHaveProperty('meeting')
+    const before = useUiStore.getState()
+    const processEntry = vi.fn()
+    try {
+      useUiStore.setState({ entries: saved, online: true, processEntry })
+      await useUiStore.getState().sweepProcessingCorpses()
+      await useUiStore.getState().retryFailedEntries()
+      expect(processEntry).not.toHaveBeenCalled()
+    } finally {
+      useUiStore.setState(before)
+    }
+  })
+
+  it('缺少原件和纯文本时用有效发言保留可读内容', async () => {
+    const part = { ...audio, transcript: '', meeting: { turns: [turn], names: { 1: '小林' } } }
+    await restoreBackup(await readBackup(backupZip({ entries: [makeEntry({ id: 'a', parts: [part] })] })))
+    expect(storeMocks.saveEntry.mock.calls[0][0].parts).toEqual([
+      { type: 'text', content: expect.stringContaining('小林：结论') },
+    ])
+  })
+
+  it('旧包从本机补回待识别会议时也不自动发送', async () => {
+    const entry = makeEntry({ id: 'old', ownerId: 'local', status: 'failed', parts: [{ ...audio, transcript: '' }] })
+    useUiStore.setState({ entries: [{ ...entry, parts: [{ ...audio, meeting: {} }] }] })
+    storeMocks.getMedia.mockResolvedValue(new Blob(['local-meeting']))
+    const parsed = await readBackup(backupZip({ entries: [entry] }))
+    expect(parsed.recoveredMediaCount).toBe(1)
+    await restoreBackup(parsed)
+    expect(storeMocks.saveEntry.mock.calls[0][0]).toMatchObject({ status: 'idle' })
+    expect(await storeMocks.saveMedia.mock.calls[0][1].text()).toBe('local-meeting')
+  })
+
+  it('实际导出再导入保留发言、姓名、手工原文与书签，只重建媒体引用', async () => {
+    const part = { ...audio, mime: 'audio/webm', bookmarks: [0, 2],
+      meeting: { speakerCount: 2, turns: [turn], names: { 1: '林' } } }
+    useUiStore.setState({ entries: [makeEntry({ id: 'roundtrip', parts: [part] })] })
+    storeMocks.getMedia.mockResolvedValue(new Blob(['meeting'], { type: part.mime }))
+    expect((await exportZip()).ok).toBe(true)
+    const parsed = await readBackup(shareMocks.saved[0].blob)
+    expect(parsed.entries[0].parts).toEqual([part])
+    await restoreBackup(parsed)
+    const [ref, blob] = storeMocks.saveMedia.mock.calls[0] as [string, Blob]
+    expect(ref).not.toBe(part.ref)
+    expect(await blob.text()).toBe('meeting')
+    expect(storeMocks.saveEntry.mock.calls[0][0].parts).toEqual([{ ...part, ref }])
+  })
+})
+
 describe('restoreBackup', () => {
   it('round-trip：新 id / aiId·entryId 重映射 / ref 重写且媒体落新 ref / version·modelUsed 原样', async () => {
     const entry = makeEntry({
@@ -378,7 +505,7 @@ describe('restoreBackup', () => {
 describe('exportZip v2', () => {
   it('产物含 entries/categories/tags.json + manifest.version===2，可读回还原', async () => {
     const entry = makeEntry({
-      id: 'ex1',
+      id: 'ex1', projects: ['书摘'], favoriteAt: '2026-12-30T11:20:00Z',
       parts: [
         { type: 'text', content: 'hi' },
         { type: 'audio', ref: 'r1', durationSec: 2, mime: 'audio/webm' },
@@ -421,6 +548,7 @@ describe('exportZip v2', () => {
     expect(r).toEqual({ entries: 1, media: 1, skippedParts: 0, skippedEntries: 0 })
     const saved = storeMocks.saveEntry.mock.calls[0][0] as Entry
     expect(saved.id).not.toBe('ex1')
+    expect(saved).toMatchObject({ projects: ['书摘'], favoriteAt: '2026-12-30T11:20:00Z' })
   })
 })
 
@@ -531,4 +659,17 @@ describe('导入补件和旧包兼容', () => {
       'entries/old.md': enc.encode('hello'), 'manifest.json': enc.encode('{"version":1}'),
     } }))).rejects.toThrow('invalid')
   })
+})
+
+it('remaps reflection links on import and drops malformed optional metadata without losing the notes', async () => {
+  const imported = await readBackup(backupZip({ entries: [
+    makeEntry({ id: 'new', reflectionOf: 'old', projects: ['  Zine', 'zine', '  '], favoriteAt: '1' }),
+    makeEntry({ id: 'old', reflectionOf: 'missing' }),
+  ] }))
+  await restoreBackup(imported)
+  const [reflection, original] = storeMocks.saveEntry.mock.calls.map(call => call[0] as Entry)
+  expect(reflection.reflectionOf).toBe(original.id)
+  expect(original.reflectionOf).toBeUndefined()
+  expect(reflection.projects).toEqual(['Zine'])
+  expect(reflection.favoriteAt).toBeUndefined()
 })

@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { AudioLines, Video } from 'lucide-react'
+import { isPendingMeeting } from '@/domain/meeting'
+import { AudioLines, UsersRound, Video } from 'lucide-react'
 import type { Entry, EntryAi, EntryPart } from '@/domain/types'
 import { posterRefOf } from '@/domain/mediaRef'
 import { acquireMediaUrl, useMediaRevision } from '@/app/mediaCache'
@@ -20,6 +21,9 @@ function timelineContent(parts: EntryPart[]) {
   let text = ''
   let transcript = ''
   let seconds: number | undefined
+  let meetings = 0
+  let speakers = 0
+  let pending = false
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]
     if (part.type === 'text') {
@@ -28,6 +32,15 @@ function timelineContent(parts: EntryPart[]) {
     }
     if (part.type === 'audio') {
       seconds = (seconds ?? 0) + part.durationSec
+      if (part.meeting) {
+        meetings++
+        pending ||= isPendingMeeting(part)
+        if (part.meeting.turns?.length) {
+          if (meetings === 1) speakers = new Set(part.meeting.turns.map(row => row.speaker)).size
+          transcript ||= part.meeting.turns.slice(0, 4).map(row => row.text).join(' ')
+          continue
+        }
+      }
     } else {
       const run = photoRun(parts, i)
       if (run.length) {
@@ -40,14 +53,14 @@ function timelineContent(parts: EntryPart[]) {
   }
   const pad = (value: number) => String(Math.floor(value)).padStart(2, '0')
   const duration = seconds === undefined ? null : `${pad(seconds / 60)}:${pad(seconds % 60)}`
-  return { photos, duration, preview: text || transcript }
+  return { photos, duration, preview: text || transcript, meetings, speakers, pending }
 }
 
 export const TimelineCard = memo(function TimelineCard({ entry, ai, catLabel }: CardProps) {
   const navigate = useNavigate()
   const t = useT()
   const { parts, status } = entry
-  const { photos, duration, preview } = timelineContent(parts)
+  const { photos, duration, preview, meetings, speakers, pending } = timelineContent(parts)
   const video = firstThumb(parts, true)
   const title = entry.title?.trim() || (status === 'ready' ? ai?.titleSuggestion?.trim() : '')
   const modality = modalityLabel(parts)
@@ -70,13 +83,15 @@ export const TimelineCard = memo(function TimelineCard({ entry, ai, catLabel }: 
         <div className="home-meta">
           {status === 'ready' ? (
             <span className="truncate">{catLabel || modality}</span>
+          ) : status === 'idle' ? (
+            <span className="text-t2">{pending ? t('home.meeting.pending') : catLabel || modality}</span>
           ) : status === 'failed' ? (
-            <span className="text-catFail dark:text-red-300">{t('home.card.status.failed.right')}</span>
+            <span className="text-catFail dark:text-red-300">{t(pending ? 'home.meeting.failed' : 'home.card.status.failed.right')}</span>
           ) : status === 'offline-pending' ? (
-            <span className="text-t2">{t('home.card.status.offline.right')}</span>
+            <span className="text-t2">{t(entry.deferredReason === 'quota' ? 'detail.savedWaiting' : 'home.card.status.offline.right')}</span>
           ) : (
             <span className="inline-flex items-center gap-2">
-              {t('home.card.status.processing.right')}
+              {t(pending ? 'home.meeting.processing' : 'home.card.status.processing.right')}
               <span aria-hidden className="h-0.5 w-10 overflow-hidden rounded-full bg-priS">
                 <span className="block h-full w-2/5 animate-indeterminate rounded-full bg-pri" />
               </span>
@@ -101,7 +116,10 @@ export const TimelineCard = memo(function TimelineCard({ entry, ai, catLabel }: 
         )}
         {duration && (
           <span className="home-audio">
-            <AudioLines size={14} aria-hidden />
+            {meetings ? <>
+              <UsersRound size={14} aria-hidden />
+              {t('home.meeting.label')} · {meetings === 1 && speakers > 1 ? t('home.meeting.count', { n: speakers }) + ' · ' : ''}
+            </> : <AudioLines size={14} aria-hidden />}
             <span className="sr-only">{t('comp.modality.audio')}</span>
             {duration}
           </span>

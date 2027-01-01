@@ -1,4 +1,3 @@
-import { scheduleAt } from '@/app/scheduleAt'
 // D4 · LocalNotificationsPort 适配器。
 // 平台分流：原生（Android/iOS）走 @capacitor/local-notifications → 系统级本地通知
 // （铃声 + 弹窗 + 锁屏，app 后台/被杀仍触发）；PWA web 走浏览器 Notification API
@@ -17,11 +16,7 @@ import { HeadsUpNotifier } from '@/adapters/headsUpNotifierPlugin'
 import type { LocalNotificationsPort } from '@/ports'
 import type { Reminder } from '@/domain/types'
 
-// D20 · 前台到点弹窗+声音：原生 LocalNotifications 在 app 前台时常抑制系统横幅
-// （Android 不弹横幅、不发声），用户看不到也听不到。此处注册「通知到达」handler，
-// 由上层（src/app/reminderFire.ts）注入：收到时触发 in-app 弹窗 + 提示音。
-// web 路径在 webNotify 内同步调 handler（web 无 LocalNotifications 事件，setTimeout
-// 即「到点」）。handler 在 setReminderFireHandler 调用前为 null（适配器零依赖 store）。
+// Native notification callbacks are independent of web scheduling.
 export interface ReminderFirePayload {
   reminderId?: string
   entryId?: string
@@ -69,30 +64,9 @@ function hashId(id: string): number {
   return Math.abs(h) || 1 // 0 保留（部分平台拒 id=0），fallback 1
 }
 
-// ── Web fallback（PWA 浏览器）──────────────────────────────────────────
-// 前台 only：setTimeout 到点 fire Notification。app 关闭后不推（web 无后台通知）。
-// 降级：无 Notification API / 权限 denied → CustomEvent toast（AppShell 监听）。
-// D20: 同步调 fireHandler 触发 in-app 弹窗+声音（与原生 listener 对齐）。
-const webTimeouts = new Map<string, () => void>()
-
-function webNotify(label: string, body: string, tag: string): void {
-  // D20: 先触发 in-app handler（弹窗+声音），不依赖 Notification API 是否可用。
-  try {
-    fireHandler?.({ reminderId: tag, label, body })
-  } catch (e) {
-    console.error('[localNotifications] web fireHandler failed', e)
-  }
-  try {
-    if ('Notification' in window && Notification.permission === 'granted') {
-      new Notification(label, { body, tag })
-      return
-    }
-  } catch {
-    // fall through to toast
-  }
-  window.dispatchEvent(new CustomEvent('aiji:toast', { detail: { label, body, tag } }))
-}
-
+// reminderScheduler owns the only web timer, alarm sound and in-app dialog.
+// Web notifications are optional. A second timer or fireHandler here would
+// duplicate the alarm and could outlive an edited or withdrawn reminder.
 const webImpl: LocalNotificationsPort = {
   async requestPermission(): Promise<boolean> {
     try {
@@ -105,28 +79,14 @@ const webImpl: LocalNotificationsPort = {
       return false
     }
   },
-  async schedule(reminder: Reminder): Promise<void> {
-    const due = new Date(reminder.dueAt).getTime()
-    const diff = due - Date.now()
-    if (diff <= 0) return // overdue；store 的 scheduleReminders 走 fireReminder/notify 补推
-    // reschedule：同 id 先清旧 timeout
-    const existing = webTimeouts.get(reminder.id)
-    if (existing !== undefined) existing()
-    const h = scheduleAt(due, () => {
-      webTimeouts.delete(reminder.id)
-      webNotify('AiJi 提醒', reminder.label, reminder.id)
-    })
-    webTimeouts.set(reminder.id, h)
-  },
-  async cancel(id: string): Promise<void> {
-    const h = webTimeouts.get(id)
-    if (h !== undefined) {
-      h()
-      webTimeouts.delete(id)
-    }
-  },
+  async schedule() {},
+  async cancel() {},
   notify(label: string, body: string, tag: string): void {
-    webNotify(label, body, tag)
+    try {
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification(label, { body, tag, silent: true })
+      }
+    } catch { /* the foreground dialog still works without browser notifications */ }
   },
 }
 

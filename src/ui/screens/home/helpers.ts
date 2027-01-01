@@ -1,3 +1,4 @@
+import { meetingHeading } from '@/domain/meeting'
 import { t } from '@/app/i18n'
 import { getCurrentLang } from '@/app/currentLang'
 import { isPhotoPart } from '@/domain/mediaRef'
@@ -84,7 +85,7 @@ export function modalityLabel(parts: EntryPart[]): string {
 export function firstText(parts: EntryPart[]): string {
   for (const p of parts) {
     if (p.type === 'text') return p.content
-    if (p.type === 'audio' && p.transcript) return p.transcript
+    if (p.type === 'audio' && p.transcript) return p.meeting ? meetingHeading([p]) || p.transcript : p.transcript
     if (p.type === 'video' && p.transcript) return p.transcript
   }
   return ''

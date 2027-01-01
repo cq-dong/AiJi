@@ -10,11 +10,12 @@ import { chat as chatEn } from '@/app/i18n/en/chat'
 import { useT } from '@/app/i18n/useT'
 import { mediaLabelKey } from '@/app/i18n/media'
 import { detailPath } from '@/domain/mediaEvidence'
+import { getCurrentOwner } from '@/app/currentOwner'
 import type { ChatMessage } from '@/domain/types'
 import { QuoteCard } from '@/ui/quoteCard'
 import { dateKey, groupLabel, timeLabel } from '@/ui/screens/home/helpers'
 import { BubbleMarkdown } from './BubbleMarkdown'
-import { answerContent, answerText, cleanReplyText, noteSources, webLinks, type NoteSource } from './bubbleContent'
+import { answerContent, answerText, cleanReplyText, noteDestination, noteSources, webLinks, type NoteSource } from './bubbleContent'
 import './bubble.css'
 
 interface AiBubbleProps {
@@ -27,12 +28,13 @@ interface AiBubbleProps {
 function NoteCard({ note }: { note: NoteSource }) {
   const t = useT()
   const navigate = useNavigate()
-  const { id, title, date, excerpt, media } = note
+  const { title, date, excerpt, media } = note
+  const { to, state } = noteDestination(note)
   const stamp = new Date(date)
   const [now] = useState(() => new Date())
   return (
     <button type="button" className="reply-note"
-      onClick={() => navigate(detailPath(id, media), !media && excerpt ? { state: { highlight: excerpt } } : undefined)}>
+      onClick={() => navigate(to, { state })}>
       <span className="reply-spine">{media ? <Images size={19} aria-hidden /> : <BookText size={19} aria-hidden />}</span>
       <span className="min-w-0">
         <span className="reply-byline">
@@ -52,11 +54,16 @@ function NoteCard({ note }: { note: NoteSource }) {
   )
 }
 
-function ReplyActions({ body, createdAt }: { body: RefObject<HTMLDivElement | null>; createdAt: string }) {
+function ReplyActions({ body, msg }: { body: RefObject<HTMLDivElement | null>; msg: ChatMessage }) {
+  const { createdAt } = msg
   const t = useT()
   const navigate = useNavigate()
   const saveChatNote = useUiStore(s => s.saveChatNote)
-  const [saved, setSaved] = useState('')
+  const [justSaved, setSaved] = useState('')
+  const savedId = msg.savedEntryId || justSaved
+  const saved = useUiStore(s => savedId && (!s.hydrated || s.entries.some(e =>
+    e.id === savedId && !e.privateAt && !e.deletedAt && (!e.ownerId || e.ownerId === getCurrentOwner()))))
+  const selected = useRef('')
   const [saving, setSaving] = useState(false)
   const [copied, setCopied] = useState(false)
   const [quote, setQuote] = useState('')
@@ -87,7 +94,7 @@ function ReplyActions({ body, createdAt }: { body: RefObject<HTMLDivElement | nu
 
   async function save() {
     if (saved) {
-      void navigate('/detail/' + saved)
+      void navigate(detailPath(savedId))
       return
     }
     if (saving) return
@@ -95,7 +102,7 @@ function ReplyActions({ body, createdAt }: { body: RefObject<HTMLDivElement | nu
     if (!text) return
     setSaving(true)
     try {
-      setSaved(await saveChatNote(text))
+      setSaved(await saveChatNote(text, msg))
     } catch {
       setFailure('chat.bubble.saveFailed')
     } finally {
@@ -112,11 +119,21 @@ function ReplyActions({ body, createdAt }: { body: RefObject<HTMLDivElement | nu
         {saved ? <Check aria-hidden /> : <PenLine aria-hidden />}
         {t(saved ? 'chat.bubble.saved' : saving ? 'chat.bubble.saving' : 'chat.bubble.save')}
       </button>
-      <button type="button" onClick={() => setQuote(read())}>
+      <button type="button" onPointerDown={() => {
+        // Touching a button can collapse the system text selection before click.
+        const selection = window.getSelection()
+        selected.current = selection?.rangeCount && !selection.isCollapsed &&
+          body.current?.contains(selection.getRangeAt(0).commonAncestorContainer)
+          ? selection.toString().trim() : ''
+      }} onPointerCancel={() => { selected.current = '' }} onClick={event => {
+        const picked = event.detail ? selected.current : ''
+        selected.current = ''
+        setQuote(picked || read())
+      }}>
         <Images aria-hidden />{t('chat.bubble.card')}
       </button>
       {failure && <p className="reply-notice" role="status">{t(failure)}</p>}
-      {quote && <QuoteCard entry={{ createdAt, parts: [{ type: 'text', content: quote }] }} onClose={() => setQuote('')} />}
+      {quote && <QuoteCard fullText entry={{ createdAt, parts: [{ type: 'text', content: quote }] }} onClose={() => setQuote('')} />}
     </>
   )
 }
@@ -180,7 +197,7 @@ export const AiBubble = memo(function AiBubble({ msg, fresh, isLatest, onSuggest
   const body = useRef<HTMLDivElement>(null)
   const [expanded, setExpanded] = useState(false)
   const panel = useId()
-  const { markdown, ids, matched } = useMemo(() => answerContent(msg), [msg])
+  const { markdown, ids, citations, matched } = useMemo(() => answerContent(msg, entries), [msg, entries])
   const links = useMemo(() => webLinks(msg.error ? undefined : msg.webSources), [msg.error, msg.webSources])
   const interrupted = !!msg.interrupted || !!msg.error
   const streaming = msg.streaming && !interrupted
@@ -189,8 +206,8 @@ export const AiBubble = memo(function AiBubble({ msg, fresh, isLatest, onSuggest
   const retry = useUiStore(s => s.retryChat)
   const available = useUiStore(s => s.online && s.chatLoading === 'idle')
   const keywords = msg.trace?.intent?.keywords
-  const notes = useMemo(() => streaming || msg.error ? [] : noteSources(ids, msg.sources, entries, ai, keywords),
-    [streaming, msg.error, ids, msg.sources, entries, ai, keywords])
+  const notes = useMemo(() => msg.error ? [] : noteSources(ids, msg.sources, entries, ai, keywords),
+    [msg.error, ids, msg.sources, entries, ai, keywords])
   const extra = notes.length - VISIBLE_NOTES
   const kind = msg.trace?.intent?.kind
   const evidence = streaming || (actions && (!!msg.trace || notes.length > 0 || links.size > 0))
@@ -200,12 +217,12 @@ export const AiBubble = memo(function AiBubble({ msg, fresh, isLatest, onSuggest
 
   return (
     <article className={'chat-reply' + (fresh && !streaming ? ' chat-reply-fresh' : '')}>
-      {markdown && <BubbleMarkdown bodyRef={body} markdown={markdown} links={links} />}
-      {notes.slice(0, interrupted ? notes.length : VISIBLE_NOTES).map(note => <NoteCard key={note.id} note={note} />)}
+      {markdown && <BubbleMarkdown message={msg} bodyRef={body} markdown={markdown} links={links} citations={citations} notes={notes} />}
+      {!streaming && notes.slice(0, interrupted ? notes.length : VISIBLE_NOTES).map(note => <NoteCard key={note.id} note={note} />)}
       {interrupted && <InterruptedReply msg={msg} isLatest={isLatest} partial={!!markdown} />}
       {(actions || streaming) && (
         <div className="reply-tools" lang={getCurrentLang()}>
-          {actions && <ReplyActions body={body} createdAt={msg.createdAt} />}
+          {actions && <ReplyActions key={msg.createdAt} body={body} msg={msg} />}
           {actions && isLatest && msg.replyToMessageId && (
             <button type="button" disabled={!available} className="reply-regenerate"
               onClick={() => void retry(msg.id, 'retry')} aria-label={t('chat.bubble.regenerate')} title={t('chat.bubble.regenerate')}>

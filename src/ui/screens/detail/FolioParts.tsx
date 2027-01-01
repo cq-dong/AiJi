@@ -3,7 +3,8 @@ import { ArrowDown, ArrowUp, Check } from 'lucide-react'
 import { useT } from '@/app/i18n/useT'
 import type { EntryPart } from '@/domain/types'
 import { PhotoSpread, photoRun, type PhotoItem } from '@/ui/folio'
-import { AudioPlayer, VideoThumb } from './PartView'
+import { AudioPlayer, AudioRecording, VideoThumb } from './PartView'
+import type { MeetingActions } from './MeetingTranscript'
 import { applyPartEdits, type PartsEditValue } from './editDrafts'
 import type { useCitationHighlight } from './useCitationHighlight'
 
@@ -34,10 +35,11 @@ function flow(parts: EntryPart[], keepTranscript?: (index: number) => boolean) {
   return { blocks, allPhotos }
 }
 
-export function RecordView({ parts, highlight, stacked }: {
+export function RecordView({ parts, highlight, stacked, meeting }: {
   parts: EntryPart[]
   highlight: ReturnType<typeof useCitationHighlight>
   stacked: boolean
+  meeting?: MeetingActions
 }) {
   const { blocks, allPhotos } = flow(parts)
   const text = (value: string, index: number) => highlight?.renderText(value, index) ?? value
@@ -58,10 +60,14 @@ export function RecordView({ parts, highlight, stacked }: {
         if (part.type === 'text') return <p className="detail-reading__text" key={index}>{text(part.content, index)}</p>
         return (
           <div key={index} data-media-ref={part.ref} className={part.type === 'audio' ? 'detail-voice' : 'detail-reading__media'}>
-            {part.type === 'audio'
-              ? <AudioPlayer mediaRef={part.ref} durationSec={part.durationSec} />
-              : <VideoThumb mediaRef={part.ref} durationSec={part.durationSec} photo={false} />}
-            {part.transcript && <p className="detail-transcript">{text(part.transcript, index)}</p>}
+            {part.type === 'audio' ? (
+              <AudioRecording part={part} actions={meeting} highlight={highlight?.meeting(index)}>
+                {!part.meeting?.turns?.length && part.transcript && <p className="detail-transcript">{text(part.transcript, index)}</p>}
+              </AudioRecording>
+            ) : <>
+              <VideoThumb mediaRef={part.ref} durationSec={part.durationSec} photo={false} />
+              {part.transcript && <p className="detail-transcript">{text(part.transcript, index)}</p>}
+            </>}
           </div>
         )
       })}
@@ -190,9 +196,16 @@ export function EditableParts({ parts, draft, change, conflict, disabled }: {
         return (
           <div key={id} className={part.type === 'audio' ? 'detail-voice' : 'detail-reading__media'}>
             {part.type === 'audio'
-              ? <AudioPlayer mediaRef={part.ref} durationSec={part.durationSec} />
+              ? <AudioPlayer mediaRef={part.ref} durationSec={part.durationSec} bookmarks={part.bookmarks} />
               : <VideoThumb mediaRef={part.ref} durationSec={part.durationSec} photo={false} />}
-            <p className="detail-editor__hint">{t('detail.transcript')}</p>
+            <p className="detail-editor__hint">
+              {t('detail.transcript')}
+              {parts[id].type === 'audio' && parts[id].meeting && (
+                <span className="block text-t2">
+                  {t(parts[id].meeting.turns?.length ? 'detail.meeting.editWarning' : 'detail.meeting.editPending')}
+                </span>
+              )}
+            </p>
             {field(id)}
           </div>
         )

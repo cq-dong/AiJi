@@ -99,6 +99,16 @@ const llmProxy: LlmPort = {
 // sttProxy：二级。builtin → builtinStt；byok → 按 sttMode 选 whisperRestStt / paraformerStreamStt
 // （与旧 sttProxy 字节等价，仅在 byok 分支前加了 builtin 分支）。
 const sttProxy: SttPort = {
+  async meetingAvailable() {
+    const settings = await dexieStorage.getSettings()
+    return settings.keySource === 'builtin' && !!await builtinStt.meetingAvailable?.()
+  },
+  async transcribeMeeting(ref, count, signal) {
+    const settings = await dexieStorage.getSettings()
+    signal.throwIfAborted()
+    if (settings.keySource !== 'builtin' || !builtinStt.transcribeMeeting) throw new Error('MEETING_UNAVAILABLE')
+    return builtinStt.transcribeMeeting(ref, count, signal)
+  },
   async transcribe(ref) {
     const settings = await dexieStorage.getSettings()
     if (settings.keySource === 'builtin') return builtinStt.transcribe(ref)

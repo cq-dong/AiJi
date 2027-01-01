@@ -1,3 +1,4 @@
+import { meetingHeading } from '@/domain/meeting'
 import { isPhotoPart } from '@/domain/mediaRef'
 // AI Chat · 本地检索。日期、类别限定候选集；关键词决定相关性，时间只打破平局。
 import { entryTexts, foldWidth, liveMediaExcerpt, spacedHanPattern, type EntryText } from '@/domain/mediaEvidence'
@@ -231,7 +232,7 @@ function cite(entry: Entry, ai: EntryAi | undefined, terms: Term[], question = '
   return {
     id: entry.id,
     createdAt: entry.createdAt,
-    title: entry.title?.trim() || ai?.titleSuggestion?.trim() || undefined,
+    title: entry.title?.trim() || ai?.titleSuggestion?.trim() || meetingHeading(entry.parts),
     categorySlug: ai?.category ?? '',
     tags: ai?.tags ?? [],
     summary: ai?.summary,

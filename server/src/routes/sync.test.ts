@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { Hono } from 'hono'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppEnv } from '../lib/http.js'
+import type { SyncChange } from '../types.js'
 
 const { getDb } = vi.hoisted(() => ({ getDb: vi.fn() }))
 vi.mock('../db/index.js', () => ({ getDb }))
@@ -138,8 +139,172 @@ const note = (updatedAt: string, deletedAt?: string, id = 'note') => ({
   payload: { entry: { id, createdAt: time, updatedAt, deletedAt, parts: [voice] }, ai: null },
 })
 async function changesSince(since = 0) {
-  return (await (await app.request('/api/sync/pull?since=' + since)).json()).changes
+  const response = await app.request('/api/sync/pull?since=' + since)
+  const page = await response.json() as { changes: (SyncChange & { seq: number })[] }
+  return page.changes
 }
+
+describe('audio bookmarks', () => {
+  it('round-trips valid parts through guarded push without changing the JSON used for conflict checks', async () => {
+    const parts = [{ ...voice, bookmarks: [0, 4], transcript: 'voice', mime: 'audio/webm' }]
+    const change = { ...draft, payload: { ...draft.payload, parts } }
+    const result = await app.request('/api/sync/push-guarded', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ changes: [change] }),
+    })
+    expect(await result.json()).toEqual({ applied: 1, rejected: [] })
+    const [saved] = await changesSince()
+    expect(JSON.stringify(saved.payload)).toBe(JSON.stringify(change.payload))
+  })
+
+  it('keeps only valid audio marks on entries and drafts without losing legacy media or transcripts', async () => {
+    const audio = { ...voice, transcript: 'saved transcript', mime: 'audio/opus' }
+    const legacy = { ...audio, ref: 'old.opus' }
+    const parts = [
+      { ...audio, bookmarks: [4, '1', 0, 4, -1, 2.5, 5, null] },
+      { ...audio, bookmarks: 'invalid' },
+      legacy,
+      { type: 'text', content: 'text', bookmarks: [0] },
+      { type: 'video', ref: 'clip', durationSec: 3, bookmarks: [0] },
+    ]
+    const expected = [
+      { ...audio, bookmarks: [0, 4] }, audio, legacy,
+      { type: 'text', content: 'text' },
+      { type: 'video', ref: 'clip', durationSec: 3 },
+    ]
+    const entry = note(time)
+    const result = await push([
+      { ...entry, payload: { entry: { ...entry.payload.entry, parts } } },
+      { ...draft, payload: { ...draft.payload, parts } },
+    ])
+    expect(await result.json()).toEqual({ applied: 2, rejected: [] })
+    const rows = db.prepare('SELECT payload FROM sync_rows ORDER BY seq').all() as { payload: string }[]
+    expect(JSON.parse(rows[0].payload).entry.parts).toEqual(expected)
+    expect(JSON.parse(rows[1].payload).parts).toEqual(expected)
+    const [saved, savedDraft] = await changesSince()
+    expect(saved.payload).toHaveProperty('entry.parts', expected)
+    expect(savedDraft.payload).toHaveProperty('parts', expected)
+    await uploadVoice()
+    expect(await (await app.request('/api/sync/media/audio-1')).text()).toBe('original')
+  })
+
+  it('bounds marks on pull from older unvalidated rows without changing the stored revision', async () => {
+    const seconds = Array.from({ length: 60 }, (_, i) => i)
+    const audio = { ...voice, durationSec: 70, bookmarks: [70, 59, ...seconds.toReversed(), 60] }
+    const payload = JSON.stringify({ ...draft.payload, parts: [audio] })
+    db.prepare('INSERT INTO sync_rows (user_id, kind, id, payload, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(userId, draft.kind, draft.id, payload, time)
+    const [saved] = await changesSince()
+    expect(saved.payload).toHaveProperty('parts', [{ ...audio, bookmarks: seconds }])
+    expect(db.prepare('SELECT seq, payload FROM sync_rows').get()).toEqual({ seq: saved.seq, payload })
+  })
+})
+
+describe('meeting recordings', () => {
+  const turn = { speaker: 1, startMs: 0, endMs: 7000, text: '开场' }
+  const audio = { ...voice, transcript: '手工校对的原文', bookmarks: [0, 4] }
+
+  it('round-trips pending hints, overlapping turns and legacy clips through guarded push', async () => {
+    const parts = [
+      voice, { ...voice, meeting: {} }, { ...voice, meeting: { speakerCount: 100 } },
+      { ...audio, meeting: { speakerCount: 2, turns: [turn, { ...turn, speaker: 100, endMs: 250 }],
+        names: { 1: '甲', 100: '乙' } } },
+    ]
+    const change = { ...draft, payload: { ...draft.payload, parts } }
+    const response = await app.request('/api/sync/push-guarded', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ changes: [change] }),
+    })
+    expect(await response.json()).toEqual({ applied: 1, rejected: [] })
+    const [saved] = await changesSince()
+    expect(JSON.stringify(saved.payload)).toBe(JSON.stringify(change.payload))
+  })
+
+  it('keeps only observed, clean, 24-code-point aliases and known fields on both entries and drafts', async () => {
+    const turns = [turn, { ...turn, speaker: 2 }, { ...turn, speaker: 3 }]
+    const long = '𠮷'.repeat(24)
+    const parts = [
+      { ...audio, meeting: {
+        turns: turns.map(t => ({ ...t, text: ' 开场 ', extra: true })),
+        names: { 1: ' 张\r\n三\u0000\u2028\u202e同学 ', 2: long + '多余', 3: 3, 4: '未出现', '01': '伪编号' },
+        extra: true,
+      } },
+      { ...voice, meeting: { speakerCount: 2, names: { 1: '未识别' } } },
+      { type: 'text', content: '保留', meeting: {} },
+      { type: 'video', ref: 'film', durationSec: 1, meeting: {} },
+    ]
+    const expected = [
+      { ...audio, meeting: { turns, names: { 1: '张 三 同学', 2: long } } },
+      { ...voice, meeting: { speakerCount: 2 } },
+      { type: 'text', content: '保留' }, { type: 'video', ref: 'film', durationSec: 1 },
+    ]
+    const entry = note(time, time)
+    const response = await push([
+      { ...entry, payload: { entry: { ...entry.payload.entry, parts } } },
+      { ...draft, payload: { ...draft.payload, parts } },
+    ])
+    expect(await response.json()).toEqual({ applied: 2, rejected: [] })
+    const rows = db.prepare('SELECT payload FROM sync_rows ORDER BY seq').all() as { payload: string }[]
+    expect(JSON.parse(rows[0].payload).entry.parts).toEqual(expected)
+    expect(JSON.parse(rows[1].payload).parts).toEqual(expected)
+    const [saved, savedDraft] = await changesSince()
+    expect(saved.payload).toHaveProperty('entry.parts', expected)
+    expect(savedDraft.payload).toHaveProperty('parts', expected)
+  })
+
+  it('drops the entire annotation on any invalid hint or turn, never the transcript or audio', async () => {
+    const invalid = [
+      true, null, [], { speakerCount: 1 }, { speakerCount: 101 }, { speakerCount: '2' }, { speakerCount: 2.5 },
+      { turns: [] }, { turns: null }, { turns: 'x' }, { turns: [null] },
+      { turns: [{ ...turn, startMs: 2 }, turn] },
+      ...[
+        { speaker: 0 }, { speaker: 101 }, { speaker: 1.5 }, { speaker: '1' },
+        { startMs: -1 }, { startMs: 0.1 }, { startMs: '0' }, { startMs: 1, endMs: 1 },
+        { endMs: 0.5 }, { endMs: 7001 }, { endMs: '1' }, { text: '' }, { text: '  ' }, { text: 1 },
+        { text: 'x'.repeat(4097) },
+      ].map(fields => ({ speakerCount: 2, turns: [turn, { ...turn, ...fields }], names: { 1: '甲' } })),
+    ]
+    const parts = invalid.map(meeting => ({ ...audio, meeting }))
+    const row = note(time)
+    const result = await push([{ ...row, payload: { entry: { ...row.payload.entry, parts } } }])
+    expect(await result.json()).toEqual({ applied: 1, rejected: [] })
+    const stored = db.prepare('SELECT payload FROM sync_rows').get() as { payload: string }
+    expect(JSON.parse(stored.payload).entry.parts).toEqual(invalid.map(() => audio))
+  })
+
+  it('does not turn a corrupted meeting into an automatic ordinary speech request on pull', async () => {
+    const original = note(time).payload.entry
+    const entry = { ...original, status: 'failed', processError: 'unavailable', parts: [
+      { ...voice, meeting: { turns: [{ ...turn, speaker: 0 }] } },
+    ] }
+    const payload = JSON.stringify({ entry })
+    db.prepare('INSERT INTO sync_rows (user_id, kind, id, payload, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(userId, 'entry', entry.id, payload, time)
+    const [saved] = await changesSince()
+    expect(saved.payload).toEqual({ entry: { ...original, status: 'idle' } })
+    expect(db.prepare('SELECT seq, payload FROM sync_rows').get()).toEqual({ seq: saved.seq, payload })
+  })
+
+  it('enforces inclusive turn, text and time limits when reading old rows without rewriting them', async () => {
+    const many = Array(6000).fill(turn)
+    const full = [...Array(39).fill({ ...turn, text: 'x'.repeat(4096) }), { ...turn, text: 'x'.repeat(256) }]
+    const limit = { ...turn, endMs: 3_602_000 }
+    const long = { ...audio, durationSec: 7200 }
+    const parts = [
+      { ...audio, meeting: { turns: many } }, { ...audio, meeting: { turns: [...many, turn] } },
+      { ...audio, meeting: { turns: full } }, { ...audio, meeting: { turns: [...full, turn] } },
+      { ...long, meeting: { turns: [limit] } }, { ...long, meeting: { turns: [{ ...limit, endMs: limit.endMs + 1 }] } },
+      { ...voice, durationSec: 0, meeting: {} },
+    ]
+    const payload = JSON.stringify({ ...draft.payload, parts })
+    db.prepare('INSERT INTO sync_rows (user_id, kind, id, payload, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(userId, draft.kind, draft.id, payload, time)
+    const [saved] = await changesSince()
+    expect(saved.payload).toHaveProperty('parts', [
+      parts[0], audio, parts[2], audio, parts[4], long, { ...voice, durationSec: 0 },
+    ])
+    expect(db.prepare('SELECT seq, payload FROM sync_rows').get()).toEqual({ seq: saved.seq, payload })
+  })
+})
 
 describe('conditional trash deletion', () => {
   const old = '2020-01-01T00:00:00.000Z'
@@ -166,7 +331,9 @@ describe('conditional trash deletion', () => {
       { ...note(old, old), updatedAt: late }]) {
       expect(await (await push([stale])).json()).toMatchObject({ applied: 0 })
     }
-    expect((await changesSince()).find((c: { id: string }) => c.id === 'note').payload.entry.deletedAt).toBeUndefined()
+    const restoredNote = (await changesSince()).find(c => c.id === 'note')
+    expect(restoredNote).toHaveProperty('payload.entry')
+    expect(restoredNote).not.toHaveProperty('payload.entry.deletedAt')
     expect(await (await app.request('/api/sync/media/audio-1')).text()).toBe('original')
     expect(await (await app.request('/api/sync/status')).json()).toMatchObject({ usedBytes: 8 })
   })
@@ -175,7 +342,7 @@ describe('conditional trash deletion', () => {
     await push([note(old, old), reminder])
     const seq = (await changesSince())[0].seq
     await push([transition(old, restored), transition(restored, time, time)])
-    const current = (await changesSince()).find((c: { id: string }) => c.id === 'note')
+    const current = (await changesSince()).find(c => c.id === 'note')!
     const now = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(time) + 30 * 86400000)
     try {
       for (const stale of [legacy, expire(seq), expire(current.seq, time), expire(current.seq),
@@ -223,7 +390,7 @@ describe('draft media lifecycle', () => {
   const recorded = { ...draft, payload: { ...draft.payload, parts: [voice, voice] } }
   const discard = { kind: 'draft', id: draft.id, updatedAt: '2026-11-15',
     payload: { deleteMode: 'discard', expectedUpdatedAt: time } }
-  const usage = async () => (await (await app.request('/api/sync/status')).json()).usedBytes
+  const usage = async () => ((await (await app.request('/api/sync/status')).json()) as { usedBytes: number }).usedBytes
   const read = () => app.request('/api/sync/media/audio-1')
 
   it('releases the committed version and quota once, including a retry and late PUT', async () => {
@@ -333,7 +500,7 @@ describe('sync pull', () => {
 
   it('pages records without repeating or omitting them', async () => {
     await push([draft, { ...draft, id: 'draft-2', payload: { ...draft.payload, id: 'draft-2' } }])
-    const first = await (await app.request('/api/sync/pull?since=0&limit=1')).json()
+    const first = await (await app.request('/api/sync/pull?since=0&limit=1')).json() as { cursor: number }
     expect(first).toMatchObject({ changes: [{ id: 'draft-1' }], cursor: 1, hasMore: true })
     const second = await (await app.request('/api/sync/pull?since=' + first.cursor + '&limit=1')).json()
     expect(second).toMatchObject({ changes: [{ id: 'draft-2' }], cursor: 2, hasMore: false })
@@ -459,4 +626,32 @@ it('accepts valid privateAt timestamps on entries and rejects invalid ones', asy
   }])
   expect(badRes.status).toBe(200)
   expect(await badRes.json()).toEqual({ applied: 0, rejected: [{ kind: 'entry', id: 'note-private-bad' }] })
+})
+
+it('preserves favorite and project membership, rejecting invalid curation metadata', async () => {
+  const fields = { favoriteAt: time, projects: ['城市声音', 'A & B'] }
+  const changes = [fields, { favoriteAt: 'broken' }, { projects: [' '] }, { projects: [7] },
+    { projects: ['超'.repeat(49)] }].map((patch, i) => {
+    const id = 'library-' + i
+    const entry = { id, createdAt: time, updatedAt: time, parts: [{ type: 'text', content: 'A' }], ...patch }
+    return { kind: 'entry', id, updatedAt: time, payload: { entry, ai: null } }
+  })
+  const res = await push(changes)
+  expect(await res.json()).toEqual({ applied: 1, rejected: changes.slice(1).map(({ kind, id }) => ({ kind, id })) })
+  const row = db.prepare('SELECT payload FROM sync_rows WHERE id = ?').get('library-0') as { payload: string }
+  expect(JSON.parse(row.payload).entry).toMatchObject(fields)
+})
+
+it('never clears hidden or curated fields through a blind legacy analysis update', async () => {
+  const first = { id: 'private-v1', createdAt: time, updatedAt: time, privateAt: time,
+    projects: ['海岸'], favoriteAt: time, status: 'ready', parts: [{ type: 'text', content: 'note' }] }
+  const change = { kind: 'entry', id: first.id, updatedAt: time, payload: { entry: first, ai: null } }
+  expect(await (await push([change])).json()).toMatchObject({ applied: 1 })
+  const later = new Date(Date.parse(time) + 10000).toISOString()
+  const old = { ...change, updatedAt: later, payload: {
+    entry: { ...first, privateAt: undefined, projects: undefined, favoriteAt: undefined, updatedAt: later },
+    ai: null,
+  } }
+  expect(await (await push([old])).json()).toMatchObject({ applied: 0 })
+  expect(await (await push([{ ...old, payload: { ...old.payload, baseUpdatedAt: time } }])).json()).toMatchObject({ applied: 1 })
 })

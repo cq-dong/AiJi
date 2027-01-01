@@ -15,7 +15,22 @@ export interface TextPart {
   mediaType?: MediaType
 }
 
+export interface MeetingTurn {
+  speaker: number // 1-based and local to a single recording, never a voiceprint.
+  startMs: number
+  endMs: number
+  text: string
+}
+
+export interface MeetingInfo {
+  speakerCount?: number // A hint only. The observed speaker count may differ.
+  turns?: MeetingTurn[]
+  names?: Record<number, string>
+}
+
 export interface AudioPart {
+  meeting?: MeetingInfo
+  bookmarks?: number[] // Distinct ascending cue points in whole seconds.
   type: 'audio'
   ref: string // OPFS blob ref (mock: placeholder)
   durationSec: number
@@ -84,6 +99,7 @@ export interface Entry {
   moodSelf?: string // 可选用户自标情绪侧面
   location?: GeoPoint // 记录地点（settings.recordLocation 开时，采集时取一次）
   status: EntryStatus
+  deferredReason?: 'offline' | 'quota' // Only meaningful for offline-pending.
   mediaChangedAt?: string // Last change to the ordered photo/video set.
   aiId?: string // 指向当前 EntryAi
   // D25: 最近一次 AI 处理失败的具体原因（processEntry catch 块写入，成功时清空）。
@@ -98,6 +114,9 @@ export interface Entry {
   // Private space timestamp. When set, the entry is hidden from home, search,
   // categories, summaries, and AI chat until unlocked inside the Private Space.
   privateAt?: string
+  reflectionOf?: string // ID only. Resolve against the live visible notes.
+  favoriteAt?: string // ISO, independent of the capture date
+  projects?: string[] // User-curated membership, independent of AI facets
 }
 
 export interface EntryAi {
@@ -129,6 +148,8 @@ export type ReminderStatus = 'pending' | 'fired' | 'snoozed' | 'missed'
 
 export interface Reminder {
   id: string
+  taskKey?: string // Opaque message ID + source line. Never stores the conversation text.
+  sourceEntryIds?: string[] // Multi-note tasks are visible only while every source is public.
   // 账号分区键（同 Entry）。saveReminder 强制盖章 getCurrentOwner()。
   ownerId?: string
   // P-F（2026-10-04）：entryId 改可选——chat 里用「提醒我……」建的提醒无源头条目。
@@ -183,6 +204,7 @@ export interface Aggregate {
 // entries and resume any later from the drafts view.
 // Legacy unowned/numeric-key drafts remain in a separate read-only recovery table.
 export interface Draft {
+  reflectionOf?: string
   id: string
   ownerId?: string // Always set by the active StoragePort; optional for old exports.
   parts: EntryPart[]
@@ -353,6 +375,9 @@ export interface ChatTrace {
   reasoning?: string
 }
 export interface ChatMessage {
+  // Local link to the copy saved from this reply. Resolve only in the active account.
+  savedEntryId?: string
+  taskChecks?: Record<number, boolean>
   replyToMessageId?: string
   actionReceiptFor?: string
   interrupted?: 'network' | 'stopped' | 'reload'
@@ -422,16 +447,19 @@ export interface ChatMessage {
 
 // MVP 单会话：固定 id=1。多会话时改 schema + listConversations，UI 不动。
 export interface Conversation {
+  // A thread with explicit sources is read-only and never falls back to library search.
+  focusEntryIds?: string[]
   id: string
   // 账号分区键（同 Entry）。saveConversation 强制盖章 getCurrentOwner()。
   ownerId?: string
   messages: ChatMessage[]
   updatedAt: string
-  // 滚动对话摘要（2026-10-03 P-B）：messages 前缀 [0, summarizedCount) 已被压缩进
+  // 滚动对话摘要（2026-10-03 P-B）：messages 区间 [summaryStart ?? 0, summarizedCount) 已被压缩进
   // rollingSummary；最近 6 条永远保持原文（与 chatHistory 窗口同边界）。
   // 非索引字段，Dexie 无需升版。清空对话/新会话时两字段一并清空；
   // summarizedCount > messages.length（杀进程恢复）按 0 处理重算。
   rollingSummary?: string
+  summaryStart?: number
   summarizedCount?: number
 }
 

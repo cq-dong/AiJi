@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
-import { wrapQuote } from './quoteLayout'
+import { wrapQuote, splitPages } from './quoteLayout'
 
 const graphemes = new Intl.Segmenter('zh', { granularity: 'grapheme' })
 const width = (text: string) => Array.from(graphemes.segment(text)).length
@@ -92,4 +92,31 @@ describe('wrapQuote', () => {
     expect(measure.mock.calls.length).toBeLessThanOrEqual(3)
     expect(wrapQuote(text, 8, s => 2 * width(s))).toEqual(Array(40).fill('风月风月'))
   })
+})
+
+describe('长图分页', () => {
+  it('均衡分配尾页并且不丢字', () => {
+    for (const n of [1, 48, 49, 97, 391]) {
+      const lines = Array.from({ length: n }, (_, i) => '原文 ' + i)
+      const pages = splitPages(lines)
+      expect(pages.flat()).toEqual(lines)
+      expect(pages).toHaveLength(Math.ceil(n / 48))
+      expect(pages.every(p => p.length <= 48 && (n <= 48 || p.length >= 24))).toBe(true)
+    }
+  })
+  it('段落优先，避免生成只含空行的图片', () => {
+    const lines = ['开头', '。', '', '下段', '再见', ...Array<string>(90).fill(''), '末尾']
+    const pages = splitPages(lines, 5)
+    expect(pages[0].slice(0, 2)).toEqual(['开头', '。'])
+    expect(pages.every(p => p.some(Boolean))).toBe(true)
+    expect(pages.flat().filter(Boolean)).toEqual(lines.filter(Boolean))
+  })
+})
+
+it('长段落不反复测量整段余文', () => {
+  const input = '第一，随后沿河散步，接着回到家里看书。'.repeat(800)
+  let measured = 0
+  const lines = wrapQuote(input, 20, text => { measured += text.length; return text.length })
+  expect(lines.join('')).toBe(input)
+  expect(measured).toBeLessThan(12 * input.length)
 })

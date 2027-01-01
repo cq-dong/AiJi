@@ -25,6 +25,9 @@ const mocks = vi.hoisted(() => ({
   capture: {
     startAudio: vi.fn(),
     stopAudio: vi.fn(),
+    canPauseAudio: vi.fn(() => true),
+    pauseAudio: vi.fn(() => true),
+    resumeAudio: vi.fn(() => true),
     getLocation: vi.fn(),
   },
   recover: vi.fn(),
@@ -231,4 +234,76 @@ describe('recording recovery wiring in the capture store', () => {
       mocks.storage.listDrafts.mock.invocationCallOrder[0]!,
     )
   })
+})
+
+it('marks distinct real-time seconds, checkpoints undo and preserves the last partial second', async () => {
+  const get = useUiStore.getState
+  mocks.capture.startAudio.mockResolvedValue(undefined)
+  mocks.capture.stopAudio.mockResolvedValue({ ref: 'clip-a', blob: new Blob(['a']), mime: 'audio/webm', durationSec: 9.3 })
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(15000)
+  try {
+    await get().startRecording()
+    get().markRecording()
+    clock.mockReturnValue(20000)
+    get().markRecording()
+    get().markRecording()
+    expect(get().capture.recordingBookmarks).toEqual([0, 5])
+    get().undoRecordingMark()
+    expect(mocks.updateCheckpoint).toHaveBeenLastCalledWith(get().capture.recordingSessionId, { bookmarks: [0] })
+    clock.mockReturnValue(24200)
+    get().markRecording()
+    await get().stopRecording()
+    expect(get().capture.parts.at(-1)).toMatchObject({ type: 'audio', bookmarks: [0, 9], durationSec: 10 })
+    get().markRecording()
+    expect(get().capture.recordingBookmarks).toBeUndefined()
+  } finally {
+    clock.mockRestore()
+  }
+})
+
+it('never marks a voice-only transcript as a playable clip', async () => {
+  mocks.capture.startAudio.mockImplementationOnce(async opts => {
+    opts.onStarted(Date.now(), false)
+    opts.onFinal('只转文字')
+  })
+  mocks.capture.stopAudio.mockResolvedValueOnce({ ref: 'empty', durationSec: 4 })
+  await useUiStore.getState().startRecording()
+  useUiStore.getState().markRecording()
+  expect(useUiStore.getState().capture.recordingBookmarks).toEqual([])
+  await useUiStore.getState().stopRecording()
+  expect(useUiStore.getState().capture.parts.at(-1)).toMatchObject({ type: 'text', content: '只转文字' })
+})
+
+it('暂停期间书签和时间冻结，续录后书签相对于实际音频，暂停中也可以停止', async () => {
+  const get = useUiStore.getState
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(10000)
+  try {
+    mocks.capture.startAudio.mockImplementationOnce(async opts => {
+      opts.onStarted(10000, true)
+      opts.onInterim('刚才的想法')
+    })
+    mocks.capture.stopAudio.mockResolvedValueOnce({ref:'clip', durationSec:4, mime:'audio/webm',blob:new Blob(['audio'])})
+    await get().startRecording()
+    expect(get().capture.canPauseRecording).toBe(true)
+    clock.mockReturnValue(11200)
+    get().markRecording()
+    expect(get().pauseRecording()).toBe(true)
+    expect(get().pauseRecording()).toBe(false)
+    expect(get().capture.recordingPausedAt).toBe(11200)
+    clock.mockReturnValue(41200)
+    get().markRecording()
+    expect(get().capture.recordingBookmarks).toEqual([1])
+    expect(get().resumeRecording()).toBe(true)
+    expect(get().capture.recordingStartedAt).toBe(40000)
+    clock.mockReturnValue(43500)
+    get().markRecording()
+    expect(get().capture.recordingBookmarks).toEqual([1,3])
+    mocks.capture.pauseAudio.mockReturnValueOnce(false)
+    expect(get().pauseRecording()).toBe(false)
+    expect(get().capture.recordingPausedAt).toBeUndefined()
+    expect(get().pauseRecording()).toBe(true)
+    await get().stopRecording()
+    expect(get().capture.recordingPausedAt).toBeUndefined()
+    expect(get().capture.parts.at(-1)).toMatchObject({bookmarks:[1,3], durationSec:4,transcript:'刚才的想法'})
+  } finally { clock.mockRestore() }
 })
